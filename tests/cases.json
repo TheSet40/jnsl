@@ -1,78 +1,330 @@
 {
-  "rows": [
-    [
-      "1",
-      "[ordervikt] > '30'",
-      "Nord",
-      "8"
-    ],
-    [
-      "2",
-      "[RecPostnr] BETWEEN '86141' AND '86143'",
-      "Syd",
-      "18"
-    ],
-    [
-      "3",
-      "[flakmeter] = '2'",
-      "Lager",
-      ""
-    ]
+  "items": [
+    {
+      "id": 1,
+      "name": "DHL Express",
+      "city": "Oslo",
+      "priority": 8,
+      "active": true,
+      "note": null
+    },
+    {
+      "id": 2,
+      "name": "DHL Freight",
+      "city": "Göteborg",
+      "priority": 18,
+      "active": false,
+      "note": "Kyl"
+    },
+    {
+      "id": 3,
+      "name": "UPS Avräkning",
+      "city": "Malmö",
+      "priority": 2,
+      "active": true,
+      "note": "dhl partner"
+    },
+    {
+      "id": 4,
+      "name": "Bring Linehaul",
+      "city": "Bergen",
+      "priority": 5,
+      "active": true,
+      "note": ""
+    },
+    {
+      "id": 5,
+      "name": "PostNord",
+      "city": "Ålesund",
+      "priority": null,
+      "active": false,
+      "note": "Öst 100%"
+    }
   ],
   "cases": [
     {
-      "name": "any cell may contain the text",
-      "value": "nord",
+      "name": "contains, any case",
+      "call": "searchItems",
+      "options": {
+        "query": "dhl"
+      },
       "expect": [
-        true,
-        false,
-        false
+        1,
+        2,
+        3
       ]
     },
     {
-      "name": "whatever the case",
-      "value": "BETWEEN",
+      "name": "contains in every key without columns",
+      "call": "searchItems",
+      "options": {
+        "query": "kyl"
+      },
       "expect": [
-        false,
-        true,
-        false
+        2
       ]
     },
     {
-      "name": "every character is literal",
-      "value": "[ordervikt] >",
+      "name": "only the visible columns",
+      "call": "searchItems",
+      "options": {
+        "query": "kyl",
+        "columns": [
+          {
+            "key": "name"
+          },
+          {
+            "key": "city"
+          },
+          {
+            "key": "priority"
+          },
+          {
+            "key": "note",
+            "hidden": true
+          }
+        ],
+        "visibleColumns": [
+          "name",
+          "city"
+        ]
+      },
+      "expect": []
+    },
+    {
+      "name": "hidden columns on request",
+      "call": "searchItems",
+      "options": {
+        "query": "kyl",
+        "columns": [
+          {
+            "key": "name"
+          },
+          {
+            "key": "city"
+          },
+          {
+            "key": "priority"
+          },
+          {
+            "key": "note",
+            "hidden": true
+          }
+        ],
+        "searchHiddenColumns": true
+      },
       "expect": [
-        true,
-        false,
-        false
+        2
       ]
     },
     {
-      "name": "a number is text",
-      "value": "8",
+      "name": "one column",
+      "call": "searchItems",
+      "options": {
+        "query": "o",
+        "column": "city"
+      },
       "expect": [
-        true,
-        true,
-        false
+        1,
+        2
       ]
     },
     {
-      "name": "an empty search shows every row",
-      "value": "",
+      "name": "equals",
+      "call": "searchItems",
+      "options": {
+        "query": "oslo",
+        "searchType": "equals"
+      },
       "expect": [
-        true,
-        true,
-        true
+        1
+      ]
+    },
+    {
+      "name": "not equals in one column",
+      "call": "searchItems",
+      "options": {
+        "query": "oslo",
+        "searchType": "notEquals",
+        "column": "city"
+      },
+      "expect": [
+        2,
+        3,
+        4,
+        5
+      ]
+    },
+    {
+      "name": "starts with",
+      "call": "searchItems",
+      "options": {
+        "query": "dhl",
+        "searchType": "startsWith"
+      },
+      "expect": [
+        1,
+        2,
+        3
+      ]
+    },
+    {
+      "name": "ends with",
+      "call": "searchItems",
+      "options": {
+        "query": "freight",
+        "searchType": "endsWith"
+      },
+      "expect": [
+        2
+      ]
+    },
+    {
+      "name": "^ starts the regex mode",
+      "call": "searchItems",
+      "options": {
+        "query": "^dhl"
+      },
+      "expect": [
+        1,
+        2,
+        3
+      ]
+    },
+    {
+      "name": "$ too",
+      "call": "searchItems",
+      "options": {
+        "query": "express$"
+      },
+      "expect": [
+        1
+      ]
+    },
+    {
+      "name": "% is a wildcard",
+      "call": "searchItems",
+      "options": {
+        "query": "dhl%t"
+      },
+      "expect": [
+        2,
+        3
+      ]
+    },
+    {
+      "name": "* too",
+      "call": "searchItems",
+      "options": {
+        "query": "b*n"
+      },
+      "expect": [
+        4
+      ]
+    },
+    {
+      "name": "numbers are searched as text",
+      "call": "searchItems",
+      "options": {
+        "query": "18"
+      },
+      "expect": [
+        2
+      ]
+    },
+    {
+      "name": "booleans as true and false",
+      "call": "searchItems",
+      "options": {
+        "query": "false"
+      },
+      "expect": [
+        2,
+        5
       ]
     },
     {
       "name": "nothing found",
-      "value": "väst",
+      "call": "searchItems",
+      "options": {
+        "query": "schenker"
+      },
+      "expect": []
+    },
+    {
+      "name": "a blank query keeps everything",
+      "call": "searchItems",
+      "options": {
+        "query": "  "
+      },
       "expect": [
-        false,
-        false,
-        false
+        1,
+        2,
+        3,
+        4,
+        5
       ]
+    },
+    {
+      "name": "ranked: the matched column and its likeness",
+      "call": "searchItemsWithScoring",
+      "options": {
+        "query": "dhl"
+      },
+      "expect": [
+        [
+          1,
+          "name",
+          0.2727272727272727
+        ],
+        [
+          2,
+          "name",
+          0.2727272727272727
+        ],
+        [
+          3,
+          "note",
+          0.2727272727272727
+        ]
+      ]
+    },
+    {
+      "name": "ranked in one column",
+      "call": "searchItemsWithScoring",
+      "options": {
+        "query": "berg",
+        "column": "city"
+      },
+      "expect": [
+        [
+          4,
+          "city",
+          0.6666666666666666
+        ]
+      ]
+    },
+    {
+      "name": "ranked regex mode",
+      "call": "searchItemsWithScoring",
+      "options": {
+        "query": "^ups"
+      },
+      "expect": [
+        [
+          3,
+          "name",
+          0.3076923076923077
+        ]
+      ]
+    },
+    {
+      "name": "a blank query ranks nothing",
+      "call": "searchItemsWithScoring",
+      "options": {
+        "query": ""
+      },
+      "expect": []
     }
   ]
 }
