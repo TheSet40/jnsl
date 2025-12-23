@@ -1,0 +1,10 @@
+{
+  "name": "jnsl",
+  "version": "0.1.0",
+  "description": "List search: one syntax, ranked results, marked matches",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "test": "node ../tests/run.mjs"
+  }
+}

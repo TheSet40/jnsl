@@ -1,0 +1,78 @@
+{
+  "rows": [
+    [
+      "1",
+      "[ordervikt] > '30'",
+      "Nord",
+      "8"
+    ],
+    [
+      "2",
+      "[RecPostnr] BETWEEN '86141' AND '86143'",
+      "Syd",
+      "18"
+    ],
+    [
+      "3",
+      "[flakmeter] = '2'",
+      "Lager",
+      ""
+    ]
+  ],
+  "cases": [
+    {
+      "name": "any cell may contain the text",
+      "value": "nord",
+      "expect": [
+        true,
+        false,
+        false
+      ]
+    },
+    {
+      "name": "whatever the case",
+      "value": "BETWEEN",
+      "expect": [
+        false,
+        true,
+        false
+      ]
+    },
+    {
+      "name": "every character is literal",
+      "value": "[ordervikt] >",
+      "expect": [
+        true,
+        false,
+        false
+      ]
+    },
+    {
+      "name": "a number is text",
+      "value": "8",
+      "expect": [
+        true,
+        true,
+        false
+      ]
+    },
+    {
+      "name": "an empty search shows every row",
+      "value": "",
+      "expect": [
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "name": "nothing found",
+      "value": "väst",
+      "expect": [
+        false,
+        false,
+        false
+      ]
+    }
+  ]
+}
