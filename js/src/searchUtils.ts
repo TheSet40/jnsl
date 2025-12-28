@@ -96,7 +96,7 @@ function prepareSearchValue(
     columnKey?: string
 ): string | RegExp {
     if (searchType === SearchType.regex) {
-        return RegExp(query.replaceAll("%", ".*").replaceAll("*", ".*").replaceAll(/\s+/g, "\\s*"), "im");
+        return RegExp(query.replaceAll("%", ".*").replaceAll("*", ".*").replaceAll(".", "\.").replaceAll(/\s+/g, "\\s*"), "im");
     }
 
 
