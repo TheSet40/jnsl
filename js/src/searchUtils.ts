@@ -96,17 +96,22 @@ function prepareSearchValue(
     columnKey?: string
 ): string | RegExp {
     if (searchType === SearchType.regex) {
-        return RegExp(query.replaceAll("%", ".*").replaceAll("*", ".*").replaceAll(".", "\.").replaceAll(/\s+/g, "\\s*"), "im");
+        return RegExp(query.replaceAll(/^-/g, "^").replaceAll("%", ".*").replaceAll("*", ".*").replaceAll(".", "\.").replaceAll(/\s+/g, "\\s*"), "im");
     }
 
 
     return query.toLowerCase();
 }
 
+export interface SearchItemsResult<T> {
+    results: T[];
+    searchType: SearchType | undefined;
+}
+
 export function searchItems<T extends Record<string, any>>(
     items: T[],
     options: SearchOptions<T>
-): { results: T[], searchType: SearchType | undefined } {
+): SearchItemsResult<T> {
     const {
         query,
         searchType,
@@ -239,7 +244,7 @@ export function searchItemsWithScoring<T extends Record<string, any>>(
 function determineSearchType(query: string): SearchType {
     const trimmedQuery = query.trim();
 
-    if (trimmedQuery.startsWith("^") || trimmedQuery.endsWith("$") || trimmedQuery.includes("%") || trimmedQuery.includes("*")) {
+    if (trimmedQuery.startsWith("^") || trimmedQuery.startsWith("-") || trimmedQuery.endsWith("$") || trimmedQuery.includes("%") || trimmedQuery.includes("*")) {
         return SearchType.regex;
     }
 
