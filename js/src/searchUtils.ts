@@ -34,7 +34,17 @@ export interface SearchOptions<T = any> {
     visibleColumns?: (keyof T & string)[];
 }
 
-export interface SearchResult<T> {
+export interface SearchItemsResult<T> {
+    results: T[];
+    searchType: SearchType | undefined;
+}
+
+export interface SearchItemsWithScoringResult<T> {
+    results: ScoredSearchResult<T>[];
+    searchType: SearchType | undefined;
+}
+
+export interface ScoredSearchResult<T> {
     item: T;
     matchedColumn: keyof T & string;
     similarity: number;
@@ -103,11 +113,6 @@ function prepareSearchValue(
     return query.toLowerCase();
 }
 
-export interface SearchItemsResult<T> {
-    results: T[];
-    searchType: SearchType | undefined;
-}
-
 export function searchItems<T extends Record<string, any>>(
     items: T[],
     options: SearchOptions<T>
@@ -171,7 +176,7 @@ export function searchItems<T extends Record<string, any>>(
 export function searchItemsWithScoring<T extends Record<string, any>>(
     items: T[],
     options: SearchOptions<T>
-): { results: SearchResult<T>[], searchType: SearchType | undefined } {
+): SearchItemsWithScoringResult<T> {
     const {
         query,
         searchType,
@@ -192,7 +197,7 @@ export function searchItemsWithScoring<T extends Record<string, any>>(
     const determinedSearchType = searchType ?? determineSearchType(query);
 
     const searchValue = prepareSearchValue(query, determinedSearchType, column !== "all" ? column : undefined);
-    const results: SearchResult<T>[] = [];
+    const results: ScoredSearchResult<T>[] = [];
 
     items.forEach(item => {
         let columnsToSearch: (keyof T & string)[];
