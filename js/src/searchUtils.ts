@@ -130,13 +130,7 @@ export function searchItems<T extends Record<string, any>>(
         return { results: items, searchType: searchType };
     }
 
-    // if (column === "all" && query.trim().length < 3) {
-    //     return items;
-    // }
-
     const determinedSearchType = searchType ?? determineSearchType(query);
-
-    // console.log("Determined Search Type:", determinedSearchType);
 
     const searchValue = prepareSearchValue(query, determinedSearchType, column !== "all" ? column : undefined);
 
@@ -190,10 +184,6 @@ export function searchItemsWithScoring<T extends Record<string, any>>(
         return { results: [], searchType: searchType };
     }
 
-    // if (column === "all" && query.trim().length < 3) {
-    //     return [];
-    // }
-
     const determinedSearchType = searchType ?? determineSearchType(query);
 
     const searchValue = prepareSearchValue(query, determinedSearchType, column !== "all" ? column : undefined);
@@ -228,9 +218,7 @@ export function searchItemsWithScoring<T extends Record<string, any>>(
             }
 
             if (matchesSearch(valueStr, searchValue, determinedSearchType)) {
-                const similarity = Math.min(1, Math.max(0, query.length / valueStr.length));
-                
-                /*searchType === SearchType.regex ? 1 : Math.min(1, Math.max(0, query.length / valueStr.length)) */;
+                const similarity = calculateSimilarity(valueStr, query, determinedSearchType, searchValue);
 
                 results.push({
                     item,
@@ -244,6 +232,63 @@ export function searchItemsWithScoring<T extends Record<string, any>>(
     });
 
     return { results, searchType: determinedSearchType };
+}
+
+function calculateSimilarity(
+    valueStr: string,
+    query: string,
+    searchType: SearchType,
+    searchValue: string | RegExp
+): number {
+    const lowerValue = valueStr.toLowerCase();
+    const lowerQuery = query.toLowerCase();
+
+    let similarity = Math.min(1, lowerQuery.length / lowerValue.length);
+
+    if (searchType === SearchType.equals) {
+        // Exact match gets highest score
+        return 1.0;
+    }
+
+    if (searchType === SearchType.startsWith) {
+        // Starts with gets very high score
+        return 0.95 + (similarity * 0.05);
+    }
+
+    if (searchType === SearchType.endsWith) {
+        // Ends with gets high score
+        return 0.85 + (similarity * 0.15);
+    }
+
+    if (searchType === SearchType.contains) {
+        const index = lowerValue.indexOf(lowerQuery);
+        
+        // Exact match (case-insensitive)
+        if (lowerValue === lowerQuery) {
+            return 1.0;
+        }
+
+        // Match at the beginning
+        if (index === 0) {
+            return 0.9 + (similarity * 0.1);
+        }
+
+        // Match after a space (word boundary)
+        if (index > 0 && lowerValue[index - 1] === ' ') {
+            return 0.8 + (similarity * 0.2);
+        }
+
+        // Match elsewhere - score based on position and length
+        const positionPenalty = index / lowerValue.length;
+        return Math.max(0.3, (0.7 + (similarity * 0.3)) * (1 - positionPenalty * 0.5));
+    }
+
+    if (searchType === SearchType.regex) {
+        // Regex matches get moderate score based on length ratio
+        return 0.5 + (similarity * 0.5);
+    }
+
+    return similarity;
 }
 
 function determineSearchType(query: string): SearchType {
