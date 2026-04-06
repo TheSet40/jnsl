@@ -106,7 +106,7 @@ function prepareSearchValue(
     columnKey?: string
 ): string | RegExp {
     if (searchType === SearchType.regex) {
-        return RegExp(query.replaceAll(/^-/g, "^").replaceAll("%", ".*").replaceAll("*", ".*").replaceAll(".", "\.").replaceAll(/\s+/g, "\\s*"), "im");
+        return RegExp(query.replaceAll(/^-/g, "^").replaceAll(/(@|£|€)/g, "$").replaceAll("%", ".*").replaceAll("*", ".*").replaceAll(".", "\.").replaceAll(/\s+/g, "\\s*"), "im");
     }
 
 
@@ -294,7 +294,7 @@ function calculateSimilarity(
 function determineSearchType(query: string): SearchType {
     const trimmedQuery = query.trim();
 
-    if (trimmedQuery.startsWith("^") || trimmedQuery.startsWith("-") || trimmedQuery.endsWith("$") || trimmedQuery.includes("%") || trimmedQuery.includes("*")) {
+    if (trimmedQuery.startsWith("^") || trimmedQuery.startsWith("-") || trimmedQuery.endsWith("$") || trimmedQuery.includes("%") || trimmedQuery.includes("*") || /[@£€]$/.test(trimmedQuery)) {
         return SearchType.regex;
     }
 
