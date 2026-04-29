@@ -21,8 +21,8 @@ export interface IColumnSorting {
 
 export interface SearchColumnConfig<T = any> {
     key: keyof T & string;
-    renderValue?: (item: T, value: any) => unknown;
     hidden?: boolean;
+    renderValue?: (item: T, value: any) => unknown;
 }
 
 export interface SearchOptions<T = any> {
@@ -134,37 +134,40 @@ export function searchItems<T extends Record<string, any>>(
 
     const searchValue = prepareSearchValue(query, determinedSearchType, column !== "all" ? column : undefined);
 
-    return { results: items.filter(item => {
-        let columnsToSearch: (keyof T & string)[];
+    return { 
+        results: items.filter(item => {
+            let columnsToSearch: (keyof T & string)[];
 
-        if (column !== "all") {
-            columnsToSearch = [column];
-        } else if (searchHiddenColumns || columns.length === 0) {
-            if (columns.length > 0) {
-                columnsToSearch = columns.map(col => col.key);
+            if (column !== "all") {
+                columnsToSearch = [column];
+            } else if (searchHiddenColumns || columns.length === 0) {
+                if (columns.length > 0) {
+                    columnsToSearch = columns.map(col => col.key);
+                } else {
+                    columnsToSearch = Object.keys(item) as (keyof T & string)[];
+                }
             } else {
-                columnsToSearch = Object.keys(item) as (keyof T & string)[];
-            }
-        } else {
-            columnsToSearch = visibleColumns.length > 0 ? visibleColumns : Object.keys(item) as (keyof T & string)[];
-        }
-
-        return columnsToSearch.some(columnKey => {
-            const columnConfig = columns.find(col => col.key === columnKey);
-
-            if (!searchHiddenColumns && columnConfig?.hidden) {
-                return false;
+                columnsToSearch = visibleColumns.length > 0 ? visibleColumns : Object.keys(item) as (keyof T & string)[];
             }
 
-            const valueStr = getSearchableValue(item, columnKey, columnConfig);
+            return columnsToSearch.some(columnKey => {
+                const columnConfig = columns.find(col => col.key === columnKey);
 
-            if (valueStr === null) {
-                return false;
-            }
+                if (!searchHiddenColumns && columnConfig?.hidden) {
+                    return false;
+                }
 
-            return matchesSearch(valueStr, searchValue, determinedSearchType);
-        });
-    }), searchType: determinedSearchType };
+                const valueStr = getSearchableValue(item, columnKey, columnConfig);
+
+                if (valueStr === null) {
+                    return false;
+                }
+
+                return matchesSearch(valueStr, searchValue, determinedSearchType);
+            });
+        }), 
+        searchType: determinedSearchType 
+    };
 }
 
 export function searchItemsWithScoring<T extends Record<string, any>>(
