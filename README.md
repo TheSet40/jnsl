@@ -5,7 +5,7 @@ A library of things used across projects. So far: the list search.
 ## Search
 
 ```ts
-import { searchItems, searchItemsWithScoring } from "jnsl/src/searchUtils.ts";
+import { searchItems, searchItemsWithScoring } from "jnsl/src/SearchUtils.ts";
 
 searchItems(items, { query: "dhl", columns, visibleColumns });          // the matching items
 searchItemsWithScoring(items, { query: "dhl" });                         // with the matched column and a similarity
