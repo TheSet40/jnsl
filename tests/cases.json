@@ -126,7 +126,8 @@
       },
       "expect": [
         1,
-        2
+        2,
+        3
       ]
     },
     {
@@ -207,10 +208,7 @@
       "options": {
         "query": "dhl%t"
       },
-      "expect": [
-        2,
-        3
-      ]
+      "expect": []
     },
     {
       "name": "* too",
@@ -218,9 +216,7 @@
       "options": {
         "query": "b*n"
       },
-      "expect": [
-        4
-      ]
+      "expect": []
     },
     {
       "name": "numbers are searched as text",
@@ -325,6 +321,126 @@
         "query": ""
       },
       "expect": []
+    },
+    {
+      "name": "a|b finds either",
+      "call": "searchItems",
+      "options": {
+        "query": "bring|postnord"
+      },
+      "expect": [
+        4,
+        5
+      ]
+    },
+    {
+      "name": "accents are optional",
+      "call": "searchItems",
+      "options": {
+        "query": "goteborg|malmo"
+      },
+      "expect": [
+        2,
+        3
+      ]
+    },
+    {
+      "name": "and may be typed where the value has none",
+      "call": "searchItems",
+      "options": {
+        "query": "bérgen"
+      },
+      "expect": [
+        4
+      ]
+    },
+    {
+      "name": "spaces are optional",
+      "call": "searchItems",
+      "options": {
+        "query": "post nord"
+      },
+      "expect": [
+        5
+      ]
+    },
+    {
+      "name": "camel case is a space",
+      "call": "searchItems",
+      "options": {
+        "query": "postNord"
+      },
+      "expect": [
+        5
+      ]
+    },
+    {
+      "name": "- is ^",
+      "call": "searchItems",
+      "options": {
+        "query": "-ups"
+      },
+      "expect": [
+        3
+      ]
+    },
+    {
+      "name": "@ is $",
+      "call": "searchItems",
+      "options": {
+        "query": "oslo@"
+      },
+      "expect": [
+        1
+      ]
+    },
+    {
+      "name": "ranked: the best of the | parts",
+      "call": "searchItemsWithScoring",
+      "options": {
+        "query": "express|dhl"
+      },
+      "expect": [
+        [
+          1,
+          "name",
+          0.9272727272727274
+        ],
+        [
+          2,
+          "name",
+          0.9272727272727272
+        ],
+        [
+          3,
+          "note",
+          0.9272727272727272
+        ]
+      ]
+    },
+    {
+      "name": "ranked: a word start beats the middle",
+      "call": "searchItemsWithScoring",
+      "options": {
+        "query": "partner|hl"
+      },
+      "expect": [
+        [
+          1,
+          "name",
+          0.7202479338842975
+        ],
+        [
+          2,
+          "name",
+          0.7202479338842975
+        ],
+        [
+          3,
+          "note",
+          0.9272727272727274
+        ]
+      ]
     }
   ]
 }

@@ -2,6 +2,15 @@
 
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## 0.3.0 (2026-06-17)
+
+- `a|b` finds either part; a ranked result takes its best part.
+- Accents and spacing are optional: `a` also finds å, ä and æ, `ö` also finds o and oe, a space finds any or no spacing, and camel case counts as words.
+- In the regex mode a leading `-` is `^` and a trailing `@`, `£` or `€` is `$`.
+- The similarity ranks an exact value first, then a match at the start, at a word's start and in the middle.
+- Every search type now matches through one normalized regex (`buildNormalizedRegexStr`, `getSearchRegex`).
+- `searchItems` and `searchItemsWithScoring` return `{ results, searchType }`.
+
 ## 0.2.0 (2025-12-24)
 
 - `searchItems(items, options)` and `searchItemsWithScoring(items, options)`: the items whose columns match a query, the latter with the matched column and a similarity.

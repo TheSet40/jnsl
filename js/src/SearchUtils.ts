@@ -75,42 +75,105 @@ function getSearchableValue<T>(
     return String(value);
 }
 
-function matchesSearch(
-    valueStr: string,
-    searchValue: string | RegExp,
-    searchType: SearchType
-): boolean {
-    const lowerValue = valueStr.toLowerCase();
+function escapeRegExp(str: string): string {
+    return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function buildNormalizedRegexStr(query: string): string {
+    let processed = query.replace(/([a-z0-9])([A-Z])/g, "$1 $2");
+    processed = processed.replace(/\s+/g, " ");
+
+    processed = escapeRegExp(processed);
+
+    const accentMaps: { [key: string]: string } = {
+        // special
+        "ä": "(?:ä|a|ae|\\s|)",
+        "å": "(?:å|a|aa|\\s|)",
+        "æ": "(?:æ|a|ae|\\s|)",
+        "ö": "(?:ö|o|oe|\\s|)",
+        "ø": "(?:ø|o|oe|\\s|)",
+        "é": "(?:é|e|\\s|)",
+        "è": "(?:è|e|\\s|)",
+        "í": "(?:i|í|\\s|)",
+        "ü": "(?:ü|u|ue|\\s|)",
+        "ß": "(?:ß|ss|\\s|)",
+        "ñ": "(?:ñ|n|\\s|)",
+        "ç": "(?:ç|c|\\s|)",
+
+        // reverse special (not optional matches)
+        "a": "(?:a|å|ä|æ)",
+        "o": "(?:o|ö|ø)",
+        "e": "(?:e|é|è)",
+        "i": "(?:i|í)",
+        "u": "(?:u|ü)",
+        "s": "(?:s|ß)",
+        "c": "(?:c|ç)",
+
+        " ": "\\s*"
+    };
+
+    let regexStr = "";
+    for (let i = 0; i < processed.length; i++) {
+        const char = processed[i].toLowerCase();
+        if (accentMaps[char] !== undefined) {
+            regexStr += accentMaps[char];
+        } else {
+            regexStr += processed[i];
+        }
+    }
+
+    return regexStr;
+}
+
+export function getSearchRegex(query: string, searchType: SearchType): RegExp {
+    if (searchType === SearchType.regex) {
+        const pattern = query
+            .replaceAll(/^-/g, "^")
+            .replaceAll(/(@|£|€)/g, "$")
+            .replaceAll("%", ".*")
+            .replaceAll("*", ".*")
+            .replaceAll(".", "\\.")
+            .replaceAll(/\s+/g, "\\s*");
+            
+        return new RegExp(pattern, "im");
+    }
+
+    const normalizedPattern = buildNormalizedRegexStr(query);
+
+    console.log("Normalized regex pattern:", normalizedPattern);
 
     switch (searchType) {
-        case SearchType.contains:
-            return lowerValue.includes(searchValue as string);
         case SearchType.startsWith:
-            return lowerValue.startsWith(searchValue as string);
+            return new RegExp("^" + normalizedPattern, "i");
         case SearchType.endsWith:
-            return lowerValue.endsWith(searchValue as string);
+            return new RegExp(normalizedPattern + "$", "i");
         case SearchType.equals:
-            return lowerValue === (searchValue as string);
         case SearchType.notEquals:
-            return lowerValue !== (searchValue as string);
-        case SearchType.regex:
-            return (searchValue as RegExp).test(lowerValue);
+            return new RegExp("^" + normalizedPattern + "$", "i");
+        case SearchType.contains:
         default:
-            return false;
+            return new RegExp(normalizedPattern, "i");
     }
+}
+
+function matchesSearch(
+    valueStr: string,
+    searchValue: RegExp,
+    searchType: SearchType
+): boolean {
+    const matches = searchValue.test(valueStr);
+    return searchType === SearchType.notEquals ? !matches : matches;
 }
 
 function prepareSearchValue(
     query: string,
     searchType: SearchType,
     columnKey?: string
-): string | RegExp {
-    if (searchType === SearchType.regex) {
-        return RegExp(query.replaceAll(/^-/g, "^").replaceAll(/(@|£|€)/g, "$").replaceAll("%", ".*").replaceAll("*", ".*").replaceAll(".", "\.").replaceAll(/\s+/g, "\\s*"), "im");
-    }
+): RegExp {
+    let finalQuery = query;
 
 
-    return query.toLowerCase();
+    return getSearchRegex(finalQuery, searchType);
 }
 
 export function searchItems<T extends Record<string, any>>(
@@ -130,9 +193,38 @@ export function searchItems<T extends Record<string, any>>(
         return { results: items, searchType: searchType };
     }
 
-    const determinedSearchType = searchType ?? determineSearchType(query);
+    const queryParts = query.split("|").map(part => part.trim()).filter(part => part.length > 0);
 
-    const searchValue = prepareSearchValue(query, determinedSearchType, column !== "all" ? column : undefined);
+    if (queryParts.length === 0) {
+        return {
+            results: items, 
+            searchType: searchType 
+        };
+    }
+
+    if (queryParts.length > 1) {
+        const matchedSet = new Set<T>();
+        let lastSearchType: SearchType | undefined = undefined;
+
+        for (const part of queryParts) {
+            const partResult = searchItems(items, { ...options, query: part });
+            partResult.results.forEach(it => matchedSet.add(it));
+
+            lastSearchType = partResult.searchType;
+        }
+
+        const unionResults = items.filter(item => matchedSet.has(item));
+
+        return { 
+            results: unionResults,
+            searchType: lastSearchType 
+        };
+    }
+
+    const singleQuery = queryParts[0];
+    const determinedSearchType = searchType ?? determineSearchType(singleQuery);
+
+    const searchValue = prepareSearchValue(singleQuery, determinedSearchType, column !== "all" ? column : undefined);
 
     return { 
         results: items.filter(item => {
@@ -184,12 +276,55 @@ export function searchItemsWithScoring<T extends Record<string, any>>(
     } = options;
 
     if (!query || query.trim().length === 0) {
-        return { results: [], searchType: searchType };
+        return { 
+            results: [], 
+            searchType: searchType 
+        };
     }
 
-    const determinedSearchType = searchType ?? determineSearchType(query);
+    const queryParts = query.split("|").map(part => part.trim()).filter(part => part.length > 0);
 
-    const searchValue = prepareSearchValue(query, determinedSearchType, column !== "all" ? column : undefined);
+    if (queryParts.length === 0) {
+        return { 
+            results: [], 
+            searchType: searchType 
+        };
+    }
+
+    if (queryParts.length > 1) {
+        const matchedMap = new Map<T, ScoredSearchResult<T>>();
+        let lastSearchType: SearchType | undefined = undefined;
+
+        for (const part of queryParts) {
+            const partResult = searchItemsWithScoring(items, { ...options, query: part });
+            lastSearchType = partResult.searchType;
+            
+            for (const res of partResult.results) {
+                const existing = matchedMap.get(res.item);
+                if (!existing || res.similarity > existing.similarity) {
+                    matchedMap.set(res.item, res);
+                }
+            }
+        }
+
+        const finalResults: ScoredSearchResult<T>[] = [];
+        items.forEach(item => {
+            const scored = matchedMap.get(item);
+            if (scored) {
+                finalResults.push(scored);
+            }
+        });
+
+        return { 
+            results: finalResults, 
+            searchType: lastSearchType 
+        };
+    }
+
+    const singleQuery = queryParts[0];
+    const determinedSearchType = searchType ?? determineSearchType(singleQuery);
+
+    const searchValue = prepareSearchValue(singleQuery, determinedSearchType, column !== "all" ? column : undefined);
     const results: ScoredSearchResult<T>[] = [];
 
     items.forEach(item => {
@@ -221,7 +356,7 @@ export function searchItemsWithScoring<T extends Record<string, any>>(
             }
 
             if (matchesSearch(valueStr, searchValue, determinedSearchType)) {
-                const similarity = calculateSimilarity(valueStr, query, determinedSearchType, searchValue);
+                const similarity = calculateSimilarity(valueStr, singleQuery, determinedSearchType, searchValue);
 
                 results.push({
                     item,
@@ -241,7 +376,7 @@ function calculateSimilarity(
     valueStr: string,
     query: string,
     searchType: SearchType,
-    searchValue: string | RegExp
+    searchValue: RegExp
 ): number {
     const lowerValue = valueStr.toLowerCase();
     const lowerQuery = query.toLowerCase();
@@ -249,40 +384,42 @@ function calculateSimilarity(
     let similarity = Math.min(1, lowerQuery.length / lowerValue.length);
 
     if (searchType === SearchType.equals) {
-        // Exact match gets highest score
         return 1.0;
     }
 
     if (searchType === SearchType.startsWith) {
-        // Starts with gets very high score
         return 0.95 + (similarity * 0.05);
     }
 
     if (searchType === SearchType.endsWith) {
-        // Ends with gets high score
         return 0.85 + (similarity * 0.15);
     }
 
     if (searchType === SearchType.contains) {
-        const index = lowerValue.indexOf(lowerQuery);
-        
-        // Exact match (case-insensitive)
         if (lowerValue === lowerQuery) {
             return 1.0;
         }
 
-        // Match at the beginning
+        let index = lowerValue.indexOf(lowerQuery);
+        if (index === -1) {
+            const match = valueStr.match(searchValue);
+            if (match && match.index !== undefined) {
+                index = match.index;
+            }
+        }
+
+        const matchText = valueStr.match(searchValue)?.[0] ?? query;
+        similarity = Math.min(1, matchText.length / valueStr.length);
+
         if (index === 0) {
             return 0.9 + (similarity * 0.1);
         }
 
-        // Match after a space (word boundary)
-        if (index > 0 && lowerValue[index - 1] === ' ') {
+        if (index > 0 && lowerValue[index - 1] === " ") {
             return 0.8 + (similarity * 0.2);
         }
 
-        // Match elsewhere - score based on position and length
-        const positionPenalty = index / lowerValue.length;
+        const positionPenalty = index !== -1 ? index / lowerValue.length : 0.5;
         return Math.max(0.3, (0.7 + (similarity * 0.3)) * (1 - positionPenalty * 0.5));
     }
 
