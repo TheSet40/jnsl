@@ -140,8 +140,6 @@ export function getSearchRegex(query: string, searchType: SearchType): RegExp {
 
     const normalizedPattern = buildNormalizedRegexStr(query);
 
-    console.log("Normalized regex pattern:", normalizedPattern);
-
     switch (searchType) {
         case SearchType.startsWith:
             return new RegExp("^" + normalizedPattern, "i");
@@ -226,6 +224,8 @@ export function searchItems<T extends Record<string, any>>(
 
     const searchValue = prepareSearchValue(singleQuery, determinedSearchType, column !== "all" ? column : undefined);
 
+    const columnConfigMap = new Map(columns.map(col => [col.key, col]));
+
     return { 
         results: items.filter(item => {
             let columnsToSearch: (keyof T & string)[];
@@ -243,7 +243,7 @@ export function searchItems<T extends Record<string, any>>(
             }
 
             return columnsToSearch.some(columnKey => {
-                const columnConfig = columns.find(col => col.key === columnKey);
+                const columnConfig = columnConfigMap.get(columnKey);
 
                 if (!searchHiddenColumns && columnConfig?.hidden) {
                     return false;
@@ -325,6 +325,7 @@ export function searchItemsWithScoring<T extends Record<string, any>>(
     const determinedSearchType = searchType ?? determineSearchType(singleQuery);
 
     const searchValue = prepareSearchValue(singleQuery, determinedSearchType, column !== "all" ? column : undefined);
+    const columnConfigMap = new Map(columns.map(col => [col.key, col]));
     const results: ScoredSearchResult<T>[] = [];
 
     items.forEach(item => {
@@ -343,7 +344,7 @@ export function searchItemsWithScoring<T extends Record<string, any>>(
         }
 
         for (const columnKey of columnsToSearch) {
-            const columnConfig = columns.find(col => col.key === columnKey);
+            const columnConfig = columnConfigMap.get(columnKey);
 
             if (!searchHiddenColumns && columnConfig?.hidden) {
                 continue;
