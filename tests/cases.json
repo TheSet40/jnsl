@@ -441,6 +441,44 @@
           0.9272727272727274
         ]
       ]
+    },
+    {
+      "name": "a column's weight scales its likeness",
+      "call": "searchItemsWithScoring",
+      "options": {
+        "query": "dhl",
+        "columns": [
+          {
+            "key": "name",
+            "weight": 0.5
+          },
+          {
+            "key": "note",
+            "weight": 2
+          }
+        ],
+        "visibleColumns": [
+          "name",
+          "note"
+        ]
+      },
+      "expect": [
+        [
+          1,
+          "name",
+          0.4636363636363636
+        ],
+        [
+          2,
+          "name",
+          0.4636363636363636
+        ],
+        [
+          3,
+          "note",
+          1.8545454545454545
+        ]
+      ]
     }
   ]
 }

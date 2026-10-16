@@ -23,6 +23,8 @@ export interface SearchColumnConfig<T = any> {
     key: keyof T & string;
     hidden?: boolean;
     renderValue?: (item: T, value: any) => unknown;
+    /** searchItemsWithScoring only: multiplies the similarity of a match in this column (default 1). */
+    weight?: number;
 }
 
 export interface SearchOptions<T = any> {
@@ -357,7 +359,7 @@ export function searchItemsWithScoring<T extends Record<string, any>>(
             }
 
             if (matchesSearch(valueStr, searchValue, determinedSearchType)) {
-                const similarity = calculateSimilarity(valueStr, singleQuery, determinedSearchType, searchValue);
+                const similarity = calculateSimilarity(valueStr, singleQuery, determinedSearchType, searchValue) * (columnConfig?.weight ?? 1);
 
                 results.push({
                     item,

@@ -2,6 +2,10 @@
 
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## 0.4.0 (2026-10-16)
+
+- A column's `weight` multiplies the similarity of a match in it, to rank one column's matches before another's.
+
 ## 0.3.0 (2026-06-17)
 
 - `a|b` finds either part; a ranked result takes its best part.
