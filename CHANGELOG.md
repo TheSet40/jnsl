@@ -2,6 +2,14 @@
 
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## 0.5.0 (2026-11-03)
+
+- `createMatcher(query)`: the query as a predicate over a row's values, each `|` part with its own search type.
+- `splitQuery(query)`: the query's `|` parts.
+- PHP: `Jnsl\SearchTerms::split()` and `likeSql()`, the same `a|b` parts as a SQL LIKE group.
+- `searchItemsWithScoring(items, query, columns, searchType?)` takes its arguments directly and returns the scored results.
+- Removed `searchItems(items, options)` and `createSearcher`: column visibility is the caller's business.
+
 ## 0.4.0 (2026-10-16)
 
 - A column's `weight` multiplies the similarity of a match in it, to rank one column's matches before another's.

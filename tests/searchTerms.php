@@ -1,0 +1,28 @@
+<?php
+
+// "a|b" terms for SQL: php tests/searchTerms.php
+
+require __DIR__ . "/../php/src/SearchTerms.php";
+
+use Jnsl\SearchTerms;
+
+$checks = 0;
+function check(bool $condition, string $message): void
+{
+    global $checks;
+    if (!$condition) {
+        fwrite(STDERR, "FAIL $message\n");
+        exit(1);
+    }
+    $checks++;
+}
+
+check(SearchTerms::split(" a | b |a|| ") === ["a", "b"], "trimmed parts without empty or repeated ones");
+check(SearchTerms::split(null) === [] && SearchTerms::split(" | ") === [], "an empty search has no terms");
+check(count(SearchTerms::split(implode("|", range(1, 30)))) === SearchTerms::MAX_TERMS, "a search is cut to MAX_TERMS parts");
+check(SearchTerms::split("1037") === ["1037"], "a search without | is one term");
+check(SearchTerms::likeSql(["code", "name"], ["a", "b"]) === ["(code LIKE ? OR name LIKE ? OR code LIKE ? OR name LIKE ?)", ["%a%", "%a%", "%b%", "%b%"]], "every column against every term");
+check(SearchTerms::likeSql(["code"], []) === ["1=1", []] && SearchTerms::likeSql([], ["a"]) === ["1=1", []], "nothing to search is always true");
+check(SearchTerms::likeSql(["name"], ["50%"]) === ["(name LIKE ?)", ["%50%%"]], "% and _ keep their LIKE meaning");
+
+echo "$checks checks passed.\n";
