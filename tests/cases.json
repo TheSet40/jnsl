@@ -255,6 +255,52 @@
       "expect": [
         "1037"
       ]
+    },
+    {
+      "name": "marks every match",
+      "call": "highlight",
+      "query": "dhl",
+      "text": "DHL Express, dhl partner",
+      "expect": [
+        "DHL",
+        "dhl"
+      ]
+    },
+    {
+      "name": "accent insensitive, as the search",
+      "call": "highlight",
+      "query": "goteborg",
+      "text": "Göteborg och Goteborg",
+      "expect": [
+        "Göteborg",
+        "Goteborg"
+      ]
+    },
+    {
+      "name": "every | part",
+      "call": "highlight",
+      "query": "oslo|bergen",
+      "text": "Oslo–Bergen",
+      "expect": [
+        "Oslo",
+        "Bergen"
+      ]
+    },
+    {
+      "name": "parts of one character mark nothing",
+      "call": "highlight",
+      "query": "o|dh",
+      "text": "DHL Oslo",
+      "expect": [
+        "DH"
+      ]
+    },
+    {
+      "name": "nothing to mark",
+      "call": "highlight",
+      "query": "x",
+      "text": "DHL",
+      "expect": null
     }
   ]
 }

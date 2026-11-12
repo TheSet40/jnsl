@@ -2,6 +2,11 @@
 
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## 0.6.0 (2026-11-12)
+
+- `searchHighlightRegex(query)`: the regex that marks what a search matched in a text, accent insensitive as the search itself; `|` parts of one character mark nothing.
+- `determineSearchType` is exported.
+
 ## 0.5.0 (2026-11-03)
 
 - `createMatcher(query)`: the query as a predicate over a row's values, each `|` part with its own search type.

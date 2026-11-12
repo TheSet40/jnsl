@@ -276,7 +276,7 @@ function calculateSimilarity(valueStr: string, query: string, searchType: Search
   return similarity;
 }
 
-function determineSearchType(query: string): SearchType {
+export function determineSearchType(query: string): SearchType {
   const trimmedQuery = query.trim();
 
   if (
