@@ -2,6 +2,19 @@
 
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## 1.0.0 (2026-11-25)
+
+The search syntax. Breaking: a query is no longer plain text or a regex as a whole; every part is parsed the same way.
+
+- Every character is literal except the syntax: `*` and `%` stand for any text anywhere in a term, line breaks included.
+- `a & b` or `a && b`: both terms, each in any column; `&` binds tighter than `|`.
+- `^` and `$` anywhere in a term: the value starts or ends with it.
+- Column terms: `prio:8` searches the column whose key or header is `prio` (else those beginning with it) and still the text `prio:8`; `\prio:8` only the column. A `namedOnly` column is searched only by its name.
+- `\^ \$ \* \% \&` are the characters themselves.
+- `createMatcher(query, columns)` and `searchItemsWithScoring(items, query, columns)` know the columns; ranked results take the weakest `&` term of the best `|` part.
+- `matchHighlight(query, columns, columnKey)` and `findMarks(text, highlight)` mark what a search matched, telling the text a wildcard covered from the written text; `literalHighlight(query)` marks the `|` parts literally.
+- Removed the search types as arguments, `getSearchRegex`, `determineSearchType` and `searchHighlightRegex`.
+
 ## 0.6.0 (2026-11-12)
 
 - `searchHighlightRegex(query)`: the regex that marks what a search matched in a text, accent insensitive as the search itself; `|` parts of one character mark nothing.

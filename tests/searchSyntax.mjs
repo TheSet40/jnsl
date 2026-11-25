@@ -1,0 +1,105 @@
+import assert from "node:assert/strict";
+import { createMatcher, findMarks, literalHighlight, matchHighlight, searchItemsWithScoring } from "../js/src/SearchUtils.ts";
+
+// The search syntax, as lists and ranked selects use it.
+
+/** The items matching `query`, in their given order: a `namedOnly` column is searched only by a `name:` term. */
+function searchItems(items, query, columns, value) {
+  if (!query.trim()) {
+    return items;
+  }
+  const searched = query.includes(":") ? columns : columns.filter((column) => !column.namedOnly);
+  const matches = createMatcher(query, searched);
+  return items.filter((item) => matches(searched.map(({ key }) => value(item, key))));
+}
+
+let assertions = 0;
+function check(condition, message) {
+  assert.ok(condition, message);
+  assertions++;
+}
+
+const rules = [
+  { id: 1, value: "[RecPostnr] BETWEEN '86141' AND '86143' AND [ordervikt] > '30'", title: "Nord", priority: 8, hidden: "x" },
+  { id: 2, value: "[ordervikt] > '30' AND\n[RecPostnr] BETWEEN '86141' AND '86143'", title: "Syd", priority: 18, hidden: "x" },
+  { id: 3, value: "[ordervikt]>'30'", title: "8 pall&lager", priority: 2, hidden: "x" },
+  { id: 4, value: "[RecPostnr] between '1' and '2' AND [vikt] > '30'", title: "Lager, pall 5$ (netto)", priority: 5, hidden: "gömd" },
+  { id: 5, value: "[flakmeter] = '2'", title: "prio:8 i texten", priority: null, hidden: null },
+];
+const columns = [
+  { key: "id", name: "Id" },
+  { key: "value", name: "Värde" },
+  { key: "title", name: "Titel" },
+  { key: "priority", name: "Prioritet" },
+  { key: "hidden", name: "Dold", namedOnly: true },
+];
+function finds(query, ids, message) {
+  const found = searchItems(rules, query, columns, (row, key) => row[key]).map((row) => row.id);
+  check(JSON.stringify(found) === JSON.stringify(ids), `${message}: ${query} -> ${JSON.stringify(found)}`);
+}
+
+// 1. Wildcards between literal text.
+finds("between*[ordervikt] > '30'", [1], "* finds text in order, brackets literal");
+finds("[ordervikt] > '30'*between", [2], "* also spans line breaks");
+finds("between%[vikt] > '30'", [4], "% is the same wildcard");
+finds("(netto)", [4], "parentheses are literal");
+finds("^(netto", [], "an unbalanced parenthesis is no error");
+
+// 2. && with a column term.
+finds("[ordervikt] > '30'&&priority:8", [1, 2], "both must match, the column by its key");
+finds("[ordervikt] > '30' && prioritet:8", [1, 2], "the column by its header");
+finds("[ordervikt] > '30'&&priority:^8$", [1], "^ and $ in a column term match the whole value");
+finds("[ordervikt] > '30'&&^priority:8$", [1], "they may stand outside the column name as well");
+
+// 3. && over all columns, short and exact column names.
+finds("[ordervikt] > '30'&& 8", [1, 2, 3], "both terms over every column");
+finds("prio:8", [1, 2, 5], "a short name finds the column, and the text stays searchable");
+finds("\\prio:8", [1, 2], "\\ searches the column but not the text");
+finds("\\priority:8", [1, 2], "\\ also takes the whole name");
+const similarNames = [{ key: "prio" }, { key: "priority" }];
+check(createMatcher("\\prio:8", similarNames)(["8", "1"]) && !createMatcher("prio:8", similarNames)(["1", "8"]), "a column with the exact name is preferred to longer names");
+finds("\\VARDE:flakmeter", [5], "names ignore case and accents");
+finds("gömd", [], "a hidden column is not searched");
+finds("dold:gömd", [4], "unless it is named");
+finds("syd&&prio:", [2], "a term without a value yet asks for nothing");
+finds("syd&&", [2], "nor does an empty one");
+finds("nord&&prio:18", [], "&& needs every term");
+finds("[ordervikt] > '30' & prio:8", [1, 2], "& is the same as &&");
+finds("nord&prio:8|syd&prio:18", [1, 2], "also beside |");
+finds("pall\\&lager", [3], "\\& is the character");
+finds("pall&lager", [3, 4], "an unescaped & is not");
+finds("dold: gömd", [4], "a hidden column is searched when named, with a space after the colon too");
+finds("nord&&prio:8|syd&&prio:18", [1, 2], "| binds looser than &&");
+
+// 4. ^ and $ wherever they stand.
+finds("^[RecPostnr] BETWEEN '86141' AND '86143'", [1], "^ first: starts with");
+finds("[RecPostnr] BETWEEN '86141' AND '86143'^", [1], "^ last: starts with");
+finds("$[RecPostnr] BETWEEN '86141' AND '86143'", [2], "$ first: ends with");
+finds("[RecPostnr] BETWEEN '86141' AND '86143'$", [2], "$ last: ends with");
+finds("[RecPostnr] BETWEEN $ '86141' AND '86143'", [2], "$ in the middle: ends with");
+finds("5\\$", [4], "\\$ is the character");
+finds("-[flak", [5], "a leading - still means ^");
+finds("^", [1, 2, 3, 4, 5], "a marker alone asks for nothing");
+
+check(createMatcher("C:\\temp", [{ key: "customer" }])(["C:\\temp\\a.xml"]) && createMatcher("12:30", columns)([1, "12:30"]), "a colon after no column name is text");
+
+const options = [{ code: "1037", label: "Delta Norr" }, { code: "20", label: "Delta Syd 1037" }, { code: "30", label: "Beta" }];
+const ranked = (query) => searchItemsWithScoring(options, query, [{ key: "code" }, { key: "label" }]).sort((a, b) => b.similarity - a.similarity).map(({ item }) => item.code);
+check(JSON.stringify(ranked("delta&&1037")) === "[\"1037\",\"20\"]", "ranked searches know &&");
+check(JSON.stringify(ranked("norr|^beta")) === "[\"30\",\"1037\"]", "and ^ per | part");
+check(ranked("^").length === 3 && ranked(" ").length === 0, "a marker alone keeps every option");
+
+const marksIn = (text, highlight) => highlight ? findMarks(text, highlight).map(({ start, end, wildcard }) => (wildcard ? "~" : "") + text.slice(start, end)) : [];
+const marked = (query, text, key) => marksIn(text, matchHighlight(query, columns, key));
+const same = (actual, expected, message) => check(JSON.stringify(actual) === JSON.stringify(expected), `${message}: ${JSON.stringify(actual)}`);
+same(marked("between*[ordervikt]", rules[0].value, "value"), ["BETWEEN", "~ '86141' AND '86143' AND ", "[ordervikt]"], "a wildcard's text is told from the written text");
+same(marked("a*c%e", "xabcde a c e", "title"), ["a", "~b", "c", "~d", "e", "a", "~ ", "c", "~ ", "e"], "with several wildcards and matches");
+same(marked("be*tween", "between", "title"), ["be", "tween"], "a wildcard that covers nothing is not marked");
+same(marked("nord|a*c&syd", "syd abc nord", "title"), ["syd", "a", "~b", "c", "nord"], "and per part of the query");
+same(marked("ab&&priority:8", "18", "priority"), ["8"], "a column term is marked in its column");
+same(marked("ab&&priority:8", "8", "id"), [], "but not in others");
+same(marked("^nord", "Nord nord", "title"), ["Nord"], "^ marks the start only");
+same(marksIn("axb a*b ^x", literalHighlight("a*b|^x")), ["a*b", "^x"], "API searches are marked literally");
+check(literalHighlight("a") === null && matchHighlight("") === null, "a single character or nothing marks nothing");
+
+console.log(`Passed ${assertions} search syntax checks.`);

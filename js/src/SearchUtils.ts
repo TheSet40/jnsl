@@ -1,8 +1,12 @@
 /**
- * Ranked search, ported from Logex/WebClient/src/helpers/SearchUtils.ts (searchItemsWithScoring and its helpers).
- * Supports "a|b" multi search, accent-insensitive matching and a regex mode (^ - $ % * @ £ €).
- * Differences from the original: the WebClient-only stepIndex translation is left out, and in regex mode "." is
- * escaped before % and * become ".*" (the original escaped the dots of its own wildcards).
+ * Ranked search. Accents, case and spacing are ignored.
+ *
+ * - `a|b` either, `a&b` or `a&&b` both (each in any column); `&` binds tighter.
+ * - `*` and `%` stand for any text; every other character is literal.
+ * - `^` / `$` anywhere in a term: the value starts / ends with it. A leading `-` is also `^`, a trailing @ £ € also `$`.
+ * - `prio:8` searches the column named "prio" (without one, those beginning with it), and still the text "prio:8" everywhere.
+ *   `\prio:8` searches the column alone.
+ * - `\^ \$ \* \% \&` are the characters themselves.
  */
 
 export const SearchType = {
@@ -15,7 +19,15 @@ export const SearchType = {
 } as const;
 export type SearchType = (typeof SearchType)[keyof typeof SearchType];
 
-export interface SearchColumnConfig<T> {
+export interface SearchColumn {
+  key: string;
+  /** The header shown to the user, which a `name:` term can use as well as the key. */
+  name?: string;
+  /** Searched only by a term that names it, e.g. a hidden column. */
+  namedOnly?: boolean;
+}
+
+export interface SearchColumnConfig<T> extends SearchColumn {
   key: keyof T & string;
   /** Multiplies the similarity of a match in this column (default 1); lower it to rank the column's matches after others. */
   weight?: number;
@@ -77,113 +89,113 @@ export function buildNormalizedRegexStr(query: string): string {
   return regexStr;
 }
 
-export function getSearchRegex(query: string, searchType: SearchType): RegExp {
-  if (searchType === SearchType.regex) {
-    const pattern = query
-      .replace(/^-/g, "^")
-      .replace(/(@|£|€)/g, "$")
-      .replace(/\./g, "\\.")
-      .replace(/[%*]/g, ".*")
-      .replace(/\s+/g, "\\s*");
-
-    return new RegExp(pattern, "im");
-  }
-
-  const normalizedPattern = buildNormalizedRegexStr(query);
-
-  switch (searchType) {
-    case SearchType.startsWith:
-      return new RegExp("^" + normalizedPattern, "i");
-    case SearchType.endsWith:
-      return new RegExp(normalizedPattern + "$", "i");
-    case SearchType.equals:
-    case SearchType.notEquals:
-      return new RegExp("^" + normalizedPattern + "$", "i");
-    case SearchType.contains:
-    default:
-      return new RegExp(normalizedPattern, "i");
-  }
+/** One way a term can match: a pattern, in the given columns (null: every column that is not `namedOnly`). */
+interface TermPattern {
+  regex: RegExp;
+  /** The regex's sources between its wildcards. */
+  segments: string[];
+  /** The term without its markers. */
+  text: string;
+  searchType: SearchType;
+  columns: SearchColumn[] | null;
 }
 
-function matchesSearch(valueStr: string, searchValue: RegExp, searchType: SearchType): boolean {
-  const matches = searchValue.test(valueStr);
-  return searchType === SearchType.notEquals ? !matches : matches;
+/** A term matches when any of its patterns does. */
+type SearchTerm = TermPattern[];
+
+/** Stands for a wildcard while a term is parsed. */
+const WILDCARD = "\u0000";
+const ANY_TEXT = ".*?";
+/** Shorter prefixes of a column name are ordinary text, e.g. the "C" of "C:\temp". */
+const MIN_COLUMN_PREFIX_LENGTH = 2;
+const MIN_HIGHLIGHT_LENGTH = 2;
+
+function normalizeName(name: string): string {
+  return name.trim().toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
 }
 
-function getSearchableValue<T extends Record<string, unknown>>(item: T, columnKey: keyof T & string): string | null {
-  const value = item[columnKey];
+/** The columns with exactly this key or header; without any, those beginning with it. */
+function namedColumns(name: string, columns: SearchColumn[]): SearchColumn[] {
+  const wanted = normalizeName(name);
+  const withName = (matches: (candidate: string) => boolean) => columns.filter(({ key, name: header = "" }) => [key, header].some((candidate) => matches(normalizeName(candidate))));
+  const exact = wanted ? withName((candidate) => candidate === wanted) : [];
+  if (exact.length > 0 || wanted.length < MIN_COLUMN_PREFIX_LENGTH) {
+    return exact;
+  }
+  return withName((candidate) => candidate.startsWith(wanted));
+}
 
-  if (value === null || value === undefined) {
+function termSearchType(text: string, startsWith: boolean, endsWith: boolean): SearchType {
+  if (text.includes(WILDCARD)) {
+    return SearchType.regex;
+  }
+  if (startsWith && endsWith) {
+    return SearchType.equals;
+  }
+  if (startsWith) {
+    return SearchType.startsWith;
+  }
+  return endsWith ? SearchType.endsWith : SearchType.contains;
+}
+
+function buildPattern(text: string, startsWith: boolean, endsWith: boolean, columns: SearchColumn[] | null): TermPattern {
+  const segments = text.split(WILDCARD).map(buildNormalizedRegexStr);
+  if (startsWith) {
+    segments[0] = "^\\s*" + segments[0];
+  }
+  if (endsWith) {
+    segments[segments.length - 1] += "\\s*$";
+  }
+  return {
+    regex: new RegExp(segments.join(ANY_TEXT), "is"),
+    segments,
+    text: text.replace(/\0/g, ""),
+    searchType: termSearchType(text, startsWith, endsWith),
+    columns,
+  };
+}
+
+/** null for a term that asks for nothing (yet), e.g. "^" or "prio:". */
+function parseTerm(source: string, columns: SearchColumn[]): SearchTerm | null {
+  let startsWith = source.startsWith("-");
+  let endsWith = /[@£€]$/.test(source);
+  const text = source
+    .slice(startsWith ? 1 : 0, endsWith ? -1 : undefined)
+    .replace(/\\([\^$*%&])|[\^$]|[*%]+/g, (marker, escaped?: string) => {
+      if (escaped) {
+        return escaped;
+      }
+      if (marker === "^") {
+        startsWith = true;
+        return "";
+      }
+      if (marker === "$") {
+        endsWith = true;
+        return "";
+      }
+      return WILDCARD;
+    })
+    .trim();
+  if (!text) {
     return null;
   }
 
-  if (typeof value === "boolean") {
-    return value ? "true" : "false";
+  const anywhere = buildPattern(text, startsWith, endsWith, null);
+  const colon = text.indexOf(":");
+  if (colon < 0) {
+    return [anywhere];
   }
-
-  return String(value);
-}
-
-/**
- * Every item matching the query in one of the columns, with the similarity of the first matching column.
- * Results keep the order of `items`; sort by `similarity` to rank them.
- */
-export function searchItemsWithScoring<T extends Record<string, unknown>>(
-  items: T[],
-  query: string,
-  columns: SearchColumnConfig<T>[],
-  searchType?: SearchType
-): ScoredSearchResult<T>[] {
-  const queryParts = splitQuery(query);
-
-  if (queryParts.length === 0) {
-    return [];
+  const columnsOnly = text.startsWith("\\");
+  const named = namedColumns(text.slice(columnsOnly ? 1 : 0, colon), columns);
+  if (named.length === 0) {
+    return [anywhere];
   }
-
-  if (queryParts.length > 1) {
-    const matchedMap = new Map<T, ScoredSearchResult<T>>();
-
-    for (const part of queryParts) {
-      for (const res of searchItemsWithScoring(items, part, columns, searchType)) {
-        const existing = matchedMap.get(res.item);
-        if (!existing || res.similarity > existing.similarity) {
-          matchedMap.set(res.item, res);
-        }
-      }
-    }
-
-    return items.flatMap((item) => {
-      const scored = matchedMap.get(item);
-      return scored ? [scored] : [];
-    });
+  const value = text.slice(colon + 1).trim();
+  if (!value) {
+    return null;
   }
-
-  const singleQuery = queryParts[0];
-  const determinedSearchType = searchType ?? determineSearchType(singleQuery);
-  const searchValue = getSearchRegex(singleQuery, determinedSearchType);
-  const results: ScoredSearchResult<T>[] = [];
-
-  for (const item of items) {
-    for (const column of columns) {
-      const valueStr = getSearchableValue(item, column.key);
-
-      if (valueStr === null) {
-        continue;
-      }
-
-      if (matchesSearch(valueStr, searchValue, determinedSearchType)) {
-        results.push({
-          item,
-          matchedColumn: column.key,
-          similarity: calculateSimilarity(valueStr, singleQuery, determinedSearchType, searchValue) * (column.weight ?? 1),
-        });
-
-        break;
-      }
-    }
-  }
-
-  return results;
+  const inColumns = buildPattern(value, startsWith, endsWith, named);
+  return columnsOnly ? [inColumns] : [inColumns, anywhere];
 }
 
 /** The query's "|" parts, trimmed, without empty ones. */
@@ -191,35 +203,156 @@ export function splitQuery(query: string): string[] {
   return query.split("|").map((part) => part.trim()).filter((part) => part.length > 0);
 }
 
-export type ValuesMatcher = (values: unknown[]) => boolean;
+/** The terms between unescaped "&" or "&&". */
+function splitTerms(part: string): string[] {
+  return part.match(/(?:\\&|[^&])+/g) ?? [];
+}
 
-let lastMatcher: { query: string; matcher: ValuesMatcher } | null = null;
+/** The "|" parts, each as the terms that must all match. Parts without terms are left out. */
+function parseQuery(query: string, columns: SearchColumn[]): SearchTerm[][] {
+  return splitQuery(query)
+    .map((part) => splitTerms(part).flatMap((term) => {
+      const parsed = parseTerm(term.trim(), columns);
+      return parsed ? [parsed] : [];
+    }))
+    .filter((terms) => terms.length > 0);
+}
+
+function searchesColumn(pattern: TermPattern, column: SearchColumn | undefined): boolean {
+  return pattern.columns ? column !== undefined && pattern.columns.includes(column) : !column?.namedOnly;
+}
+
+function searchableText(value: unknown): string | null {
+  return value === null || value === undefined ? null : String(value);
+}
+
+function scoreTerm<T extends Record<string, unknown>>(item: T, term: SearchTerm, columns: SearchColumnConfig<T>[]): ScoredSearchResult<T> | null {
+  for (const pattern of term) {
+    for (const column of columns) {
+      const text = searchesColumn(pattern, column) ? searchableText(item[column.key]) : null;
+      if (text !== null && pattern.regex.test(text)) {
+        const similarity = calculateSimilarity(text, pattern.text, pattern.searchType, pattern.regex) * (column.weight ?? 1);
+        return { item, matchedColumn: column.key, similarity };
+      }
+    }
+  }
+  return null;
+}
+
+/** The weakest of the terms' matches, or null unless all of them match. */
+function scoreTerms<T extends Record<string, unknown>>(item: T, terms: SearchTerm[], columns: SearchColumnConfig<T>[]): ScoredSearchResult<T> | null {
+  let weakest: ScoredSearchResult<T> | null = null;
+  for (const term of terms) {
+    const scored = scoreTerm(item, term, columns);
+    if (!scored) {
+      return null;
+    }
+    if (!weakest || scored.similarity < weakest.similarity) {
+      weakest = scored;
+    }
+  }
+  return weakest;
+}
 
 /**
- * WebClient's searchItems as a predicate: true when any value matches any "|" part of `query` (each part with
- * its own search type: contains, or the regex mode for ^ - $ % * @ £ €). Values are tested one by one, so a
- * match never spans two fields; null and undefined never match. An empty query matches everything.
- * The regexes are built once per query (the last query is cached, so per-row callers stay cheap).
+ * Every item matching the query, with the similarity of the first matching column (the best "|" part's; the
+ * weakest "&" term's). Results keep the order of `items`; sort by `similarity` to rank them. A query without
+ * any terms matches nothing when it is blank, else (e.g. "^") everything.
  */
-export function createMatcher(query: string): ValuesMatcher {
-  if (lastMatcher?.query === query) {
-    return lastMatcher.matcher;
+export function searchItemsWithScoring<T extends Record<string, unknown>>(
+  items: T[],
+  query: string,
+  columns: SearchColumnConfig<T>[]
+): ScoredSearchResult<T>[] {
+  const parts = parseQuery(query, columns);
+
+  if (parts.length === 0) {
+    return splitQuery(query).length === 0 || columns.length === 0 ? [] : items.map((item) => ({ item, matchedColumn: columns[0].key, similarity: 1 }));
   }
-  const parts = splitQuery(query).map((part) => {
-    const searchType = determineSearchType(part);
-    return { searchType, regex: getSearchRegex(part, searchType) };
-  });
-  const matcher: ValuesMatcher = parts.length === 0
-    ? () => true
-    : (values) => values.some((value) => {
-      if (value === null || value === undefined) {
-        return false;
+
+  return items.flatMap((item) => {
+    let best: ScoredSearchResult<T> | null = null;
+    for (const terms of parts) {
+      const scored = scoreTerms(item, terms, columns);
+      if (scored && (!best || scored.similarity > best.similarity)) {
+        best = scored;
       }
-      const text = typeof value === "boolean" ? (value ? "true" : "false") : String(value);
-      return parts.some(({ regex, searchType }) => matchesSearch(text, regex, searchType));
+    }
+    return best ? [best] : [];
+  });
+}
+
+export type ValuesMatcher = (values: unknown[]) => boolean;
+
+/**
+ * The query as a predicate over a row's values. Values are tested one by one, so a term never spans two fields;
+ * null and undefined never match. An empty query matches everything. `columns` describes the values in order and
+ * is only needed for `name:` terms. The regexes are built here: create the matcher once per search, not per row.
+ */
+export function createMatcher(query: string, columns: SearchColumn[] = []): ValuesMatcher {
+  const parts = parseQuery(query, columns);
+  if (parts.length === 0) {
+    return () => true;
+  }
+  return (values) => {
+    const texts = values.map(searchableText);
+    const matchesPattern = (pattern: TermPattern) => texts.some((text, index) => text !== null && searchesColumn(pattern, columns[index]) && pattern.regex.test(text));
+    return parts.some((terms) => terms.every((term) => term.some(matchesPattern)));
+  };
+}
+
+/** What a search marks in a text: the regex captures all it matches, piece by piece. */
+export interface SearchHighlight {
+  regex: RegExp;
+  /** Whether each capture group is the text a wildcard covered. */
+  wildcardGroups: boolean[];
+}
+
+export interface SearchMark {
+  start: number;
+  end: number;
+  /** Covered by a `*` or `%`, rather than written in the query. */
+  wildcard: boolean;
+}
+
+/** Each pattern as its sources between wildcards. */
+function buildHighlight(patterns: string[][]): SearchHighlight | null {
+  if (patterns.length === 0) {
+    return null;
+  }
+  const source = patterns.map((segments) => segments.map((segment) => `(${segment})`).join(`(${ANY_TEXT})`)).join("|");
+  return {
+    regex: new RegExp(source, "gis"),
+    wildcardGroups: patterns.flatMap((segments) => segments.flatMap((_segment, index) => index === 0 ? [false] : [true, false])),
+  };
+}
+
+/** Marks the "|" parts of two or more characters as literal text, as the API searches them; null when there are none. */
+export function literalHighlight(query: string): SearchHighlight | null {
+  return buildHighlight(splitQuery(query).filter((part) => part.length >= MIN_HIGHLIGHT_LENGTH).map((part) => [buildNormalizedRegexStr(part)]));
+}
+
+/** Marks what the query matched in a text, or in the text of one of `columns`; null when nothing is to be marked. */
+export function matchHighlight(query: string, columns: SearchColumn[] = [], columnKey?: string): SearchHighlight | null {
+  const column = columns.find(({ key }) => key === columnKey);
+  const patterns = parseQuery(query, columns).flat(2).filter((pattern) => searchesColumn(pattern, column) && pattern.text.length >= (pattern.columns ? 1 : MIN_HIGHLIGHT_LENGTH));
+  return buildHighlight(patterns.map((pattern) => pattern.segments));
+}
+
+/** The marked pieces of a text, in order. */
+export function findMarks(text: string, { regex, wildcardGroups }: SearchHighlight): SearchMark[] {
+  const marks: SearchMark[] = [];
+  for (const match of text.matchAll(regex)) {
+    let start = match.index ?? 0;
+    wildcardGroups.forEach((wildcard, group) => {
+      const length = match[group + 1]?.length ?? 0;
+      if (length > 0) {
+        marks.push({ start, end: start + length, wildcard });
+        start += length;
+      }
     });
-  lastMatcher = { query, matcher };
-  return matcher;
+  }
+  return marks;
 }
 
 function calculateSimilarity(valueStr: string, query: string, searchType: SearchType, searchValue: RegExp): number {
@@ -274,21 +407,4 @@ function calculateSimilarity(valueStr: string, query: string, searchType: Search
   }
 
   return similarity;
-}
-
-export function determineSearchType(query: string): SearchType {
-  const trimmedQuery = query.trim();
-
-  if (
-    trimmedQuery.startsWith("^") ||
-    trimmedQuery.startsWith("-") ||
-    trimmedQuery.endsWith("$") ||
-    trimmedQuery.includes("%") ||
-    trimmedQuery.includes("*") ||
-    /[@£€]$/.test(trimmedQuery)
-  ) {
-    return SearchType.regex;
-  }
-
-  return SearchType.contains;
 }
