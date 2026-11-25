@@ -2,7 +2,7 @@
  * Ranked search. Accents, case and spacing are ignored.
  *
  * - `a|b` either, `a&b` or `a&&b` both (each in any column); `&` binds tighter.
- * - `*` and `%` stand for any text; every other character is literal.
+ * - `*` and `%` stand for any text, as little as possible; doubled (`**`), as much as possible. Every other character is literal.
  * - `^` / `$` anywhere in a term: the value starts / ends with it. A leading `-` is also `^`, a trailing @ £ € also `$`.
  * - `prio:8` searches the column named "prio" (without one, those beginning with it), and still the text "prio:8" everywhere.
  *   `\prio:8` searches the column alone.
@@ -92,8 +92,8 @@ export function buildNormalizedRegexStr(query: string): string {
 /** One way a term can match: a pattern, in the given columns (null: every column that is not `namedOnly`). */
 interface TermPattern {
   regex: RegExp;
-  /** The regex's sources between its wildcards. */
-  segments: string[];
+  /** The regex's sources in order: what the term says at the even indexes, its wildcards at the odd. */
+  pieces: string[];
   /** The term without its markers. */
   text: string;
   searchType: SearchType;
@@ -103,9 +103,11 @@ interface TermPattern {
 /** A term matches when any of its patterns does. */
 type SearchTerm = TermPattern[];
 
-/** Stands for a wildcard while a term is parsed. */
-const WILDCARD = "\u0000";
-const ANY_TEXT = ".*?";
+/** Stand for a term's wildcards while it is parsed (private-use characters). */
+const LAZY_WILDCARD = "\uE000";
+const GREEDY_WILDCARD = "\uE001";
+const WILDCARD_SOURCES: Record<string, string> = { [LAZY_WILDCARD]: ".*?", [GREEDY_WILDCARD]: ".*" };
+const WILDCARDS = /([\uE000\uE001])/;
 /** Shorter prefixes of a column name are ordinary text, e.g. the "C" of "C:\temp". */
 const MIN_COLUMN_PREFIX_LENGTH = 2;
 const MIN_HIGHLIGHT_LENGTH = 2;
@@ -125,8 +127,8 @@ function namedColumns(name: string, columns: SearchColumn[]): SearchColumn[] {
   return withName((candidate) => candidate.startsWith(wanted));
 }
 
-function termSearchType(text: string, startsWith: boolean, endsWith: boolean): SearchType {
-  if (text.includes(WILDCARD)) {
+function termSearchType(hasWildcard: boolean, startsWith: boolean, endsWith: boolean): SearchType {
+  if (hasWildcard) {
     return SearchType.regex;
   }
   if (startsWith && endsWith) {
@@ -139,18 +141,19 @@ function termSearchType(text: string, startsWith: boolean, endsWith: boolean): S
 }
 
 function buildPattern(text: string, startsWith: boolean, endsWith: boolean, columns: SearchColumn[] | null): TermPattern {
-  const segments = text.split(WILDCARD).map(buildNormalizedRegexStr);
+  const parts = text.split(WILDCARDS);
+  const pieces = parts.map((part) => WILDCARD_SOURCES[part] ?? buildNormalizedRegexStr(part));
   if (startsWith) {
-    segments[0] = "^\\s*" + segments[0];
+    pieces[0] = "^\\s*" + pieces[0];
   }
   if (endsWith) {
-    segments[segments.length - 1] += "\\s*$";
+    pieces[pieces.length - 1] += "\\s*$";
   }
   return {
-    regex: new RegExp(segments.join(ANY_TEXT), "is"),
-    segments,
-    text: text.replace(/\0/g, ""),
-    searchType: termSearchType(text, startsWith, endsWith),
+    regex: new RegExp(pieces.join(""), "is"),
+    pieces,
+    text: parts.filter((part) => !WILDCARD_SOURCES[part]).join(""),
+    searchType: termSearchType(parts.length > 1, startsWith, endsWith),
     columns,
   };
 }
@@ -173,7 +176,7 @@ function parseTerm(source: string, columns: SearchColumn[]): SearchTerm | null {
         endsWith = true;
         return "";
       }
-      return WILDCARD;
+      return marker.length > 1 ? GREEDY_WILDCARD : LAZY_WILDCARD;
     })
     .trim();
   if (!text) {
@@ -315,15 +318,15 @@ export interface SearchMark {
   wildcard: boolean;
 }
 
-/** Each pattern as its sources between wildcards. */
+/** Each pattern as its pieces, see TermPattern. */
 function buildHighlight(patterns: string[][]): SearchHighlight | null {
   if (patterns.length === 0) {
     return null;
   }
-  const source = patterns.map((segments) => segments.map((segment) => `(${segment})`).join(`(${ANY_TEXT})`)).join("|");
+  const source = patterns.map((pieces) => pieces.map((piece) => `(${piece})`).join("")).join("|");
   return {
     regex: new RegExp(source, "gis"),
-    wildcardGroups: patterns.flatMap((segments) => segments.flatMap((_segment, index) => index === 0 ? [false] : [true, false])),
+    wildcardGroups: patterns.flatMap((pieces) => pieces.map((_piece, index) => index % 2 === 1)),
   };
 }
 
@@ -336,7 +339,7 @@ export function literalHighlight(query: string): SearchHighlight | null {
 export function matchHighlight(query: string, columns: SearchColumn[] = [], columnKey?: string): SearchHighlight | null {
   const column = columns.find(({ key }) => key === columnKey);
   const patterns = parseQuery(query, columns).flat(2).filter((pattern) => searchesColumn(pattern, column) && pattern.text.length >= (pattern.columns ? 1 : MIN_HIGHLIGHT_LENGTH));
-  return buildHighlight(patterns.map((pattern) => pattern.segments));
+  return buildHighlight(patterns.map((pattern) => pattern.pieces));
 }
 
 /** The marked pieces of a text, in order. */

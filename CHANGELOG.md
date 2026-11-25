@@ -2,6 +2,10 @@
 
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## 1.1.0 (2026-11-25)
+
+- `**` (or `%%`) is a greedy wildcard: it finds the same rows as `*` but covers as much as possible, so marks reach the last match.
+
 ## 1.0.0 (2026-11-25)
 
 The search syntax. Breaking: a query is no longer plain text or a regex as a whole; every part is parsed the same way.

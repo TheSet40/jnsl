@@ -21,6 +21,7 @@ Accents, case and spacing are optional. Every character is literal except:
 | `a\|b` | either |
 | `a & b`, `a && b` | both, each in any column; `&` binds tighter than `\|` |
 | `dhl*oslo`, `dhl%oslo` | any text between |
+| `dhl**oslo` | any text between, as much as possible: the same rows, marked to the last match |
 | `^dhl`, `dhl$`, `^dhl$` | the value starts with, ends with, is exactly; anywhere in the term (a leading `-` is `^`, a trailing `@`, `£` or `€` is `$`) |
 | `prio:8` | `8` in the column whose key or header is `prio` (else those beginning with it), and the text `prio:8` |
 | `\prio:8` | only in the column |

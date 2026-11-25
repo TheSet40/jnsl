@@ -41,6 +41,8 @@ function finds(query, ids, message) {
 // 1. Wildcards between literal text.
 finds("between*[ordervikt] > '30'", [1], "* finds text in order, brackets literal");
 finds("[ordervikt] > '30'*between", [2], "* also spans line breaks");
+finds("between**[ordervikt] > '30'", [1], "** finds the same rows");
+finds("^[ordervikt]**'86143'$", [2], "also between ^ and $");
 finds("between%[vikt] > '30'", [4], "% is the same wildcard");
 finds("(netto)", [4], "parentheses are literal");
 finds("^(netto", [], "an unbalanced parenthesis is no error");
@@ -94,6 +96,12 @@ const marked = (query, text, key) => marksIn(text, matchHighlight(query, columns
 const same = (actual, expected, message) => check(JSON.stringify(actual) === JSON.stringify(expected), `${message}: ${JSON.stringify(actual)}`);
 same(marked("between*[ordervikt]", rules[0].value, "value"), ["BETWEEN", "~ '86141' AND '86143' AND ", "[ordervikt]"], "a wildcard's text is told from the written text");
 same(marked("a*c%e", "xabcde a c e", "title"), ["a", "~b", "c", "~d", "e", "a", "~ ", "c", "~ ", "e"], "with several wildcards and matches");
+same(marked("a*c", "a1c2c", "title"), ["a", "~1", "c"], "* reaches to the first match");
+same(marked("a**c", "a1c2c", "title"), ["a", "~1c2", "c"], "** reaches to the last");
+same(marked("a%%c", "a1c2c", "title"), ["a", "~1c2", "c"], "as does %%");
+same(marked("ab**", "xabcd", "title"), ["ab", "~cd"], "** last reaches to the end");
+same(marked("a*c**e", "abccdede", "title"), ["a", "~b", "c", "~cded", "e"], "both kinds in one term");
+same(marked("a**\\*", "a*b*c", "title"), ["a", "~*b", "*"], "beside an escaped *");
 same(marked("be*tween", "between", "title"), ["be", "tween"], "a wildcard that covers nothing is not marked");
 same(marked("nord|a*c&syd", "syd abc nord", "title"), ["syd", "a", "~b", "c", "nord"], "and per part of the query");
 same(marked("ab&&priority:8", "18", "priority"), ["8"], "a column term is marked in its column");
