@@ -4,9 +4,11 @@
  * - `a|b` either, `a&b` or `a&&b` both (each in any column); `&` binds tighter.
  * - `*` and `%` stand for any text, as little as possible; doubled (`**`), as much as possible. Every other character is literal.
  * - `^` / `$` anywhere in a term: the value starts / ends with it. A leading `-` is also `^`, a trailing @ £ € also `$`.
- * - `prio:8` searches the column named "prio" (without one, those beginning with it), and still the text "prio:8" everywhere.
+ * - `prio:8` searches the column named "prio" (without one, the only column beginning with it), and still the text "prio:8" everywhere.
  *   `\prio:8` searches the column alone.
- * - `\^ \$ \* \% \&` are the characters themselves.
+ * - `*!` excludes what follows it: `bring*!export` is `bring` without `export` anywhere after it. A term that starts
+ *   with it is about the whole row: `*!test` (or `prio:*!8`) finds the rows where no searched column matches.
+ * - `\^ \$ \* \% \& \!` are the characters themselves.
  */
 
 export const SearchType = {
@@ -92,39 +94,55 @@ export function buildNormalizedRegexStr(query: string): string {
 /** One way a term can match: a pattern, in the given columns (null: every column that is not `namedOnly`). */
 interface TermPattern {
   regex: RegExp;
-  /** The regex's sources in order: what the term says at the even indexes, its wildcards at the odd. */
-  pieces: string[];
+  /** The regex's sources in order. */
+  pieces: PatternPiece[];
   /** The term without its markers. */
   text: string;
   searchType: SearchType;
   columns: SearchColumn[] | null;
 }
 
-/** A term matches when any of its patterns does. */
-type SearchTerm = TermPattern[];
+interface PatternPiece {
+  source: string;
+  /** Matches what a `*` covers, rather than written text. */
+  wildcard: boolean;
+}
 
-/** Stand for a term's wildcards while it is parsed (private-use characters). */
+/** A term matches when any of its patterns matches one of its columns, or, `negated`, when none does. */
+interface SearchTerm {
+  patterns: TermPattern[];
+  negated: boolean;
+}
+
+/** Stand for a term's markers while it is parsed (private-use characters). */
 const LAZY_WILDCARD = "\uE000";
 const GREEDY_WILDCARD = "\uE001";
+/** `*!`: the text up to the next marker must not come after this point. */
+const NOT_AFTER = "\uE002";
 const WILDCARD_SOURCES: Record<string, string> = { [LAZY_WILDCARD]: ".*?", [GREEDY_WILDCARD]: ".*" };
-const WILDCARDS = /([\uE000\uE001])/;
-/** Shorter prefixes of a column name are ordinary text, e.g. the "C" of "C:\temp". */
-const MIN_COLUMN_PREFIX_LENGTH = 2;
+const MARKERS = /([\uE000-\uE002])/;
 const MIN_HIGHLIGHT_LENGTH = 2;
 
 function normalizeName(name: string): string {
   return name.trim().toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
 }
 
-/** The columns with exactly this key or header; without any, those beginning with it. */
+/**
+ * The columns with exactly this key or header; without any, the one column whose key or header begins with it.
+ * A beginning that several columns share names none, so `n` is no column beside "name" and "number", while `nu` is.
+ */
 function namedColumns(name: string, columns: SearchColumn[]): SearchColumn[] {
   const wanted = normalizeName(name);
+  if (!wanted) {
+    return [];
+  }
   const withName = (matches: (candidate: string) => boolean) => columns.filter(({ key, name: header = "" }) => [key, header].some((candidate) => matches(normalizeName(candidate))));
-  const exact = wanted ? withName((candidate) => candidate === wanted) : [];
-  if (exact.length > 0 || wanted.length < MIN_COLUMN_PREFIX_LENGTH) {
+  const exact = withName((candidate) => candidate === wanted);
+  if (exact.length > 0) {
     return exact;
   }
-  return withName((candidate) => candidate.startsWith(wanted));
+  const beginning = withName((candidate) => candidate.startsWith(wanted));
+  return beginning.length === 1 ? beginning : [];
 }
 
 function termSearchType(hasWildcard: boolean, startsWith: boolean, endsWith: boolean): SearchType {
@@ -141,18 +159,36 @@ function termSearchType(hasWildcard: boolean, startsWith: boolean, endsWith: boo
 }
 
 function buildPattern(text: string, startsWith: boolean, endsWith: boolean, columns: SearchColumn[] | null): TermPattern {
-  const parts = text.split(WILDCARDS);
-  const pieces = parts.map((part) => WILDCARD_SOURCES[part] ?? buildNormalizedRegexStr(part));
-  if (startsWith) {
-    pieces[0] = "^\\s*" + pieces[0];
+  // Text and markers alternate: a marker is always followed by the text up to the next one.
+  const parts = text.split(MARKERS);
+  const pieces: PatternPiece[] = [];
+  const written: string[] = [];
+  for (let index = 0; index < parts.length; index++) {
+    const part = parts[index];
+    if (part === NOT_AFTER) {
+      const excluded = parts[++index].trim();
+      if (excluded) {
+        pieces.push({ source: `(?!.*?${buildNormalizedRegexStr(excluded)})`, wildcard: false });
+      }
+    } else if (WILDCARD_SOURCES[part]) {
+      pieces.push({ source: WILDCARD_SOURCES[part], wildcard: true });
+    } else {
+      pieces.push({ source: buildNormalizedRegexStr(part), wildcard: false });
+      written.push(part);
+    }
+  }
+  // An exclusion with nothing before it holds at the end of any value, so it is read from the value's start
+  // (a term only starts with one when it is excluded twice, `*!*!x`).
+  if (startsWith || (parts[0] === "" && parts[1] === NOT_AFTER)) {
+    pieces.unshift({ source: startsWith ? "^\\s*" : "^", wildcard: false });
   }
   if (endsWith) {
-    pieces[pieces.length - 1] += "\\s*$";
+    pieces.push({ source: "\\s*$", wildcard: false });
   }
   return {
-    regex: new RegExp(pieces.join(""), "is"),
+    regex: new RegExp(pieces.map((piece) => piece.source).join(""), "is"),
     pieces,
-    text: parts.filter((part) => !WILDCARD_SOURCES[part]).join(""),
+    text: written.join(""),
     searchType: termSearchType(parts.length > 1, startsWith, endsWith),
     columns,
   };
@@ -164,7 +200,7 @@ function parseTerm(source: string, columns: SearchColumn[]): SearchTerm | null {
   let endsWith = /[@£€]$/.test(source);
   const text = source
     .slice(startsWith ? 1 : 0, endsWith ? -1 : undefined)
-    .replace(/\\([\^$*%&])|[\^$]|[*%]+/g, (marker, escaped?: string) => {
+    .replace(/\\([\^$*%&!])|[\^$]|[*%]+!?/g, (marker, escaped?: string) => {
       if (escaped) {
         return escaped;
       }
@@ -176,29 +212,40 @@ function parseTerm(source: string, columns: SearchColumn[]): SearchTerm | null {
         endsWith = true;
         return "";
       }
+      if (marker.endsWith("!")) {
+        return NOT_AFTER;
+      }
       return marker.length > 1 ? GREEDY_WILDCARD : LAZY_WILDCARD;
     })
     .trim();
-  if (!text) {
+  // A row may match a term in one column and not in another, so an exclusion at the start is read for the whole row.
+  const negated = text.startsWith(NOT_AFTER);
+  const body = text.slice(negated ? 1 : 0).trim();
+  if (!body) {
     return null;
   }
 
-  const anywhere = buildPattern(text, startsWith, endsWith, null);
-  const colon = text.indexOf(":");
+  const anywhere = buildPattern(body, startsWith, endsWith, null);
+  const colon = body.indexOf(":");
   if (colon < 0) {
-    return [anywhere];
+    return { patterns: [anywhere], negated };
   }
-  const columnsOnly = text.startsWith("\\");
-  const named = namedColumns(text.slice(columnsOnly ? 1 : 0, colon), columns);
+  const columnsOnly = body.startsWith("\\");
+  const named = namedColumns(body.slice(columnsOnly ? 1 : 0, colon), columns);
   if (named.length === 0) {
-    return [anywhere];
+    return { patterns: [anywhere], negated };
   }
-  const value = text.slice(colon + 1).trim();
-  if (!value) {
+  const value = body.slice(colon + 1).trim();
+  const valueNegated = value.startsWith(NOT_AFTER);
+  const excluded = value.slice(valueNegated ? 1 : 0).trim();
+  if (!excluded) {
     return null;
   }
-  const inColumns = buildPattern(value, startsWith, endsWith, named);
-  return columnsOnly ? [inColumns] : [inColumns, anywhere];
+  const inColumns = buildPattern(excluded, startsWith, endsWith, named);
+  if (valueNegated) {
+    return { patterns: [inColumns], negated: !negated };
+  }
+  return { patterns: columnsOnly ? [inColumns] : [inColumns, anywhere], negated };
 }
 
 /** The query's "|" parts, trimmed, without empty ones. */
@@ -230,7 +277,11 @@ function searchableText(value: unknown): string | null {
 }
 
 function scoreTerm<T extends Record<string, unknown>>(item: T, term: SearchTerm, columns: SearchColumnConfig<T>[]): ScoredSearchResult<T> | null {
-  for (const pattern of term) {
+  if (term.negated) {
+    const found = scoreTerm(item, { ...term, negated: false }, columns);
+    return found || columns.length === 0 ? null : { item, matchedColumn: columns[0].key, similarity: 1 };
+  }
+  for (const pattern of term.patterns) {
     for (const column of columns) {
       const text = searchesColumn(pattern, column) ? searchableText(item[column.key]) : null;
       if (text !== null && pattern.regex.test(text)) {
@@ -300,7 +351,7 @@ export function createMatcher(query: string, columns: SearchColumn[] = []): Valu
   return (values) => {
     const texts = values.map(searchableText);
     const matchesPattern = (pattern: TermPattern) => texts.some((text, index) => text !== null && searchesColumn(pattern, columns[index]) && pattern.regex.test(text));
-    return parts.some((terms) => terms.every((term) => term.some(matchesPattern)));
+    return parts.some((terms) => terms.every((term) => term.patterns.some(matchesPattern) !== term.negated));
   };
 }
 
@@ -319,26 +370,26 @@ export interface SearchMark {
 }
 
 /** Each pattern as its pieces, see TermPattern. */
-function buildHighlight(patterns: string[][]): SearchHighlight | null {
+function buildHighlight(patterns: PatternPiece[][]): SearchHighlight | null {
   if (patterns.length === 0) {
     return null;
   }
-  const source = patterns.map((pieces) => pieces.map((piece) => `(${piece})`).join("")).join("|");
+  const source = patterns.map((pieces) => pieces.map((piece) => `(${piece.source})`).join("")).join("|");
   return {
     regex: new RegExp(source, "gis"),
-    wildcardGroups: patterns.flatMap((pieces) => pieces.map((_piece, index) => index % 2 === 1)),
+    wildcardGroups: patterns.flatMap((pieces) => pieces.map((piece) => piece.wildcard)),
   };
 }
 
 /** Marks the "|" parts of two or more characters as literal text, as the API searches them; null when there are none. */
 export function literalHighlight(query: string): SearchHighlight | null {
-  return buildHighlight(splitQuery(query).filter((part) => part.length >= MIN_HIGHLIGHT_LENGTH).map((part) => [buildNormalizedRegexStr(part)]));
+  return buildHighlight(splitQuery(query).filter((part) => part.length >= MIN_HIGHLIGHT_LENGTH).map((part) => [{ source: buildNormalizedRegexStr(part), wildcard: false }]));
 }
 
 /** Marks what the query matched in a text, or in the text of one of `columns`; null when nothing is to be marked. */
 export function matchHighlight(query: string, columns: SearchColumn[] = [], columnKey?: string): SearchHighlight | null {
   const column = columns.find(({ key }) => key === columnKey);
-  const patterns = parseQuery(query, columns).flat(2).filter((pattern) => searchesColumn(pattern, column) && pattern.text.length >= (pattern.columns ? 1 : MIN_HIGHLIGHT_LENGTH));
+  const patterns = parseQuery(query, columns).flat().filter((term) => !term.negated).flatMap((term) => term.patterns).filter((pattern) => searchesColumn(pattern, column) && pattern.text.length >= (pattern.columns ? 1 : MIN_HIGHLIGHT_LENGTH));
   return buildHighlight(patterns.map((pattern) => pattern.pieces));
 }
 

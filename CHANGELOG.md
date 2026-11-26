@@ -2,6 +2,12 @@
 
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## 1.2.0 (2026-11-26)
+
+- `*!` excludes what follows it: `bring*!export` is `bring` without `export` anywhere after it; `\!` is the character.
+- A term that starts with `*!` is about the whole row: `*!test` finds the rows where no searched column has `test`, `prio:*!8` those where the column has no 8.
+- A column name may be any beginning, one letter included, when exactly one column's key or header has it; a beginning several columns share names none.
+
 ## 1.1.0 (2026-11-25)
 
 - `**` (or `%%`) is a greedy wildcard: it finds the same rows as `*` but covers as much as possible, so marks reach the last match.
