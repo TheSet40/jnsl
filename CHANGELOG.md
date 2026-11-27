@@ -2,6 +2,10 @@
 
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## 1.3.0 (2026-11-27)
+
+- A lone `!` that begins a term, or a column term's value, is short for `*!`: `!test`, `value:!test`.
+
 ## 1.2.0 (2026-11-26)
 
 - `*!` excludes what follows it: `bring*!export` is `bring` without `export` anywhere after it; `\!` is the character.

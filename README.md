@@ -23,7 +23,7 @@ Accents, case and spacing are optional. Every character is literal except:
 | `dhl*oslo`, `dhl%oslo` | any text between |
 | `dhl**oslo` | any text between, as much as possible: the same rows, marked to the last match |
 | `dhl*!oslo` | `dhl` without `oslo` anywhere after it |
-| `*!oslo`, `prio:*!8` | rows where no searched column (or not that column) matches |
+| `*!oslo`, `prio:*!8` (or `!oslo`, `prio:!8`) | rows where no searched column (or not that column) matches |
 | `^dhl`, `dhl$`, `^dhl$` | the value starts with, ends with, is exactly; anywhere in the term (a leading `-` is `^`, a trailing `@`, `£` or `€` is `$`) |
 | `prio:8` | `8` in the column whose key or header is `prio` (else those beginning with it), and the text `prio:8` |
 | `prio:8` | `8` in the column whose key or header is `prio` (else the only column beginning with it), and the text `prio:8` |

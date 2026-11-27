@@ -8,6 +8,7 @@
  *   `\prio:8` searches the column alone.
  * - `*!` excludes what follows it: `bring*!export` is `bring` without `export` anywhere after it. A term that starts
  *   with it is about the whole row: `*!test` (or `prio:*!8`) finds the rows where no searched column matches.
+ *   There a lone `!` is enough: `!test`, `prio:!8`.
  * - `\^ \$ \* \% \& \!` are the characters themselves.
  */
 
@@ -200,7 +201,8 @@ function parseTerm(source: string, columns: SearchColumn[]): SearchTerm | null {
   let endsWith = /[@£€]$/.test(source);
   const text = source
     .slice(startsWith ? 1 : 0, endsWith ? -1 : undefined)
-    .replace(/\\([\^$*%&!])|[\^$]|[*%]+!?/g, (marker, escaped?: string) => {
+    // A `!` that begins the term or the value after its first colon is short for `*!`.
+    .replace(/\\([\^$*%&!])|[\^$]|[*%]+!?|(?<=^[\s^]*|^[^:]*:[\s^]*)!/g, (marker, escaped?: string) => {
       if (escaped) {
         return escaped;
       }
