@@ -1,0 +1,237 @@
+[
+  {
+    "name": "rules: wildcards, &, column terms, ^ and $",
+    "columns": [{"key":"id","name":"Id"}, {"key":"value","name":"Värde"}, {"key":"title","name":"Titel"}, {"key":"priority","name":"Prioritet"}, {"key":"hidden","name":"Dold","namedOnly":true}],
+    "rows": [
+      [1,"[RecPostnr] BETWEEN '86141' AND '86143' AND [ordervikt] > '30'","Nord",8,"x"],
+      [2,"[ordervikt] > '30' AND\n[RecPostnr] BETWEEN '86141' AND '86143'","Syd",18,"x"],
+      [3,"[ordervikt]>'30'","8 pall&lager",2,"x"],
+      [4,"[RecPostnr] between '1' and '2' AND [vikt] > '30'","Lager, pall 5$ (netto)",5,"gömd"],
+      [5,"[flakmeter] = '2'","prio:8 i texten",null,null]
+    ],
+    "checks": [
+      {"name":"* finds text in order, brackets literal","query":"between*[ordervikt] > '30'","matches":[0]},
+      {"name":"* also spans line breaks","query":"[ordervikt] > '30'*between","matches":[1]},
+      {"name":"** finds the same rows","query":"between**[ordervikt] > '30'","matches":[0]},
+      {"name":"also between ^ and $","query":"^[ordervikt]**'86143'$","matches":[1]},
+      {"name":"*! leaves out rows where the text comes after","query":"between*!ordervikt","matches":[1,3]},
+      {"name":"also with ^","query":"^[RecPostnr]*!ordervikt","matches":[3]},
+      {"name":"**! is the same","query":"between**!ordervikt","matches":[1,3]},
+      {"name":"an exclusion without text yet asks for nothing more","query":"between*!","matches":[0,1,3]},
+      {"name":"and is followed by more of the term","query":"between*!ordervikt*86143","matches":[1]},
+      {"name":"*! first: rows where no column has the text","query":"*!ordervikt","matches":[3,4]},
+      {"name":"also with ^","query":"*!^[RecPostnr]","matches":[1,2,4]},
+      {"name":"two exclusions","query":"*!pall & *!syd","matches":[0,4]},
+      {"name":"in one column","query":"title:*!pall","matches":[0,1,4]},
+      {"name":"or for a column term","query":"*!prio:8","matches":[2,3]},
+      {"name":"an exclusion without text yet asks for nothing","query":"*!","matches":[0,1,2,3,4]},
+      {"name":"a lone ! first is short for *!","query":"!pall","matches":[0,1,4]},
+      {"name":"also first in a column's value","query":"title:!pall","matches":[0,1,4]},
+      {"name":"% is the same wildcard","query":"between%[vikt] > '30'","matches":[3]},
+      {"name":"parentheses are literal","query":"(netto)","matches":[3]},
+      {"name":"an unbalanced parenthesis is no error","query":"^(netto","matches":[]},
+      {"name":"both must match, the column by its key","query":"[ordervikt] > '30'&&priority:8","matches":[0,1]},
+      {"name":"the column by its header","query":"[ordervikt] > '30' && prioritet:8","matches":[0,1]},
+      {"name":"^ and $ in a column term match the whole value","query":"[ordervikt] > '30'&&priority:^8$","matches":[0]},
+      {"name":"they may stand outside the column name as well","query":"[ordervikt] > '30'&&^priority:8$","matches":[0]},
+      {"name":"both terms over every column","query":"[ordervikt] > '30'&& 8","matches":[0,1,2]},
+      {"name":"a short name finds the column, and the text stays searchable","query":"prio:8","matches":[0,1,4]},
+      {"name":"\\ searches the column but not the text","query":"\\prio:8","matches":[0,1]},
+      {"name":"\\ also takes the whole name","query":"\\priority:8","matches":[0,1]},
+      {"name":"names ignore case and accents","query":"\\VARDE:flakmeter","matches":[4]},
+      {"name":"a hidden column is not searched","query":"gömd","matches":[]},
+      {"name":"unless it is named","query":"dold:gömd","matches":[3]},
+      {"name":"a term without a value yet asks for nothing","query":"syd&&prio:","matches":[1]},
+      {"name":"nor does an empty one","query":"syd&&","matches":[1]},
+      {"name":"&& needs every term","query":"nord&&prio:18","matches":[]},
+      {"name":"& is the same as &&","query":"[ordervikt] > '30' & prio:8","matches":[0,1]},
+      {"name":"also beside |","query":"nord&prio:8|syd&prio:18","matches":[0,1]},
+      {"name":"\\& is the character","query":"pall\\&lager","matches":[2]},
+      {"name":"an unescaped & is not","query":"pall&lager","matches":[2,3]},
+      {"name":"a hidden column is searched when named, with a space after the colon too","query":"dold: gömd","matches":[3]},
+      {"name":"| binds looser than &&","query":"nord&&prio:8|syd&&prio:18","matches":[0,1]},
+      {"name":"^ first: starts with","query":"^[RecPostnr] BETWEEN '86141' AND '86143'","matches":[0]},
+      {"name":"^ last: starts with","query":"[RecPostnr] BETWEEN '86141' AND '86143'^","matches":[0]},
+      {"name":"$ first: ends with","query":"$[RecPostnr] BETWEEN '86141' AND '86143'","matches":[1]},
+      {"name":"$ last: ends with","query":"[RecPostnr] BETWEEN '86141' AND '86143'$","matches":[1]},
+      {"name":"$ in the middle: ends with","query":"[RecPostnr] BETWEEN $ '86141' AND '86143'","matches":[1]},
+      {"name":"\\$ is the character","query":"5\\$","matches":[3]},
+      {"name":"a leading - still means ^","query":"-[flak","matches":[4]},
+      {"name":"a marker alone asks for nothing","query":"^","matches":[0,1,2,3,4]}
+    ]
+  },
+  {
+    "name": "events: comparisons of dates, numbers and text",
+    "columns": [{"key":"id"}, {"key":"time","name":"Tid"}, {"key":"weight","name":"Vikt"}, {"key":"name","name":"Namn"}, {"key":"note"}],
+    "rows": [
+      [1,"2026-12-04 23:59","12,5","Alfa",""],
+      [2,"2026-12-05 00:00","30","beta","x"],
+      [3,"2026-12-05T14:30:00.000000Z","1 200","Gamma","x"],
+      [4,"2027-01-02 08:00","8 pall","Älg",""],
+      [5,"","","",""]
+    ],
+    "checks": [
+      {"name":"a date before the day, and an empty value, which is before everything","query":"t < 2026-12-05","matches":[0,4]},
+      {"name":"with a colon too","query":"t: < 2026-12-05","matches":[0,4]},
+      {"name":"by the header, without spaces","query":"tid<2026-12-05","matches":[0,4]},
+      {"name":"<= includes the whole day, whatever the time or the time zone written","query":"t <= 2026-12-05","matches":[0,1,2,4]},
+      {"name":"=< is <=","query":"t =< 2026-12-05","matches":[0,1,2,4]},
+      {"name":"> after the day","query":"t > 2026-12-05","matches":[3]},
+      {"name":">= from the day","query":"t >= 2026-12-05","matches":[1,2,3]},
+      {"name":"=> is >=","query":"t => 2026-12-05","matches":[1,2,3]},
+      {"name":"a month compares by month","query":"t > 2026-12","matches":[3]},
+      {"name":"a time compares by the minute","query":"t >= 2026-12-05 14:30","matches":[2,3]},
+      {"name":"a year is a number the date starts with","query":"t < 2027","matches":[0,1,2,4]},
+      {"name":"a range with &","query":"t >= 2026-12-05 & t < 2026-12-06","matches":[1,2]},
+      {"name":"either with |","query":"t < 2026-12-05 | t >= 2027","matches":[0,3,4]},
+      {"name":"! leaves the matches out, the empty value too","query":"!t < 2026-12-05","matches":[1,2,3]},
+      {"name":"numbers by value, spaces between digits ignored","query":"v >= 30","matches":[1,2]},
+      {"name":"a decimal comma, and the number a text starts with","query":"v < 12,6","matches":[0,3,4]},
+      {"name":"text alphabetically, case ignored","query":"namn < c","matches":[0,1,4]},
+      {"name":"with Swedish letters after z","query":"namn > ö","matches":[]},
+      {"name":"Ä after the rest","query":"namn >= älg","matches":[3]},
+      {"name":"empty values come first","query":"note < z","matches":[0,1,2,3,4]},
+      {"name":"and are never after anything","query":"note > a","matches":[1,2]},
+      {"name":"a comparison without a value yet asks for nothing","query":"t <","matches":[0,1,2,3,4]},
+      {"name":"a name that is no column is text","query":"x < 2026","matches":[]}
+    ]
+  },
+  {
+    "name": "versions: comparisons of versions and empty values",
+    "columns": [{"key":"id"}, {"key":"appVersion","name":"Version"}],
+    "rows": [
+      [1,"1.7.12"],
+      [2,"1.8"],
+      [3,"1.8.0"],
+      [4,"1.8.7"],
+      [5,"1.10.0"],
+      [6,"—"],
+      [7,null]
+    ],
+    "checks": [
+      {"name":"a version is compared part by part, 1.8 as 1.8.0, and empty values (none or \"—\") come first","query":"appver <= 1.8","matches":[0,1,2,5,6]},
+      {"name":"the same with 1.8.0","query":"appver <= 1.8.0","matches":[0,1,2,5,6]},
+      {"name":"1.10 is after 1.8","query":"appver > 1.8","matches":[3,4]},
+      {"name":"a version operand reads every dotted number as a version","query":"appver >= 1.8.7","matches":[3,4]},
+      {"name":"a decimal comma compares numbers, and 1.8.7 reads as 1.8 (1.10.0 as 1.1)","query":"appver < 1,9","matches":[0,1,2,3,4,5,6]}
+    ]
+  },
+  {
+    "name": "rules: what a search marks",
+    "columns": [{"key":"id","name":"Id"}, {"key":"value","name":"Värde"}, {"key":"title","name":"Titel"}, {"key":"priority","name":"Prioritet"}, {"key":"hidden","name":"Dold","namedOnly":true}],
+    "checks": [
+      {"name":"a wildcard's text is told from the written text","query":"between*[ordervikt]","column":"value","text":"[RecPostnr] BETWEEN '86141' AND '86143' AND [ordervikt] > '30'","marks":[["[RecPostnr] ","plain"],["BETWEEN","written"],[" '86141' AND '86143' AND ","wildcard"],["[ordervikt]","written"],[" > '30'","plain"]]},
+      {"name":"with several wildcards and matches","query":"a*c%e","column":"title","text":"xabcde a c e","marks":[["x","plain"],["a","written"],["b","wildcard"],["c","written"],["d","wildcard"],["e","written"],[" ","plain"],["a","written"],[" ","wildcard"],["c","written"],[" ","wildcard"],["e","written"]]},
+      {"name":"* reaches to the first match","query":"a*c","column":"title","text":"a1c2c","marks":[["a","written"],["1","wildcard"],["c","written"],["2c","plain"]]},
+      {"name":"** reaches to the last","query":"a**c","column":"title","text":"a1c2c","marks":[["a","written"],["1c2","wildcard"],["c","written"]]},
+      {"name":"as does %%","query":"a%%c","column":"title","text":"a1c2c","marks":[["a","written"],["1c2","wildcard"],["c","written"]]},
+      {"name":"** last reaches to the end","query":"ab**","column":"title","text":"xabcd","marks":[["x","plain"],["ab","written"],["cd","wildcard"]]},
+      {"name":"both kinds in one term","query":"a*c**e","column":"title","text":"abccdede","marks":[["a","written"],["b","wildcard"],["c","written"],["cded","wildcard"],["e","written"]]},
+      {"name":"beside an escaped *","query":"a**\\*","column":"title","text":"a*b*c","marks":[["a","written"],["*b","wildcard"],["*","written"],["c","plain"]]},
+      {"name":"an exclusion marks nothing itself","query":"between*!ordervikt","column":"value","text":"[ordervikt] > '30' AND\n[RecPostnr] BETWEEN '86141' AND '86143'","marks":[["[ordervikt] > '30' AND\n[RecPostnr] ","plain"],["BETWEEN","written"],[" '86141' AND '86143'","plain"]]},
+      {"name":"nor does an excluded term","query":"syd & *!pall","column":"title","text":"Syd, ingen pall","marks":[["Syd","written"],[", ingen pall","plain"]]},
+      {"name":"a wildcard that covers nothing is not marked","query":"be*tween","column":"title","text":"between","marks":[["be","written"],["tween","written"]]},
+      {"name":"and per part of the query","query":"nord|a*c&syd","column":"title","text":"syd abc nord","marks":[["syd","written"],[" ","plain"],["a","written"],["b","wildcard"],["c","written"],[" ","plain"],["nord","written"]]},
+      {"name":"a column term is marked in its column","query":"ab&&priority:8","column":"priority","text":"18","marks":[["1","plain"],["8","written"]]},
+      {"name":"but not in others","query":"ab&&priority:8","column":"id","text":"8","marks":[["8","plain"]]},
+      {"name":"^ marks the start only","query":"^nord","column":"title","text":"Nord nord","marks":[["Nord","written"],[" nord","plain"]]},
+      {"name":"a single character marks nothing","query":"a","column":null,"text":"aaa","marks":"none"},
+      {"name":"nor does nothing","query":"","column":null,"text":"aaa","marks":"none"},
+      {"name":"a search without the syntax marks its parts literally","literal":"a*b|^x","text":"axb a*b ^x","marks":[["axb ","plain"],["a*b","written"],[" ","plain"],["^x","written"]]},
+      {"name":"and nothing for a single character","literal":"a","text":"aaa","marks":"none"}
+    ]
+  },
+  {
+    "name": "a row's values one by one",
+    "columns": [{"key":"a"}, {"key":"b"}],
+    "rows": [
+      ["Bergen",null],
+      ["Bergen, Oslo",null],
+      [1,"Oslo"],
+      [1,"Bergen"],
+      ["Syd pall",null],
+      ["Pall syd",null],
+      ["!pall",null],
+      ["Syd",null],
+      ["a !b",null],
+      ["x:y:!z",null],
+      ["a b",null],
+      ["[x] != '1'",null],
+      ["C:\\temp\\a.xml",null],
+      ["12:30","x"]
+    ],
+    "checks": [
+      {"name":"*! first is about the row: another column without the text does not make it match","query":"*!oslo","matches":[0,3,4,5,6,7,8,9,10,11,12,13]},
+      {"name":"after ^ too: no value starts with it","query":"^!pall","matches":[0,1,2,3,4,6,7,8,9,10,11,12,13]},
+      {"name":"\\! first is the character","query":"\\!pall","matches":[6]},
+      {"name":"a ! further in is the character","query":"a !b","matches":[8]},
+      {"name":"also after a second colon","query":"x:y:!z","matches":[9]},
+      {"name":"\\! after * is the character","query":"a*\\!b","matches":[8]},
+      {"name":"! before = is the character","query":"[x] != '1'","matches":[11]},
+      {"name":"a colon after no column name is text","query":"C:\\temp","matches":[12]},
+      {"query":"12:30","matches":[13]},
+      {"name":"a term never spans two values","query":"bergen oslo","matches":[]},
+      {"name":"but two terms may match in two values","query":"bergen&oslo","matches":[1]}
+    ]
+  },
+  {
+    "name": "column names by their beginning",
+    "columns": [{"key":"name","name":"Namn"}, {"key":"number","name":"Nummer"}, {"key":"city","name":"Ort"}],
+    "rows": [
+      ["Bring Express","52","Oslo"],
+      ["","","n: 52"],
+      ["Bring Oslo","1","Bergen"],
+      ["Bring Export","2","Bergen"]
+    ],
+    "checks": [
+      {"name":"a beginning several columns share names none","query":"\\n:52","matches":[]},
+      {"name":"the one column that has it","query":"\\nu:52","matches":[0]},
+      {"query":"\\na:bring","matches":[0,2,3]},
+      {"name":"by the header too","query":"\\o:oslo","matches":[0]},
+      {"query":"\\ort:oslo","matches":[0]},
+      {"name":"and only in that column","query":"\\na:oslo","matches":[2]},
+      {"name":"a shared beginning is ordinary text","query":"n: 52","matches":[1]},
+      {"name":"with an exclusion","query":"na:bring*!expo","matches":[0,2]},
+      {"name":"names ignore case","query":"\\NAMN:bring","matches":[0,2,3]},
+      {"name":"and accents","query":"\\nám:bring","matches":[0,2,3]},
+      {"name":"the whole key","query":"\\name:bring","matches":[0,2,3]},
+      {"name":"more than the name is no column","query":"\\namex:bring","matches":[]}
+    ]
+  },
+  {
+    "name": "a column with the exact name is preferred to longer names",
+    "columns": [{"key":"prio"}, {"key":"priority"}],
+    "rows": [
+      ["8","1"],
+      ["1","8"]
+    ],
+    "checks": [
+      {"query":"\\prio:8","matches":[0]},
+      {"query":"prio:8","matches":[0]},
+      {"name":"their shared beginning names neither","query":"\\pri:8","matches":[]},
+      {"query":"\\priority:8","matches":[1]},
+      {"query":"\\priori:8","matches":[1]}
+    ]
+  },
+  {
+    "name": "ranked options",
+    "columns": [{"key":"code"}, {"key":"label"}],
+    "rows": [
+      ["1037","Delta Norr"],
+      ["20","Delta Syd 1037"],
+      ["30","Beta"]
+    ],
+    "checks": [
+      {"name":"ranked searches know &&","query":"delta&&1037","scores":[[0,1,0.9500000000000001],[1,1,0.8571428571428572]]},
+      {"name":"and ^ per | part","query":"norr|^beta","scores":[[0,1,0.8800000000000001],[2,1,1]]},
+      {"name":"a marker alone keeps every option","query":"^","scores":[[0,0,1],[1,0,1],[2,0,1]]},
+      {"name":"a blank query ranks nothing","query":" ","scores":[]},
+      {"name":"an excluded term ranks as a match of the first column","query":"*!pall","scores":[[0,0,1],[1,0,1],[2,0,1]]},
+      {"name":"the same match ranks by how much of the value it is","query":"delta","scores":[[0,1,0.9500000000000001],[1,1,0.9357142857142857]]},
+      {"query":"1037","scores":[[0,0,1],[1,1,0.8571428571428572]]},
+      {"query":"beta|delta","scores":[[0,1,0.9500000000000001],[1,1,0.9357142857142857],[2,1,1]]},
+      {"query":"\\label:delta","scores":[[0,1,0.9500000000000001],[1,1,0.9357142857142857]]},
+      {"query":"code:1037","scores":[[0,0,1]]}
+    ]
+  }
+]
