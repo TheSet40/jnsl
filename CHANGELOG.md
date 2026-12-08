@@ -2,6 +2,21 @@
 
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## 2.2.0 (2026-12-08)
+
+Faster, with the same answers (`docs/performance.md`).
+
+### Changed
+
+- **Every version checks the accent-free runs of a pattern before it decodes a value**, as PHP did: `oslo` needs
+  `oslo` (or `øslo` …), not just `l`. A value with more than ASCII is checked on its units against the pattern's own
+  alternatives. Queries with several wildcards on long values now cost almost nothing beyond reading the rows.
+- **A comparison reads its operand once**, when the query is compiled, not for every row.
+- **PHP** checks the text a pattern needs once per row (on the values joined) before it looks at any value, and
+  lower-cases a value once per row.
+- **More checks**: shared cases for values the accent-free runs must not rule out (decomposed accents, another
+  column, a version operand with "v").
+
 ## 2.1.0 (2026-12-08)
 
 Direct matches rank first, and every version is several times faster. Rows found, marks and comparisons are the same
