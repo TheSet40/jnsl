@@ -2,6 +2,36 @@
 
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## 2.1.0 (2026-12-08)
+
+Direct matches rank first, and every version is several times faster. Rows found, marks and comparisons are the same
+as in 2.0; only similarities change.
+
+### Changed
+
+- **Ranking: a direct match ranks above a loose one.** Accents and spacing stay optional, but a value that has the
+  text exactly as written (whatever its case) now ranks in full, and one found only through an accent alternative or
+  optional spacing ranks at its similarity × the loose weight (0.9). `goteborg` ranks Goteborg above Göteborg, and
+  `göteborg` the other way around. A plain term is measured on its first direct match when it has one.
+- **Faster, with the same answers** (`docs/performance.md`; 20 000 rows):
+  - A search remembers where it failed, so wildcards and optional letters no longer take exponential time: a query
+    with several wildcards on long values went from over 90 s to about 0.1–0.25 s.
+  - A value is checked for the text a match needs before it is decoded, and starts that cannot begin a match are
+    skipped. Filtering is 3–7× faster in C, Rust and Go, and 13–20× in PHP.
+  - Each version decodes with less work: ASCII fast paths everywhere, pooled or stack memory in C, Rust and Go, and a
+    prefilter on the JavaScript side of the WebAssembly wrapper.
+
+### Added
+
+- **The loose weight option**: `{ looseWeight }` in JavaScript and WebAssembly (`compile`, `compileLiteral`,
+  `searchItemsWithScoring`), `looseWeight:` in PHP, `jnsl_search_compile_with_options` in C, `Options` in C++,
+  `Query::compile_with` in Rust and `CompileWith` in Go. 1 ranks loose matches as direct ones; 0 ranks them last.
+- **More checks**: about 5 700 in the shared suite (direct matches with hand-computed similarities, the shortcuts'
+  edge cases, 900 random wildcard queries), and `tests/every-letter.mjs`, which runs every version against the
+  reference on 1.7 million accent and case variants (in CI).
+- **`tests/bench.mjs`**: the same workload through every version and through 1.3's regular expressions, checking that
+  they all give the same answers.
+
 ## 2.0.0 (2026-12-08)
 
 The search as a library: one definition, seven languages, one test suite.

@@ -41,5 +41,5 @@
   - Validation: no expectation changes from step 3; bench figures before and after.
 - [x] 4. PHP, C (C++), Rust (WebAssembly), Go: ported, each with its own decoding improvements.
   - Validation: `node tests/run-all.mjs`; bench figures per version.
-- [ ] 5. 2.1.0: CHANGELOG, `docs/performance.md` with the new figures, caveats updated, tags `v2.1.0` and `go/v2.1.0`.
+- [x] 5. 2.1.0: CHANGELOG, `docs/performance.md` with the new figures, caveats updated, tags `v2.1.0` and `go/v2.1.0`.
   - Validation: clean clone passes; then push.
