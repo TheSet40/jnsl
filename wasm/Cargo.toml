@@ -1,0 +1,21 @@
+[package]
+name = "jnsl-wasm"
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+description = "The jnsl list search as WebAssembly, for its JavaScript wrapper"
+repository = "https://github.com/TheSet40/jnsl"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+jnsl = { path = "../rust" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
