@@ -1,6 +1,6 @@
 <?php
 
-namespace Jnsl;
+namespace Jnsl\Search;
 
 /**
  * "a|b" multi search for SQL, as the JavaScript search: a row matches when it matches any part.

@@ -1,6 +1,6 @@
 {
     "name": "theset40/jnsl",
-    "description": "List search: a|b terms for SQL LIKE",
+    "description": "List search: one syntax, ranked results and marked matches, the same in PHP, JavaScript, C, C++, Rust, Go and WebAssembly",
     "type": "library",
     "license": "MIT",
     "require": {
@@ -8,7 +8,7 @@
     },
     "autoload": {
         "psr-4": {
-            "Jnsl\\": "src/"
+            "Jnsl\\": "php/src/"
         }
     }
 }

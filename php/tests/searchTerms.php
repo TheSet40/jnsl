@@ -1,10 +1,10 @@
 <?php
 
-// "a|b" terms for SQL: php tests/searchTerms.php
+// "a|b" terms for SQL: php php/tests/searchTerms.php
 
-require __DIR__ . "/../php/src/SearchTerms.php";
+require __DIR__ . "/../src/Search/SearchTerms.php";
 
-use Jnsl\SearchTerms;
+use Jnsl\Search\SearchTerms;
 
 $checks = 0;
 function check(bool $condition, string $message): void
