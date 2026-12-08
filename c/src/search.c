@@ -1,0 +1,2366 @@
+/*
+ * The search, as spec/search.md defines it: the reference js/src/search/core.ts, ported function by function.
+ * All work is done on units (code points, a letter and its combining marks composed), never on bytes.
+ */
+#include "jnsl/search.h"
+
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "search_tables.h"
+
+/*
+ * Similarities are compared bit for bit between the languages, so a multiplication and an addition must stay two
+ * operations. GCC has no pragma for that: it needs -ffp-contract=off (CMakeLists.txt sets it).
+ */
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#elif defined(_MSC_VER)
+#pragma fp_contract(off)
+#endif
+
+/* The allocation test replaces these, to make memory run out and to see that all of it is freed. */
+#ifndef JNSL_SEARCH_ALLOCATE
+#define JNSL_SEARCH_ALLOCATE malloc
+#define JNSL_SEARCH_RELEASE free
+#endif
+
+/* --------------------------------------------------------------------------------------------------------------------
+ * Memory: everything a query, a highlight or one call allocates, freed together. */
+
+typedef union block {
+  union block *next;
+  /* What follows a block is aligned for any of these. */
+  double real;
+  size_t size;
+  void *pointer;
+} block;
+
+typedef struct memory {
+  block *blocks;
+  /* Memory ran out: what was built with it is incomplete and its answer must not be used. */
+  bool failed;
+} memory;
+
+/* Room for `count` items (possibly none), or NULL when memory has run out. */
+static void *memory_allocate(memory *owner, size_t count, size_t item_size) {
+  if (owner->failed || count > (SIZE_MAX - sizeof(block)) / item_size) {
+    owner->failed = true;
+    return NULL;
+  }
+  block *allocated = (block *)JNSL_SEARCH_ALLOCATE(sizeof(block) + count * item_size);
+  if (allocated == NULL) {
+    owner->failed = true;
+    return NULL;
+  }
+  allocated->next = owner->blocks;
+  owner->blocks = allocated;
+  return allocated + 1;
+}
+
+static void memory_release(memory *owner) {
+  block *current = owner->blocks;
+  while (current != NULL) {
+    block *next = current->next;
+    JNSL_SEARCH_RELEASE(current);
+    current = next;
+  }
+  owner->blocks = NULL;
+}
+
+/* A copy of `count` items, or NULL when memory has run out. */
+static void *copy_items(memory *owner, const void *items, size_t count, size_t item_size) {
+  void *copy = memory_allocate(owner, count, item_size);
+  if (copy != NULL && count > 0) {
+    memcpy(copy, items, count * item_size);
+  }
+  return copy;
+}
+
+/* `items` with room for one more: itself, or a larger copy. NULL when memory has run out. */
+static void *with_room(memory *owner, void *items, size_t length, size_t *capacity, size_t item_size) {
+  if (length < *capacity) {
+    return items;
+  }
+  const size_t grown = *capacity == 0 ? 8 : *capacity * 2;
+  void *copy = memory_allocate(owner, grown, item_size);
+  if (copy == NULL) {
+    return NULL;
+  }
+  if (length > 0) {
+    memcpy(copy, items, length * item_size);
+  }
+  *capacity = grown;
+  return copy;
+}
+
+/* --------------------------------------------------------------------------------------------------------------------
+ * Text: a string as units, each with its place in the string. */
+
+/* No position: what the reference writes as -1. */
+#define NONE ((size_t)-1)
+
+#define REPLACEMENT 0xfffd
+#define FIRST_MARK 0x300
+#define LAST_MARK 0x36f
+
+/* Units that are only read. In a term's text a negative unit is a marker (MARK_LAZY and the others). */
+typedef struct span {
+  const int32_t *items;
+  size_t length;
+} span;
+
+typedef jnsl_search_range range;
+
+typedef struct text {
+  /* The units as written. */
+  const int32_t *raw;
+  /* The units folded (case). */
+  const int32_t *folded;
+  /* The byte at which each unit starts in the string; one more entry for the end. */
+  const size_t *offsets;
+  size_t length;
+} text;
+
+static const size_t EMPTY_OFFSETS[] = { 0 };
+static const text EMPTY = { NULL, NULL, EMPTY_OFFSETS, 0 };
+
+static span slice(span units, size_t start, size_t end) {
+  span part = { NULL, end - start };
+  /* An empty list may have no items at all: then there is nothing to point into. */
+  if (units.items != NULL) {
+    part.items = units.items + start;
+  }
+  return part;
+}
+
+static span raw_of(const text *decoded) {
+  span units = { decoded->raw, decoded->length };
+  return units;
+}
+
+static span folded_of(const text *decoded) {
+  span units = { decoded->folded, decoded->length };
+  return units;
+}
+
+/* The second value of the sorted pairs' entry for `key`, or -1. */
+static int32_t lookup_pair(const int32_t *table, size_t count, int32_t key) {
+  size_t low = 0;
+  size_t high = count / 2;
+  while (low < high) {
+    const size_t middle = low + (high - low) / 2;
+    const int32_t found = table[middle * 2];
+    if (found == key) {
+      return table[middle * 2 + 1];
+    }
+    if (found < key) {
+      low = middle + 1;
+    } else {
+      high = middle;
+    }
+  }
+  return -1;
+}
+
+static int32_t fold(int32_t code_point) {
+  if (code_point < 0x80) {
+    return code_point >= 0x41 && code_point <= 0x5a ? code_point + 0x20 : code_point;
+  }
+  const int32_t folded = lookup_pair(JNSL_FOLD, JNSL_FOLD_COUNT, code_point);
+  return folded < 0 ? code_point : folded;
+}
+
+static bool is_whitespace(int32_t code_point) {
+  for (size_t index = 0; index < JNSL_WHITESPACE_COUNT; index++) {
+    if (JNSL_WHITESPACE[index] == code_point) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/* What `base` and the combining `mark` compose to, or -1. */
+static int32_t compose(int32_t base, int32_t mark) {
+  size_t low = 0;
+  size_t high = JNSL_COMPOSE_COUNT / 3;
+  while (low < high) {
+    const size_t middle = low + (high - low) / 2;
+    const int32_t found_base = JNSL_COMPOSE[middle * 3];
+    const int32_t found_mark = JNSL_COMPOSE[middle * 3 + 1];
+    if (found_base == base && found_mark == mark) {
+      return JNSL_COMPOSE[middle * 3 + 2];
+    }
+    if (found_base < base || (found_base == base && found_mark < mark)) {
+      low = middle + 1;
+    } else {
+      high = middle;
+    }
+  }
+  return -1;
+}
+
+/*
+ * The number of bytes of the well-formed UTF-8 sequence at `at`, with its code point; 0 when the byte there does
+ * not begin one (an overlong form, a surrogate, above U+10FFFF, a truncated sequence, a stray byte).
+ */
+static size_t utf8_sequence(const unsigned char *bytes, size_t byte_count, size_t at, int32_t *code_point) {
+  const unsigned char lead = bytes[at];
+  size_t length;
+  int32_t smallest;
+  int32_t decoded;
+  if (lead < 0x80) {
+    *code_point = lead;
+    return 1;
+  }
+  if ((lead & 0xe0) == 0xc0) {
+    length = 2;
+    smallest = 0x80;
+    decoded = lead & 0x1f;
+  } else if ((lead & 0xf0) == 0xe0) {
+    length = 3;
+    smallest = 0x800;
+    decoded = lead & 0x0f;
+  } else if ((lead & 0xf8) == 0xf0) {
+    length = 4;
+    smallest = 0x10000;
+    decoded = lead & 0x07;
+  } else {
+    return 0;
+  }
+  if (byte_count - at < length) {
+    return 0;
+  }
+  for (size_t index = 1; index < length; index++) {
+    const unsigned char continuation = bytes[at + index];
+    if ((continuation & 0xc0) != 0x80) {
+      return 0;
+    }
+    decoded = (decoded << 6) | (continuation & 0x3f);
+  }
+  if (decoded < smallest || decoded > 0x10ffff || (decoded >= 0xd800 && decoded <= 0xdfff)) {
+    return 0;
+  }
+  *code_point = decoded;
+  return length;
+}
+
+/*
+ * A byte string as units. A byte that is not part of a well-formed UTF-8 sequence is U+FFFD. A combining mark
+ * (U+0300-U+036F) composes with the unit before it when the two have a composed form, so "o" + U+0308 is the
+ * one unit o-umlaut.
+ */
+static text decode(memory *owner, const char *string, size_t byte_count) {
+  const unsigned char *bytes = (const unsigned char *)string;
+  /* No text has more units than bytes. */
+  int32_t *raw = memory_allocate(owner, byte_count, sizeof(int32_t));
+  int32_t *folded = memory_allocate(owner, byte_count, sizeof(int32_t));
+  size_t *offsets = memory_allocate(owner, byte_count + 1, sizeof(size_t));
+  if (raw == NULL || folded == NULL || offsets == NULL) {
+    return EMPTY;
+  }
+  size_t length = 0;
+  size_t index = 0;
+  while (index < byte_count) {
+    const size_t start = index;
+    int32_t code_point = REPLACEMENT;
+    const size_t sequence = utf8_sequence(bytes, byte_count, index, &code_point);
+    index += sequence == 0 ? 1 : sequence;
+    if (code_point >= FIRST_MARK && code_point <= LAST_MARK && length > 0) {
+      const int32_t composed = compose(raw[length - 1], code_point);
+      if (composed >= 0) {
+        raw[length - 1] = composed;
+        continue;
+      }
+    }
+    raw[length] = code_point;
+    offsets[length] = start;
+    length++;
+  }
+  offsets[length] = byte_count;
+  for (size_t unit = 0; unit < length; unit++) {
+    folded[unit] = fold(raw[unit]);
+  }
+  text decoded = { raw, folded, offsets, length };
+  return decoded;
+}
+
+/* [start, end) of the units without the whitespace around them. */
+static range trimmed_range(span units, size_t start, size_t end) {
+  while (start < end && is_whitespace(units.items[start])) {
+    start++;
+  }
+  while (end > start && is_whitespace(units.items[end - 1])) {
+    end--;
+  }
+  range trimmed = { start, end };
+  return trimmed;
+}
+
+static span trim_units(span units) {
+  const range trimmed = trimmed_range(units, 0, units.length);
+  return slice(units, trimmed.start, trimmed.end);
+}
+
+/* Nothing, only whitespace, or the dash lists show for a missing value. */
+static bool is_empty_text(const text *value) {
+  const range trimmed = trimmed_range(raw_of(value), 0, value->length);
+  return trimmed.start == trimmed.end || (trimmed.end - trimmed.start == 1 && value->raw[trimmed.start] == JNSL_EMPTY_TEXT);
+}
+
+/* --------------------------------------------------------------------------------------------------------------------
+ * Patterns: what a term matches in one value. */
+
+typedef enum element_kind {
+  KIND_CHAR,
+  KIND_SPACES,
+  KIND_LAZY,
+  KIND_GREEDY,
+  KIND_NOT_AFTER,
+  KIND_START,
+  KIND_END
+} element_kind;
+
+/* In an alternative: one whitespace character. */
+#define ANY_WHITESPACE (-1)
+
+typedef struct element {
+  element_kind kind;
+  /*
+   * KIND_CHAR: the alternatives, tried in order, laid out as in the accents table: each as its length and then
+   * its items (folded code points or ANY_WHITESPACE; possibly none). NULL: the one alternative in `own`.
+   */
+  const int32_t *alternatives;
+  size_t alternative_count;
+  int32_t own[2];
+  /* KIND_NOT_AFTER: what must not match anywhere from here on. */
+  const struct element *excluded;
+  size_t excluded_count;
+  /* The piece this element begins, or NONE. */
+  size_t piece;
+} element;
+
+typedef struct element_list {
+  element *items;
+  size_t length;
+  size_t capacity;
+} element_list;
+
+typedef struct unit_list {
+  int32_t *items;
+  size_t length;
+  size_t capacity;
+} unit_list;
+
+typedef struct flag_list {
+  bool *items;
+  size_t length;
+  size_t capacity;
+} flag_list;
+
+typedef enum search_type {
+  TYPE_CONTAINS,
+  TYPE_EQUALS,
+  TYPE_NOT_EQUALS,
+  TYPE_STARTS_WITH,
+  TYPE_ENDS_WITH,
+  TYPE_REGEX
+} search_type;
+
+/* "<", "<=", ">" and ">=". */
+typedef enum relation {
+  RELATION_BEFORE,
+  RELATION_NOT_AFTER,
+  RELATION_AFTER,
+  RELATION_NOT_BEFORE
+} relation;
+
+typedef struct comparison {
+  relation relation;
+  span operand;
+} comparison;
+
+/* One way a term can match: in the given columns (none: every column that is not `named_only`). */
+typedef struct pattern {
+  const element *elements;
+  size_t element_count;
+  /* The number of elements of its longest exclusion. */
+  size_t longest_exclusion;
+  /* Whether each piece is the text a wildcard covers. */
+  const bool *wildcards;
+  size_t piece_count;
+  /* The written text, folded: what the term says without its markers. */
+  span text;
+  search_type type;
+  const size_t *columns;
+  size_t column_count;
+  /* Tested instead of the elements. */
+  bool compares;
+  comparison comparison;
+  /* A value matches when the elements do not (the literal notEquals). */
+  bool inverted;
+} pattern;
+
+/* A term matches when any of its patterns matches one of its columns, or, `negated`, when none does. */
+typedef struct term {
+  pattern patterns[2];
+  size_t pattern_count;
+  bool negated;
+} term;
+
+static const bool NOT_A_WILDCARD[] = { false };
+
+/* One alternative without items: it matches at its place and covers nothing. */
+static const int32_t NO_ITEMS[] = { 0 };
+
+static void push_unit(memory *owner, unit_list *list, int32_t unit) {
+  int32_t *items = with_room(owner, list->items, list->length, &list->capacity, sizeof(int32_t));
+  if (items != NULL) {
+    list->items = items;
+    items[list->length] = unit;
+    list->length++;
+  }
+}
+
+static void push_element(memory *owner, element_list *list, element added) {
+  element *items = with_room(owner, list->items, list->length, &list->capacity, sizeof(element));
+  if (items != NULL) {
+    list->items = items;
+    items[list->length] = added;
+    list->length++;
+  }
+}
+
+static void push_flag(memory *owner, flag_list *list, bool flag) {
+  bool *items = with_room(owner, list->items, list->length, &list->capacity, sizeof(bool));
+  if (items != NULL) {
+    list->items = items;
+    items[list->length] = flag;
+    list->length++;
+  }
+}
+
+static element element_of(element_kind kind) {
+  element created;
+  created.kind = kind;
+  created.alternatives = NULL;
+  created.alternative_count = 0;
+  created.own[0] = 0;
+  created.own[1] = 0;
+  created.excluded = NULL;
+  created.excluded_count = 0;
+  created.piece = NONE;
+  return created;
+}
+
+/* A written character with the alternatives it finds: what the accents table gives, or itself. */
+static element char_element(int32_t folded) {
+  element written = element_of(KIND_CHAR);
+  size_t index = 0;
+  while (index < JNSL_ACCENTS_COUNT) {
+    const int32_t key = JNSL_ACCENTS[index];
+    const size_t count = (size_t)JNSL_ACCENTS[index + 1];
+    index += 2;
+    if (key == folded) {
+      written.alternatives = &JNSL_ACCENTS[index];
+      written.alternative_count = count;
+      return written;
+    }
+    for (size_t alternative = 0; alternative < count; alternative++) {
+      index += 1 + (size_t)JNSL_ACCENTS[index];
+    }
+  }
+  written.own[0] = 1;
+  written.own[1] = folded;
+  written.alternative_count = 1;
+  return written;
+}
+
+static bool is_lower_or_digit(int32_t code_point) {
+  return (code_point >= 0x61 && code_point <= 0x7a) || (code_point >= 0x30 && code_point <= 0x39);
+}
+
+static bool is_upper(int32_t code_point) {
+  return code_point >= 0x41 && code_point <= 0x5a;
+}
+
+/*
+ * Adds written text as elements: camel case counts as words ("orderVikt" is "order Vikt"), any whitespace is
+ * optional whitespace, and every character finds its accent alternatives.
+ */
+static void literal_elements(memory *owner, span written, element_list *elements) {
+  bool spaced = false;
+  for (size_t index = 0; index < written.length; index++) {
+    const int32_t code_point = written.items[index];
+    if (is_whitespace(code_point)) {
+      if (!spaced) {
+        push_element(owner, elements, element_of(KIND_SPACES));
+        spaced = true;
+      }
+      continue;
+    }
+    if (index > 0 && is_upper(code_point) && is_lower_or_digit(written.items[index - 1])) {
+      push_element(owner, elements, element_of(KIND_SPACES));
+    }
+    spaced = false;
+    push_element(owner, elements, char_element(fold(code_point)));
+  }
+}
+
+/* The matcher's memory for a list of elements: a place per element and one more in each. */
+typedef struct places {
+  /* Where each element begins and, last, where the match ends. */
+  size_t *positions;
+  /* What each element tries next. */
+  size_t *tried;
+} places;
+
+static const places NO_PLACES = { NULL, NULL };
+
+static bool matches_from(const element *elements, size_t count, const text *value, size_t position, places scratch);
+
+/*
+ * The end of the match of the elements that starts at `start`, or NONE. `own` is the matcher's memory for these
+ * elements, `for_excluded` that for the elements of their exclusions.
+ *
+ * The elements are matched one after another. Each remembers what it tries next: when a later element fails, the one
+ * before it tries its next possibility (the next alternative; less whitespace; more, or less, of a wildcard), and
+ * when it has none left, the one before that does. So the first complete possibility in that order is found.
+ * There is no recursion: how long a query is does not limit what can be searched.
+ */
+static size_t run(const element *elements, size_t count, const text *value, size_t start, places own, places for_excluded) {
+  size_t *positions = own.positions;
+  size_t *tried = own.tried;
+  const size_t length = value->length;
+  size_t index = 0;
+  bool entering = true;
+  positions[0] = start;
+  for (;;) {
+    if (index == count) {
+      return positions[count];
+    }
+    const element *current = &elements[index];
+    const size_t position = positions[index];
+    size_t end = NONE;
+    if (current->kind == KIND_CHAR) {
+      /* tried: the next alternative. */
+      size_t alternative = entering ? 0 : tried[index];
+      const int32_t *items = current->alternatives != NULL ? current->alternatives : current->own;
+      for (size_t skipped = 0; skipped < alternative; skipped++) {
+        items += 1 + (size_t)items[0];
+      }
+      while (alternative < current->alternative_count && end == NONE) {
+        const size_t item_count = (size_t)items[0];
+        size_t at = position;
+        bool matched = true;
+        for (size_t item = 1; item <= item_count; item++) {
+          if (at >= length || (items[item] == ANY_WHITESPACE ? !is_whitespace(value->folded[at]) : value->folded[at] != items[item])) {
+            matched = false;
+            break;
+          }
+          at++;
+        }
+        if (matched) {
+          end = at;
+        }
+        items += 1 + item_count;
+        alternative++;
+      }
+      tried[index] = alternative;
+    } else if (current->kind == KIND_SPACES) {
+      /* tried: one more than the end to try next, from the most whitespace down to none. */
+      if (entering) {
+        size_t most = position;
+        while (most < length && is_whitespace(value->folded[most])) {
+          most++;
+        }
+        tried[index] = most + 1;
+      }
+      if (tried[index] > position) {
+        tried[index]--;
+        end = tried[index];
+      }
+    } else if (current->kind == KIND_LAZY) {
+      /* tried: the end to try next, from nothing up to the rest of the value. */
+      if (entering) {
+        tried[index] = position;
+      }
+      if (tried[index] <= length) {
+        end = tried[index];
+        tried[index]++;
+      }
+    } else if (current->kind == KIND_GREEDY) {
+      /* tried: one more than the end to try next, from the rest of the value down to nothing. */
+      if (entering) {
+        tried[index] = length + 1;
+      }
+      if (tried[index] > position) {
+        tried[index]--;
+        end = tried[index];
+      }
+    } else if (entering) {
+      /* One possibility each, covering nothing. */
+      if (current->kind == KIND_NOT_AFTER) {
+        end = matches_from(current->excluded, current->excluded_count, value, position, for_excluded) ? NONE : position;
+      } else if (current->kind == KIND_START) {
+        end = position == 0 ? position : NONE;
+      } else {
+        end = position == length ? position : NONE;
+      }
+    }
+    if (end != NONE) {
+      index++;
+      positions[index] = end;
+      entering = true;
+    } else if (index == 0) {
+      return NONE;
+    } else {
+      index--;
+      entering = false;
+    }
+  }
+}
+
+/* Whether the elements, which have no exclusions of their own, match at some position from `position` on. */
+static bool matches_from(const element *elements, size_t count, const text *value, size_t position, places scratch) {
+  for (size_t at = position; at <= value->length; at++) {
+    if (run(elements, count, value, at, scratch, NO_PLACES) != NONE) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/* The matcher's memory for a pattern: for its elements, and for those of its exclusions. */
+typedef struct matcher {
+  places pattern;
+  places excluded;
+} matcher;
+
+/*
+ * The matcher's memory for the pattern, to use for every start that is tried in a value; false when memory has
+ * run out. (The reference allocates it in find; here the caller does, so that finding again does not allocate again.)
+ */
+static bool new_matcher(memory *owner, const pattern *matched, matcher *created) {
+  const size_t count = matched->element_count + 1;
+  const size_t excluded_count = matched->longest_exclusion + 1;
+  size_t *all = memory_allocate(owner, 2 * count + 2 * excluded_count, sizeof(size_t));
+  if (all == NULL) {
+    return false;
+  }
+  created->pattern.positions = all;
+  created->pattern.tried = all + count;
+  created->excluded.positions = all + 2 * count;
+  created->excluded.tried = all + 2 * count + excluded_count;
+  return true;
+}
+
+/*
+ * The end of the pattern's match that starts at `start`, or NONE. `bounds` (or NULL) gets where each piece starts
+ * and, last, where the match ends.
+ */
+static size_t match_at(const pattern *matched, const text *value, size_t start, const matcher *scratch, size_t *bounds) {
+  const size_t end = run(matched->elements, matched->element_count, value, start, scratch->pattern, scratch->excluded);
+  if (end != NONE && bounds != NULL) {
+    size_t piece = 0;
+    for (size_t index = 0; index < matched->element_count; index++) {
+      if (matched->elements[index].piece != NONE) {
+        bounds[piece] = scratch->pattern.positions[index];
+        piece++;
+      }
+    }
+    bounds[piece] = end;
+  }
+  return end;
+}
+
+/* Where the first match of the pattern at or after `from` starts, with its end; NONE without one. */
+static size_t find(const pattern *searched, const text *value, size_t from, const matcher *scratch, size_t *end) {
+  for (size_t start = from; start <= value->length; start++) {
+    *end = match_at(searched, value, start, scratch, NULL);
+    if (*end != NONE) {
+      return start;
+    }
+  }
+  return NONE;
+}
+
+/* --------------------------------------------------------------------------------------------------------------------
+ * Comparisons: `t < 2026-12-05`. */
+
+#define DIGIT_0 0x30
+#define DIGIT_9 0x39
+
+static bool is_digit(int32_t code_point) {
+  return code_point >= DIGIT_0 && code_point <= DIGIT_9;
+}
+
+/* The position after `count` digits at `at`, or NONE when there are fewer. */
+static size_t digits(span units, size_t at, size_t count) {
+  for (size_t index = 0; index < count; index++) {
+    if (at + index >= units.length || !is_digit(units.items[at + index])) {
+      return NONE;
+    }
+  }
+  return at + count;
+}
+
+/*
+ * The end of a date and time at `at`, as far as it is written: YYYY-MM, then -DD, then "T" or a space and HH,
+ * then :MM, then :SS. NONE without at least YYYY-MM.
+ */
+static size_t date_end(span units, size_t at) {
+  static const int32_t separators[] = { 0x2d, -1, 0x3a, 0x3a };
+  size_t end = digits(units, at, 4);
+  if (end == NONE || end >= units.length || units.items[end] != 0x2d) {
+    return NONE;
+  }
+  end = digits(units, end + 1, 2);
+  if (end == NONE) {
+    return NONE;
+  }
+  for (size_t part = 0; part < sizeof(separators) / sizeof(separators[0]); part++) {
+    if (end >= units.length) {
+      break;
+    }
+    const int32_t separator = units.items[end];
+    const bool fits = part == 1 ? separator == 0x54 || separator == 0x20 : separator == separators[part];
+    const size_t next = fits ? digits(units, end + 1, 2) : NONE;
+    if (next == NONE) {
+      break;
+    }
+    end = next;
+  }
+  return end;
+}
+
+/*
+ * The end of digits and then any ".digits" groups at `at`; `groups` (or NULL) gets the number of groups.
+ * NONE without a digit.
+ */
+static size_t dotted_end(span units, size_t at, size_t *groups) {
+  size_t end = at;
+  while (end < units.length && is_digit(units.items[end])) {
+    end++;
+  }
+  if (end == at) {
+    return NONE;
+  }
+  size_t count = 0;
+  while (end + 1 < units.length && units.items[end] == 0x2e && is_digit(units.items[end + 1])) {
+    end++;
+    while (end < units.length && is_digit(units.items[end])) {
+      end++;
+    }
+    count++;
+  }
+  if (groups != NULL) {
+    *groups = count;
+  }
+  return end;
+}
+
+static size_t skip_whitespace(span units, size_t at) {
+  while (at < units.length && is_whitespace(units.items[at])) {
+    at++;
+  }
+  return at;
+}
+
+/* "v" or "V", which may stand before a version. */
+static bool is_version_letter(int32_t code_point) {
+  return code_point == 0x76 || code_point == 0x56;
+}
+
+/* Digits as a number: -1, 0 or 1 for a before, equal to or after b, whatever their length or leading zeros. */
+static int compare_digits(span a, span b) {
+  size_t start_a = 0;
+  while (start_a + 1 < a.length && a.items[start_a] == DIGIT_0) {
+    start_a++;
+  }
+  size_t start_b = 0;
+  while (start_b + 1 < b.length && b.items[start_b] == DIGIT_0) {
+    start_b++;
+  }
+  const size_t length_a = a.length - start_a;
+  const size_t length_b = b.length - start_b;
+  if (length_a != length_b) {
+    return length_a < length_b ? -1 : 1;
+  }
+  for (size_t index = 0; index < length_a; index++) {
+    const int32_t digit_a = a.items[start_a + index];
+    const int32_t digit_b = b.items[start_b + index];
+    if (digit_a != digit_b) {
+      return digit_a < digit_b ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+/*
+ * The part of `units` that begins at `*at`, up to the next separator or the end; `*at` moves past it.
+ * False when there are no more parts. (The reference's splitUnits, one part at a time.)
+ */
+static bool next_part(span units, int32_t separator, size_t *at, span *part) {
+  if (*at > units.length) {
+    return false;
+  }
+  size_t end = *at;
+  while (end < units.length && units.items[end] != separator) {
+    end++;
+  }
+  *part = slice(units, *at, end);
+  *at = end + 1;
+  return true;
+}
+
+/* Versions part by part, a missing part as 0: 1.8 is 1.8.0, before 1.8.7. */
+static int compare_versions(span a, span b) {
+  static const int32_t zero_digit[] = { DIGIT_0 };
+  const span zero = { zero_digit, 1 };
+  size_t at_a = 0;
+  size_t at_b = 0;
+  for (;;) {
+    span part_a = zero;
+    span part_b = zero;
+    const bool more_a = next_part(a, 0x2e, &at_a, &part_a);
+    const bool more_b = next_part(b, 0x2e, &at_b, &part_b);
+    if (!more_a && !more_b) {
+      return 0;
+    }
+    const int order = compare_digits(part_a, part_b);
+    if (order != 0) {
+      return order;
+    }
+  }
+}
+
+typedef struct decimal {
+  bool negative;
+  span whole;
+  span fraction;
+} decimal;
+
+/* A number as written: "-", digits (whitespace between them ignored) and "." or "," with decimals. */
+static decimal parse_decimal(memory *owner, span units) {
+  decimal parsed = { false, { NULL, 0 }, { NULL, 0 } };
+  /* One list for both: every digit of the whole part is written before those of the fraction. */
+  int32_t *found = memory_allocate(owner, units.length, sizeof(int32_t));
+  if (found == NULL) {
+    return parsed;
+  }
+  size_t whole = 0;
+  size_t fraction = 0;
+  bool in_fraction = false;
+  for (size_t index = 0; index < units.length; index++) {
+    const int32_t code_point = units.items[index];
+    if (code_point == 0x2d) {
+      parsed.negative = true;
+    } else if (code_point == 0x2e || code_point == 0x2c) {
+      in_fraction = true;
+    } else if (is_digit(code_point)) {
+      found[whole + fraction] = code_point;
+      if (in_fraction) {
+        fraction++;
+      } else {
+        whole++;
+      }
+    }
+  }
+  while (fraction > 0 && found[whole + fraction - 1] == DIGIT_0) {
+    fraction--;
+  }
+  bool is_zero = fraction == 0;
+  for (size_t index = 0; index < whole; index++) {
+    if (found[index] != DIGIT_0) {
+      is_zero = false;
+    }
+  }
+  if (is_zero) {
+    parsed.negative = false;
+  }
+  parsed.whole.items = found;
+  parsed.whole.length = whole;
+  parsed.fraction.items = found + whole;
+  parsed.fraction.length = fraction;
+  return parsed;
+}
+
+/* -1, 0 or 1 for a before, equal to or after b, exactly: no floating point. */
+static int compare_decimals(decimal a, decimal b) {
+  if (a.negative != b.negative) {
+    return a.negative ? -1 : 1;
+  }
+  int order = compare_digits(a.whole, b.whole);
+  if (order == 0) {
+    for (size_t index = 0; index < a.fraction.length || index < b.fraction.length; index++) {
+      const int32_t digit_a = index < a.fraction.length ? a.fraction.items[index] : DIGIT_0;
+      const int32_t digit_b = index < b.fraction.length ? b.fraction.items[index] : DIGIT_0;
+      if (digit_a != digit_b) {
+        order = digit_a < digit_b ? -1 : 1;
+        break;
+      }
+    }
+  }
+  return a.negative ? -order : order;
+}
+
+/* The end of an operand that is a number ("-"? digits, then "." or "," and digits), or NONE. */
+static size_t operand_number_end(span operand) {
+  size_t at = operand.length > 0 && operand.items[0] == 0x2d ? 1 : 0;
+  const size_t first = at;
+  while (at < operand.length && is_digit(operand.items[at])) {
+    at++;
+  }
+  if (at == first) {
+    return NONE;
+  }
+  if (at + 1 < operand.length && (operand.items[at] == 0x2e || operand.items[at] == 0x2c) && is_digit(operand.items[at + 1])) {
+    at++;
+    while (at < operand.length && is_digit(operand.items[at])) {
+      at++;
+    }
+  }
+  return at;
+}
+
+/*
+ * The end of the number a value starts with at `at`: "-"? a digit, digits and whitespace, then "." or "," and
+ * digits. NONE without one.
+ */
+static size_t value_number_end(span value, size_t at) {
+  if (at < value.length && value.items[at] == 0x2d) {
+    at++;
+  }
+  if (at >= value.length || !is_digit(value.items[at])) {
+    return NONE;
+  }
+  while (at < value.length && (is_digit(value.items[at]) || is_whitespace(value.items[at]))) {
+    at++;
+  }
+  if (at + 1 < value.length && (value.items[at] == 0x2e || value.items[at] == 0x2c) && is_digit(value.items[at + 1])) {
+    at++;
+    while (at < value.length && is_digit(value.items[at])) {
+      at++;
+    }
+  }
+  return at;
+}
+
+static int compare_units(span a, span b);
+
+#define ORDER_NONE 2
+
+/* How the value orders against the operand: -1 before, 0 equal, 1 after; ORDER_NONE when they cannot be compared. */
+static int order_against(memory *owner, span written, const text *compared) {
+  if (is_empty_text(compared)) {
+    return -1;
+  }
+  const span value = raw_of(compared);
+  const size_t start = skip_whitespace(value, 0);
+
+  /* "v1.8" is the version 1.8: a "v" before a dotted number is not part of it. */
+  span operand = written;
+  if (written.length > 0 && is_version_letter(written.items[0])) {
+    size_t groups = 0;
+    if (dotted_end(written, 1, &groups) == written.length && groups >= 1) {
+      operand = slice(written, 1, written.length);
+    }
+  }
+
+  /* A date, at the operand's precision. */
+  if (date_end(operand, 0) == operand.length) {
+    const size_t end = date_end(value, start);
+    if (end == NONE) {
+      return ORDER_NONE;
+    }
+    const size_t length = end - start < operand.length ? end - start : operand.length;
+    for (size_t index = 0; index < length; index++) {
+      const int32_t a = value.items[start + index] == 0x54 ? 0x20 : value.items[start + index];
+      const int32_t b = operand.items[index] == 0x54 ? 0x20 : operand.items[index];
+      if (a != b) {
+        return a < b ? -1 : 1;
+      }
+    }
+    return end - start < operand.length ? -1 : 0;
+  }
+
+  /* A version: two dots or more. */
+  size_t operand_groups = 0;
+  if (dotted_end(operand, 0, &operand_groups) == operand.length && operand_groups >= 2) {
+    const size_t at = start < value.length && is_version_letter(value.items[start]) ? start + 1 : start;
+    const size_t end = dotted_end(value, at, NULL);
+    return end == NONE ? ORDER_NONE : compare_versions(slice(value, at, end), operand);
+  }
+
+  /* A number; a value that is a version is compared as one, unless the operand is negative or has a decimal comma. */
+  if (operand_number_end(operand) == operand.length) {
+    bool plain = true;
+    for (size_t index = 0; index < operand.length; index++) {
+      if (operand.items[index] == 0x2d || operand.items[index] == 0x2c) {
+        plain = false;
+      }
+    }
+    if (plain) {
+      const size_t at = start < value.length && is_version_letter(value.items[start]) ? start + 1 : start;
+      size_t groups = 0;
+      const size_t end = dotted_end(value, at, &groups);
+      if (end != NONE && groups >= 2) {
+        return compare_versions(slice(value, at, end), operand);
+      }
+    }
+    const size_t end = value_number_end(value, start);
+    if (end == NONE) {
+      return ORDER_NONE;
+    }
+    return compare_decimals(parse_decimal(owner, slice(value, start, end)), parse_decimal(owner, operand));
+  }
+
+  /* Text, by the collation. */
+  return compare_units(trim_units(value), operand);
+}
+
+static bool holds(memory *owner, const comparison *compared, const text *value) {
+  const int order = order_against(owner, compared->operand, value);
+  if (order == ORDER_NONE) {
+    return false;
+  }
+  if (compared->relation == RELATION_BEFORE) {
+    return order < 0;
+  }
+  if (compared->relation == RELATION_NOT_AFTER) {
+    return order <= 0;
+  }
+  if (compared->relation == RELATION_AFTER) {
+    return order > 0;
+  }
+  return order >= 0;
+}
+
+/* --------------------------------------------------------------------------------------------------------------------
+ * Collation: text in alphabetical order. */
+
+#define CLASS_OTHER 0
+#define CLASS_NUMBER 1
+#define CLASS_LETTER 2
+
+/* The base letter of a folded code point: without its accents. */
+static int32_t strip_accents(int32_t folded) {
+  const int32_t base = lookup_pair(JNSL_STRIP, JNSL_STRIP_COUNT, folded);
+  return base < 0 ? folded : base;
+}
+
+/* Whether a code point outside ASCII is a letter. */
+static bool is_letter(int32_t code_point) {
+  size_t low = 0;
+  size_t high = JNSL_LETTERS_COUNT / 2;
+  while (low < high) {
+    const size_t middle = low + (high - low) / 2;
+    if (code_point < JNSL_LETTERS[middle * 2]) {
+      high = middle;
+    } else if (code_point > JNSL_LETTERS[middle * 2 + 1]) {
+      low = middle + 1;
+    } else {
+      return true;
+    }
+  }
+  return false;
+}
+
+/*
+ * A unit's weight among letters, or -1 when it is no letter. The letters of the collation table follow z;
+ * other accents do not count.
+ */
+static int32_t letter_weight(int32_t code_point) {
+  const int32_t folded = fold(code_point);
+  for (size_t index = 0; index < JNSL_COLLATION_COUNT; index += 2) {
+    if (JNSL_COLLATION[index] == folded) {
+      return JNSL_COLLATION[index + 1];
+    }
+  }
+  const int32_t base = fold(strip_accents(folded));
+  if (base >= 0x61 && base <= 0x7a) {
+    return base - 0x60;
+  }
+  if (base >= 0x80 && is_letter(base)) {
+    return 1000 + base;
+  }
+  return -1;
+}
+
+/*
+ * The weight of a unit that is no letter or digit: whitespace first, then ASCII punctuation in its order, then
+ * the rest by code point.
+ */
+static int32_t other_weight(int32_t code_point) {
+  if (is_whitespace(code_point)) {
+    return 0;
+  }
+  for (size_t index = 0; index < JNSL_PUNCTUATION_COUNT; index++) {
+    if (JNSL_PUNCTUATION[index] == code_point) {
+      return 1 + (int32_t)index;
+    }
+  }
+  return 1000 + fold(code_point);
+}
+
+/*
+ * -1, 0 or 1 for a before, equal to or after b: whitespace, punctuation and symbols first, then numbers by value,
+ * then letters whatever their case and accents (a-z, then those of the collation table), then other letters;
+ * text that begins another comes first.
+ */
+static int compare_units(span a, span b) {
+  size_t index_a = 0;
+  size_t index_b = 0;
+  while (index_a < a.length && index_b < b.length) {
+    const bool digit_a = is_digit(a.items[index_a]);
+    const bool digit_b = is_digit(b.items[index_b]);
+    const int32_t weight_a = digit_a ? -1 : letter_weight(a.items[index_a]);
+    const int32_t weight_b = digit_b ? -1 : letter_weight(b.items[index_b]);
+    const int class_a = digit_a ? CLASS_NUMBER : weight_a >= 0 ? CLASS_LETTER : CLASS_OTHER;
+    const int class_b = digit_b ? CLASS_NUMBER : weight_b >= 0 ? CLASS_LETTER : CLASS_OTHER;
+    if (class_a != class_b) {
+      return class_a < class_b ? -1 : 1;
+    }
+    if (class_a == CLASS_NUMBER) {
+      size_t end_a = index_a;
+      while (end_a < a.length && is_digit(a.items[end_a])) {
+        end_a++;
+      }
+      size_t end_b = index_b;
+      while (end_b < b.length && is_digit(b.items[end_b])) {
+        end_b++;
+      }
+      const int order = compare_digits(slice(a, index_a, end_a), slice(b, index_b, end_b));
+      if (order != 0) {
+        return order;
+      }
+      index_a = end_a;
+      index_b = end_b;
+      continue;
+    }
+    const int32_t key_a = class_a == CLASS_LETTER ? weight_a : other_weight(a.items[index_a]);
+    const int32_t key_b = class_b == CLASS_LETTER ? weight_b : other_weight(b.items[index_b]);
+    if (key_a != key_b) {
+      return key_a < key_b ? -1 : 1;
+    }
+    index_a++;
+    index_b++;
+  }
+  if (index_a < a.length) {
+    return 1;
+  }
+  return index_b < b.length ? -1 : 0;
+}
+
+/* --------------------------------------------------------------------------------------------------------------------
+ * Parsing: a query as the terms that must match. */
+
+typedef struct parsed_column {
+  span key;
+  span name;
+  /* The key as it was given: a highlight is asked for by it. */
+  const char *written_key;
+  size_t written_key_length;
+  bool named_only;
+  double weight;
+} parsed_column;
+
+typedef struct column_list {
+  const size_t *items;
+  size_t length;
+} column_list;
+
+static const column_list EVERY_COLUMN = { NULL, 0 };
+
+#define MARK_LAZY (-1)
+#define MARK_GREEDY (-2)
+#define MARK_NOT_AFTER (-3)
+
+/* A name as it is compared: trimmed, folded, without accents or lone combining marks. */
+static span normalize_name(memory *owner, span units) {
+  const span trimmed = trim_units(units);
+  span name = { NULL, 0 };
+  int32_t *normalized = memory_allocate(owner, trimmed.length, sizeof(int32_t));
+  if (normalized == NULL) {
+    return name;
+  }
+  for (size_t index = 0; index < trimmed.length; index++) {
+    const int32_t base = strip_accents(fold(trimmed.items[index]));
+    if (base < FIRST_MARK || base > LAST_MARK) {
+      normalized[name.length] = base;
+      name.length++;
+    }
+  }
+  name.items = normalized;
+  return name;
+}
+
+static bool same_units(span a, span b) {
+  if (a.length != b.length) {
+    return false;
+  }
+  for (size_t index = 0; index < a.length; index++) {
+    if (a.items[index] != b.items[index]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool begins_with(span units, span beginning) {
+  if (units.length < beginning.length) {
+    return false;
+  }
+  for (size_t index = 0; index < beginning.length; index++) {
+    if (units.items[index] != beginning.items[index]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/*
+ * The columns with exactly this key or header; without any, the one column whose key or header begins with it.
+ * A beginning that several columns share names none.
+ */
+static column_list named_columns(memory *owner, span name, const parsed_column *columns, size_t column_count) {
+  column_list named = { NULL, 0 };
+  for (size_t index = 0; index < name.length; index++) {
+    if (name.items[index] < 0) {
+      return named;
+    }
+  }
+  const span wanted = normalize_name(owner, name);
+  if (wanted.length == 0) {
+    return named;
+  }
+  size_t *exact = memory_allocate(owner, column_count, sizeof(size_t));
+  if (exact == NULL) {
+    return named;
+  }
+  size_t exact_count = 0;
+  size_t beginning_count = 0;
+  size_t beginning = 0;
+  for (size_t index = 0; index < column_count; index++) {
+    const parsed_column *column = &columns[index];
+    if (same_units(column->key, wanted) || same_units(column->name, wanted)) {
+      exact[exact_count] = index;
+      exact_count++;
+    }
+    if (begins_with(column->key, wanted) || begins_with(column->name, wanted)) {
+      beginning = index;
+      beginning_count++;
+    }
+  }
+  if (exact_count == 0 && beginning_count == 1) {
+    exact[0] = beginning;
+    exact_count = 1;
+  }
+  named.items = exact;
+  named.length = exact_count;
+  return named;
+}
+
+static search_type term_search_type(bool has_marker, bool starts_with, bool ends_with) {
+  if (has_marker) {
+    return TYPE_REGEX;
+  }
+  if (starts_with && ends_with) {
+    return TYPE_EQUALS;
+  }
+  if (starts_with) {
+    return TYPE_STARTS_WITH;
+  }
+  return ends_with ? TYPE_ENDS_WITH : TYPE_CONTAINS;
+}
+
+static span fold_all(memory *owner, span units) {
+  span folded = { NULL, 0 };
+  int32_t *items = memory_allocate(owner, units.length, sizeof(int32_t));
+  if (items == NULL) {
+    return folded;
+  }
+  for (size_t index = 0; index < units.length; index++) {
+    items[index] = fold(units.items[index]);
+  }
+  folded.items = items;
+  folded.length = units.length;
+  return folded;
+}
+
+/* A pattern of this search type in `columns`, still without elements. */
+static pattern pattern_of(search_type type, column_list columns) {
+  pattern created;
+  created.elements = NULL;
+  created.element_count = 0;
+  created.longest_exclusion = 0;
+  created.wildcards = NULL;
+  created.piece_count = 0;
+  created.text.items = NULL;
+  created.text.length = 0;
+  created.type = type;
+  created.columns = columns.items;
+  created.column_count = columns.length;
+  created.compares = false;
+  created.comparison.relation = RELATION_BEFORE;
+  created.comparison.operand.items = NULL;
+  created.comparison.operand.length = 0;
+  created.inverted = false;
+  return created;
+}
+
+/* A pattern as it is put together, piece by piece. */
+typedef struct pattern_builder {
+  memory *owner;
+  element_list elements;
+  flag_list wildcards;
+  unit_list text;
+} pattern_builder;
+
+/* The elements added since there were `first` of them are one piece. */
+static void add_piece(pattern_builder *builder, size_t first, bool wildcard) {
+  if (first < builder->elements.length) {
+    builder->elements.items[first].piece = builder->wildcards.length;
+    push_flag(builder->owner, &builder->wildcards, wildcard);
+  }
+}
+
+static void add_piece_of(pattern_builder *builder, element only, bool wildcard) {
+  const size_t first = builder->elements.length;
+  push_element(builder->owner, &builder->elements, only);
+  add_piece(builder, first, wildcard);
+}
+
+static void add_written(pattern_builder *builder, span written) {
+  const size_t first = builder->elements.length;
+  literal_elements(builder->owner, written, &builder->elements);
+  if (builder->elements.length == first) {
+    /* A piece without text still counts: it matches nothing, at its place. */
+    element nothing = element_of(KIND_CHAR);
+    nothing.alternatives = NO_ITEMS;
+    nothing.alternative_count = 1;
+    push_element(builder->owner, &builder->elements, nothing);
+  }
+  add_piece(builder, first, false);
+  for (size_t index = 0; index < written.length; index++) {
+    push_unit(builder->owner, &builder->text, fold(written.items[index]));
+  }
+}
+
+/* Where the next marker at or after `start` is; the end of the text without one. */
+static size_t marker_from(span marked, size_t start) {
+  size_t at = start;
+  while (at < marked.length && marked.items[at] >= 0) {
+    at++;
+  }
+  return at;
+}
+
+/* A term's text (code points and markers) as a pattern in `columns`. */
+static pattern build_pattern(memory *owner, span marked, bool starts_with, bool ends_with, column_list columns) {
+  pattern_builder builder = { owner, { NULL, 0, 0 }, { NULL, 0, 0 }, { NULL, 0, 0 } };
+  size_t longest_exclusion = 0;
+  /* The text between the markers: what stands before the first marker, then one part after each marker. */
+  const size_t first_marker = marker_from(marked, 0);
+  const bool has_marker = first_marker < marked.length;
+
+  /* An exclusion with nothing before it holds at the end of any value, so it is read from the value's start. */
+  if (starts_with) {
+    const size_t first = builder.elements.length;
+    push_element(owner, &builder.elements, element_of(KIND_START));
+    push_element(owner, &builder.elements, element_of(KIND_SPACES));
+    add_piece(&builder, first, false);
+  } else if (has_marker && marked.items[first_marker] == MARK_NOT_AFTER && first_marker == 0) {
+    add_piece_of(&builder, element_of(KIND_START), false);
+  }
+  add_written(&builder, slice(marked, 0, first_marker));
+  size_t marker = first_marker;
+  while (marker < marked.length) {
+    const size_t next_marker = marker_from(marked, marker + 1);
+    const span part = slice(marked, marker + 1, next_marker);
+    if (marked.items[marker] == MARK_NOT_AFTER) {
+      /* The text up to the next marker must not come after this point; it is not written text. */
+      const span excluded = trim_units(part);
+      if (excluded.length > 0) {
+        element_list excluded_elements = { NULL, 0, 0 };
+        literal_elements(owner, excluded, &excluded_elements);
+        element not_after = element_of(KIND_NOT_AFTER);
+        not_after.excluded = excluded_elements.items;
+        not_after.excluded_count = excluded_elements.length;
+        add_piece_of(&builder, not_after, false);
+        if (excluded_elements.length > longest_exclusion) {
+          longest_exclusion = excluded_elements.length;
+        }
+      }
+    } else {
+      add_piece_of(&builder, element_of(marked.items[marker] == MARK_GREEDY ? KIND_GREEDY : KIND_LAZY), true);
+      add_written(&builder, part);
+    }
+    marker = next_marker;
+  }
+  if (ends_with) {
+    const size_t first = builder.elements.length;
+    push_element(owner, &builder.elements, element_of(KIND_SPACES));
+    push_element(owner, &builder.elements, element_of(KIND_END));
+    add_piece(&builder, first, false);
+  }
+
+  pattern built = pattern_of(term_search_type(has_marker, starts_with, ends_with), columns);
+  built.elements = builder.elements.items;
+  built.element_count = builder.elements.length;
+  built.longest_exclusion = longest_exclusion;
+  built.wildcards = builder.wildcards.items;
+  built.piece_count = builder.wildcards.length;
+  built.text.items = builder.text.items;
+  built.text.length = builder.text.length;
+  return built;
+}
+
+typedef struct operator_form {
+  int32_t written[2];
+  size_t length;
+  relation meaning;
+} operator_form;
+
+/* "<=", ">=", "=<", "=>", "<" and ">", in the order they are tried. */
+static const operator_form OPERATORS[] = {
+  { { 0x3c, 0x3d }, 2, RELATION_NOT_AFTER },
+  { { 0x3e, 0x3d }, 2, RELATION_NOT_BEFORE },
+  { { 0x3d, 0x3c }, 2, RELATION_NOT_AFTER },
+  { { 0x3d, 0x3e }, 2, RELATION_NOT_BEFORE },
+  { { 0x3c, 0 }, 1, RELATION_BEFORE },
+  { { 0x3e, 0 }, 1, RELATION_AFTER }
+};
+
+/* The operator written at `at`, or NULL. */
+static const operator_form *operator_at(span body, size_t at) {
+  for (size_t index = 0; index < sizeof(OPERATORS) / sizeof(OPERATORS[0]); index++) {
+    const operator_form *form = &OPERATORS[index];
+    bool fits = at + form->length <= body.length;
+    for (size_t offset = 0; fits && offset < form->length; offset++) {
+      if (body.items[at + offset] != form->written[offset]) {
+        fits = false;
+      }
+    }
+    if (fits) {
+      return form;
+    }
+  }
+  return NULL;
+}
+
+typedef struct comparison_term {
+  span name;
+  relation relation;
+  span operand;
+} comparison_term;
+
+/* `name < value`, with or without a colon after the name, the name starting at `from`: the shortest name that fits. */
+static bool comparison_from(span body, size_t from, comparison_term *found) {
+  for (size_t name_end = from + 1; name_end <= body.length; name_end++) {
+    const int32_t last = body.items[name_end - 1];
+    if (last == 0x3c || last == 0x3e || last == 0x3a) {
+      return false;
+    }
+    size_t at = skip_whitespace(body, name_end);
+    if (at < body.length && body.items[at] == 0x3a) {
+      at = skip_whitespace(body, at + 1);
+    }
+    const operator_form *form = operator_at(body, at);
+    if (form != NULL) {
+      found->name = slice(body, from, name_end);
+      found->relation = form->meaning;
+      found->operand = slice(body, skip_whitespace(body, at + form->length), body.length);
+      return true;
+    }
+  }
+  return false;
+}
+
+/* Without the whitespace around it; a marker is not whitespace. */
+static span trim_marked(span marked) {
+  size_t start = 0;
+  size_t end = marked.length;
+  while (start < end && marked.items[start] >= 0 && is_whitespace(marked.items[start])) {
+    start++;
+  }
+  while (end > start && marked.items[end - 1] >= 0 && is_whitespace(marked.items[end - 1])) {
+    end--;
+  }
+  return slice(marked, start, end);
+}
+
+/* False for a term that asks for nothing (yet), e.g. "^" or "prio:". */
+static bool parse_term(memory *owner, span source, const parsed_column *columns, size_t column_count, term *parsed) {
+  /* A leading "-" is "^"; a trailing "@", pound sign or euro sign is "$". */
+  bool starts_with = source.length > 0 && source.items[0] == 0x2d;
+  const int32_t last_unit = source.length > 0 ? source.items[source.length - 1] : 0;
+  bool ends_with = last_unit == 0x40 || last_unit == 0xa3 || last_unit == 0x20ac;
+  const size_t from = starts_with ? 1 : 0;
+  size_t to = ends_with ? source.length - 1 : source.length;
+  if (to < from) {
+    to = from;
+  }
+  const span written = slice(source, from, to);
+
+  /*
+   * The markers. A "!" that begins the term, or the value after its first colon, is short for "*!":
+   * nothing but whitespace and "^" may stand between it and the term's start or that colon.
+   */
+  unit_list marked = { NULL, 0, 0 };
+  bool bang_may_exclude = true;
+  bool colon_seen = false;
+  size_t index = 0;
+  while (index < written.length) {
+    const int32_t code_point = written.items[index];
+    const int32_t next = index + 1 < written.length ? written.items[index + 1] : -1;
+    if (code_point == 0x5c && (next == 0x5e || next == 0x24 || next == 0x2a || next == 0x25 || next == 0x26 || next == 0x21)) {
+      push_unit(owner, &marked, next);
+      bang_may_exclude = false;
+      index += 2;
+      continue;
+    }
+    if (code_point == 0x5e) {
+      starts_with = true;
+      index++;
+      continue;
+    }
+    if (code_point == 0x24) {
+      ends_with = true;
+      bang_may_exclude = false;
+      index++;
+      continue;
+    }
+    if (code_point == 0x2a || code_point == 0x25) {
+      size_t end = index;
+      while (end < written.length && (written.items[end] == 0x2a || written.items[end] == 0x25)) {
+        end++;
+      }
+      if (end < written.length && written.items[end] == 0x21) {
+        push_unit(owner, &marked, MARK_NOT_AFTER);
+        end++;
+      } else {
+        push_unit(owner, &marked, end - index > 1 ? MARK_GREEDY : MARK_LAZY);
+      }
+      bang_may_exclude = false;
+      index = end;
+      continue;
+    }
+    if (code_point == 0x21 && bang_may_exclude) {
+      push_unit(owner, &marked, MARK_NOT_AFTER);
+      bang_may_exclude = false;
+      index++;
+      continue;
+    }
+    push_unit(owner, &marked, code_point);
+    if (code_point == 0x3a && !colon_seen) {
+      colon_seen = true;
+      bang_may_exclude = true;
+    } else if (!is_whitespace(code_point)) {
+      bang_may_exclude = false;
+    }
+    index++;
+  }
+
+  /* A row may match a term in one column and not in another, so an exclusion at the start is read for the whole row. */
+  const span all = { marked.items, marked.length };
+  const span trimmed = trim_marked(all);
+  const bool negated = trimmed.length > 0 && trimmed.items[0] == MARK_NOT_AFTER;
+  const span body = trim_marked(negated ? slice(trimmed, 1, trimmed.length) : trimmed);
+  if (body.length == 0) {
+    return false;
+  }
+  parsed->negated = negated;
+  parsed->pattern_count = 1;
+
+  /* A comparison: only when the name before the operator is a column. */
+  bool has_marker = false;
+  for (size_t unit = 0; unit < body.length; unit++) {
+    if (body.items[unit] < 0) {
+      has_marker = true;
+    }
+  }
+  if (!has_marker) {
+    comparison_term compared = { { NULL, 0 }, RELATION_BEFORE, { NULL, 0 } };
+    bool is_comparison = body.items[0] == 0x5c && comparison_from(body, 1, &compared);
+    if (!is_comparison) {
+      is_comparison = comparison_from(body, 0, &compared);
+    }
+    if (is_comparison) {
+      const column_list named = named_columns(owner, compared.name, columns, column_count);
+      if (named.length > 0) {
+        const span operand = trim_units(compared.operand);
+        if (operand.length == 0) {
+          return false;
+        }
+        parsed->patterns[0] = pattern_of(TYPE_EQUALS, named);
+        parsed->patterns[0].compares = true;
+        parsed->patterns[0].comparison.relation = compared.relation;
+        parsed->patterns[0].comparison.operand = operand;
+        return true;
+      }
+    }
+  }
+
+  const pattern anywhere = build_pattern(owner, body, starts_with, ends_with, EVERY_COLUMN);
+  parsed->patterns[0] = anywhere;
+  size_t colon = NONE;
+  for (size_t unit = 0; unit < body.length && colon == NONE; unit++) {
+    if (body.items[unit] == 0x3a) {
+      colon = unit;
+    }
+  }
+  if (colon == NONE) {
+    return true;
+  }
+  const bool columns_only = body.items[0] == 0x5c;
+  const column_list named = named_columns(owner, slice(body, columns_only ? 1 : 0, colon), columns, column_count);
+  if (named.length == 0) {
+    return true;
+  }
+  const span value = trim_marked(slice(body, colon + 1, body.length));
+  const bool value_negated = value.length > 0 && value.items[0] == MARK_NOT_AFTER;
+  const span excluded = trim_marked(value_negated ? slice(value, 1, value.length) : value);
+  if (excluded.length == 0) {
+    return false;
+  }
+  parsed->patterns[0] = build_pattern(owner, excluded, starts_with, ends_with, named);
+  if (value_negated) {
+    parsed->negated = !negated;
+  } else if (!columns_only) {
+    parsed->patterns[1] = anywhere;
+    parsed->pattern_count = 2;
+  }
+  return true;
+}
+
+/*
+ * [start, end) of the query's "|" parts, trimmed, without empty ones: the first `capacity` of them are written
+ * to `parts`. Returns how many there are.
+ */
+static size_t split_parts(span units, range *parts, size_t capacity) {
+  size_t count = 0;
+  size_t start = 0;
+  for (size_t index = 0; index <= units.length; index++) {
+    if (index == units.length || units.items[index] == 0x7c) {
+      const range trimmed = trimmed_range(units, start, index);
+      if (trimmed.start < trimmed.end) {
+        if (count < capacity) {
+          parts[count] = trimmed;
+        }
+        count++;
+      }
+      start = index + 1;
+    }
+  }
+  return count;
+}
+
+/*
+ * [start, end) of the terms between unescaped "&" (so "&&" too), without empty ones; "\&" is the character.
+ * The first `capacity` of them are written to `terms`. Returns how many there are.
+ */
+static size_t split_terms(span part, range *terms, size_t capacity) {
+  size_t count = 0;
+  size_t start = 0;
+  size_t index = 0;
+  while (index <= part.length) {
+    if (index + 1 < part.length && part.items[index] == 0x5c && part.items[index + 1] == 0x26) {
+      index += 2;
+      continue;
+    }
+    if (index == part.length || part.items[index] == 0x26) {
+      if (index > start) {
+        if (count < capacity) {
+          terms[count].start = start;
+          terms[count].end = index;
+        }
+        count++;
+      }
+      start = index + 1;
+    }
+    index++;
+  }
+  return count;
+}
+
+typedef struct part {
+  const term *terms;
+  size_t term_count;
+} part;
+
+/* A compiled query: the "|" parts, each as the terms that must all match. */
+struct jnsl_search_query {
+  memory memory;
+  const part *parts;
+  size_t part_count;
+  const parsed_column *columns;
+  size_t column_count;
+  /* Nothing but whitespace and "|". */
+  bool blank;
+};
+
+static const parsed_column *parse_columns(memory *owner, const jnsl_search_column *columns, size_t column_count) {
+  parsed_column *parsed = memory_allocate(owner, column_count, sizeof(parsed_column));
+  if (parsed == NULL) {
+    return NULL;
+  }
+  for (size_t index = 0; index < column_count; index++) {
+    const jnsl_search_column *column = &columns[index];
+    const text key = decode(owner, column->key, column->key_length);
+    const text name = decode(owner, column->name, column->name == NULL ? 0 : column->name_length);
+    parsed[index].key = normalize_name(owner, raw_of(&key));
+    parsed[index].name = normalize_name(owner, raw_of(&name));
+    parsed[index].written_key = copy_items(owner, column->key, column->key_length, sizeof(char));
+    parsed[index].written_key_length = column->key_length;
+    parsed[index].named_only = column->named_only;
+    parsed[index].weight = column->weight;
+  }
+  return parsed;
+}
+
+/* A query for these columns, still without parts; NULL when memory has run out. */
+static jnsl_search_query *new_query(memory *owner, const jnsl_search_column *columns, size_t column_count) {
+  jnsl_search_query *query = memory_allocate(owner, 1, sizeof(jnsl_search_query));
+  const parsed_column *parsed = parse_columns(owner, columns, column_count);
+  if (query == NULL || parsed == NULL) {
+    return NULL;
+  }
+  query->parts = NULL;
+  query->part_count = 0;
+  query->columns = parsed;
+  query->column_count = column_count;
+  query->blank = true;
+  return query;
+}
+
+/* The query as the owner of everything that was allocated for it; NULL, with nothing kept, when memory ran out. */
+static jnsl_search_query *finished_query(memory *owner, jnsl_search_query *query) {
+  if (owner->failed || query == NULL) {
+    memory_release(owner);
+    return NULL;
+  }
+  query->memory = *owner;
+  return query;
+}
+
+jnsl_search_query *jnsl_search_compile(const char *query_text, size_t length, const jnsl_search_column *columns, size_t column_count) {
+  memory owner = { NULL, false };
+  jnsl_search_query *query = new_query(&owner, columns, column_count);
+  const text decoded = decode(&owner, query_text, length);
+  const span units = raw_of(&decoded);
+  const size_t range_count = split_parts(units, NULL, 0);
+  range *ranges = memory_allocate(&owner, range_count, sizeof(range));
+  part *parts = memory_allocate(&owner, range_count, sizeof(part));
+  if (query == NULL || ranges == NULL || parts == NULL) {
+    return finished_query(&owner, NULL);
+  }
+  split_parts(units, ranges, range_count);
+  size_t part_count = 0;
+  for (size_t index = 0; index < range_count; index++) {
+    const span part_units = slice(units, ranges[index].start, ranges[index].end);
+    const size_t source_count = split_terms(part_units, NULL, 0);
+    range *sources = memory_allocate(&owner, source_count, sizeof(range));
+    term *terms = memory_allocate(&owner, source_count, sizeof(term));
+    if (sources == NULL || terms == NULL) {
+      break;
+    }
+    split_terms(part_units, sources, source_count);
+    size_t term_count = 0;
+    for (size_t source = 0; source < source_count; source++) {
+      const span source_units = trim_units(slice(part_units, sources[source].start, sources[source].end));
+      if (parse_term(&owner, source_units, query->columns, query->column_count, &terms[term_count])) {
+        term_count++;
+      }
+    }
+    if (term_count > 0) {
+      parts[part_count].terms = terms;
+      parts[part_count].term_count = term_count;
+      part_count++;
+    }
+  }
+  query->parts = parts;
+  query->part_count = part_count;
+  query->blank = range_count == 0;
+  return finished_query(&owner, query);
+}
+
+static search_type literal_search_type(jnsl_search_type type) {
+  switch (type) {
+    case JNSL_SEARCH_EQUALS:
+      return TYPE_EQUALS;
+    case JNSL_SEARCH_NOT_EQUALS:
+      return TYPE_NOT_EQUALS;
+    case JNSL_SEARCH_STARTS_WITH:
+      return TYPE_STARTS_WITH;
+    case JNSL_SEARCH_ENDS_WITH:
+      return TYPE_ENDS_WITH;
+    case JNSL_SEARCH_CONTAINS:
+    default:
+      return TYPE_CONTAINS;
+  }
+}
+
+jnsl_search_query *jnsl_search_compile_literal(const char *query_text, size_t length, const jnsl_search_column *columns, size_t column_count, jnsl_search_type type) {
+  /* The five types are all there is: a number that is none of them is refused, as the other versions refuse it. */
+  if ((int)type < (int)JNSL_SEARCH_CONTAINS || (int)type > (int)JNSL_SEARCH_ENDS_WITH) {
+    return NULL;
+  }
+  memory owner = { NULL, false };
+  jnsl_search_query *query = new_query(&owner, columns, column_count);
+  const text decoded = decode(&owner, query_text, length);
+  const span units = raw_of(&decoded);
+  const size_t range_count = split_parts(units, NULL, 0);
+  range *ranges = memory_allocate(&owner, range_count, sizeof(range));
+  part *parts = memory_allocate(&owner, range_count, sizeof(part));
+  term *terms = memory_allocate(&owner, range_count, sizeof(term));
+  if (query == NULL || ranges == NULL || parts == NULL || terms == NULL) {
+    return finished_query(&owner, NULL);
+  }
+  split_parts(units, ranges, range_count);
+  const search_type searched = literal_search_type(type);
+  const bool from_start = searched == TYPE_STARTS_WITH || searched == TYPE_EQUALS || searched == TYPE_NOT_EQUALS;
+  const bool to_end = searched == TYPE_ENDS_WITH || searched == TYPE_EQUALS || searched == TYPE_NOT_EQUALS;
+  for (size_t index = 0; index < range_count; index++) {
+    const span written = slice(units, ranges[index].start, ranges[index].end);
+    element_list elements = { NULL, 0, 0 };
+    if (from_start) {
+      push_element(&owner, &elements, element_of(KIND_START));
+    }
+    literal_elements(&owner, written, &elements);
+    if (to_end) {
+      push_element(&owner, &elements, element_of(KIND_END));
+    }
+    if (elements.length > 0) {
+      elements.items[0].piece = 0;
+    }
+    pattern plain = pattern_of(searched, EVERY_COLUMN);
+    plain.elements = elements.items;
+    plain.element_count = elements.length;
+    plain.wildcards = NOT_A_WILDCARD;
+    plain.piece_count = 1;
+    plain.text = fold_all(&owner, written);
+    plain.inverted = searched == TYPE_NOT_EQUALS;
+    terms[index].patterns[0] = plain;
+    terms[index].pattern_count = 1;
+    terms[index].negated = false;
+    parts[index].terms = &terms[index];
+    parts[index].term_count = 1;
+  }
+  query->parts = parts;
+  query->part_count = range_count;
+  query->blank = range_count == 0;
+  return finished_query(&owner, query);
+}
+
+void jnsl_search_query_free(jnsl_search_query *query) {
+  if (query != NULL) {
+    /* The query itself is in the memory it owns. */
+    memory owner = query->memory;
+    memory_release(&owner);
+  }
+}
+
+size_t jnsl_search_split_query(const char *query, size_t length, jnsl_search_range *parts, size_t capacity) {
+  memory owner = { NULL, false };
+  const text decoded = decode(&owner, query, length);
+  size_t count = 0;
+  if (!owner.failed) {
+    count = split_parts(raw_of(&decoded), parts, capacity);
+    for (size_t index = 0; index < count && index < capacity; index++) {
+      parts[index].start = decoded.offsets[parts[index].start];
+      parts[index].end = decoded.offsets[parts[index].end];
+    }
+  }
+  memory_release(&owner);
+  return count;
+}
+
+/* --------------------------------------------------------------------------------------------------------------------
+ * Matching and ranking a row. */
+
+typedef struct cell {
+  bool decoded;
+  bool missing;
+  text value;
+} cell;
+
+/* A row's values, each decoded once and only when a term needs it. */
+typedef struct row {
+  memory memory;
+  const jnsl_search_value *values;
+  size_t value_count;
+  cell *cells;
+} row;
+
+static row row_of(const jnsl_search_value *values, size_t value_count) {
+  row created = { { NULL, false }, values, value_count, NULL };
+  created.cells = memory_allocate(&created.memory, value_count, sizeof(cell));
+  for (size_t index = 0; created.cells != NULL && index < value_count; index++) {
+    created.cells[index].decoded = false;
+  }
+  return created;
+}
+
+/* The value at `index` as text, or NULL for a missing one. */
+static const text *text_at(row *searched, size_t index) {
+  if (index >= searched->value_count || searched->cells == NULL) {
+    return NULL;
+  }
+  cell *found = &searched->cells[index];
+  if (!found->decoded) {
+    const jnsl_search_value *value = &searched->values[index];
+    found->decoded = true;
+    found->missing = value->text == NULL;
+    if (!found->missing) {
+      found->value = decode(&searched->memory, value->text, value->length);
+    }
+  }
+  return found->missing ? NULL : &found->value;
+}
+
+static bool searches_column(const pattern *searching, const jnsl_search_query *query, size_t column) {
+  if (searching->columns != NULL) {
+    for (size_t index = 0; index < searching->column_count; index++) {
+      if (searching->columns[index] == column) {
+        return true;
+      }
+    }
+    return false;
+  }
+  return column >= query->column_count || !query->columns[column].named_only;
+}
+
+/* Whether the pattern matches the value. A missing value (NULL) is tested by a comparison only, as empty. */
+static bool test_pattern(memory *owner, const pattern *tested, const text *value) {
+  if (tested->compares) {
+    return holds(owner, &tested->comparison, value == NULL ? &EMPTY : value);
+  }
+  if (value == NULL) {
+    return false;
+  }
+  matcher scratch;
+  if (!new_matcher(owner, tested, &scratch)) {
+    return false;
+  }
+  size_t end = NONE;
+  return (find(tested, value, 0, &scratch, &end) != NONE) != tested->inverted;
+}
+
+/*
+ * Whether the term matches the row. A row is read with its columns: one that has fewer values than there are columns
+ * has missing values for the rest.
+ */
+static bool term_matches(const term *tested, const jnsl_search_query *query, row *searched) {
+  const size_t count = searched->value_count > query->column_count ? searched->value_count : query->column_count;
+  for (size_t index = 0; index < tested->pattern_count; index++) {
+    const pattern *current = &tested->patterns[index];
+    for (size_t column = 0; column < count; column++) {
+      if (searches_column(current, query, column) && test_pattern(&searched->memory, current, text_at(searched, column))) {
+        return !tested->negated;
+      }
+    }
+  }
+  return tested->negated;
+}
+
+bool jnsl_search_matches(const jnsl_search_query *query, const jnsl_search_value *values, size_t value_count) {
+  if (query->part_count == 0) {
+    return true;
+  }
+  row searched = row_of(values, value_count);
+  bool matched = false;
+  for (size_t index = 0; index < query->part_count && !matched; index++) {
+    const part *current = &query->parts[index];
+    bool all = true;
+    for (size_t tested = 0; tested < current->term_count && all; tested++) {
+      all = term_matches(&current->terms[tested], query, &searched);
+    }
+    matched = all;
+  }
+  const bool answered = !searched.memory.failed;
+  memory_release(&searched.memory);
+  return answered && matched;
+}
+
+typedef struct score {
+  /* The index of the column that matched. */
+  size_t column;
+  double similarity;
+} score;
+
+/* How alike the value and what the pattern found in it are: 1 for the value itself, less the less of it matched. */
+static double similarity_of(memory *owner, const pattern *matching, const text *value) {
+  if (matching->compares || matching->type == TYPE_EQUALS) {
+    return 1.0;
+  }
+  const double length = (double)value->length;
+  double ratio = 1.0;
+  if (value->length != 0) {
+    const double share = (double)matching->text.length / length;
+    ratio = share < 1.0 ? share : 1.0;
+  }
+  if (matching->type == TYPE_STARTS_WITH) {
+    return 0.95 + ratio * 0.05;
+  }
+  if (matching->type == TYPE_ENDS_WITH) {
+    return 0.85 + ratio * 0.15;
+  }
+  if (matching->type == TYPE_REGEX) {
+    return 0.5 + ratio * 0.5;
+  }
+  if (matching->type == TYPE_NOT_EQUALS) {
+    return ratio;
+  }
+  if (same_units(folded_of(value), matching->text)) {
+    return 1.0;
+  }
+  /* The first match that covers something; a match of nothing (every written character was optional) ranks lowest. */
+  matcher scratch;
+  if (!new_matcher(owner, matching, &scratch)) {
+    return 0.0;
+  }
+  size_t end = NONE;
+  size_t start = find(matching, value, 0, &scratch, &end);
+  while (start != NONE && end == start) {
+    start = find(matching, value, start + 1, &scratch, &end);
+  }
+  if (start == NONE) {
+    return 0.3;
+  }
+  const double matched = (double)(end - start) / length;
+  if (start == 0) {
+    return 0.9 + matched * 0.1;
+  }
+  if (value->raw[start - 1] == 0x20) {
+    return 0.8 + matched * 0.2;
+  }
+  const double base = 0.7 + matched * 0.3;
+  const double penalty = ((double)start / length) * 0.5;
+  const double lowered = base * (1.0 - penalty);
+  return lowered > 0.3 ? lowered : 0.3;
+}
+
+static bool score_term(const term *scored, const jnsl_search_query *query, row *searched, score *found) {
+  if (scored->negated) {
+    /* As in matching: no value of the row may match, also those beyond the columns. */
+    if (!term_matches(scored, query, searched) || query->column_count == 0) {
+      return false;
+    }
+    found->column = 0;
+    found->similarity = 1.0;
+    return true;
+  }
+  for (size_t index = 0; index < scored->pattern_count; index++) {
+    const pattern *current = &scored->patterns[index];
+    for (size_t column = 0; column < query->column_count; column++) {
+      if (!searches_column(current, query, column)) {
+        continue;
+      }
+      const text *value = text_at(searched, column);
+      if (test_pattern(&searched->memory, current, value)) {
+        found->column = column;
+        found->similarity = similarity_of(&searched->memory, current, value == NULL ? &EMPTY : value) * query->columns[column].weight;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool jnsl_search_score(const jnsl_search_query *query, const jnsl_search_value *values, size_t value_count, size_t *column, double *similarity) {
+  if (query->part_count == 0) {
+    if (query->blank || query->column_count == 0) {
+      return false;
+    }
+    *column = 0;
+    *similarity = 1.0;
+    return true;
+  }
+  row searched = row_of(values, value_count);
+  bool has_best = false;
+  score best = { 0, 0.0 };
+  for (size_t index = 0; index < query->part_count; index++) {
+    const part *current = &query->parts[index];
+    bool has_weakest = false;
+    score weakest = { 0, 0.0 };
+    for (size_t scored = 0; scored < current->term_count; scored++) {
+      score found = { 0, 0.0 };
+      if (!score_term(&current->terms[scored], query, &searched, &found)) {
+        has_weakest = false;
+        break;
+      }
+      if (!has_weakest || found.similarity < weakest.similarity) {
+        weakest = found;
+        has_weakest = true;
+      }
+    }
+    if (has_weakest && (!has_best || weakest.similarity > best.similarity)) {
+      best = weakest;
+      has_best = true;
+    }
+  }
+  const bool answered = !searched.memory.failed;
+  memory_release(&searched.memory);
+  if (!answered || !has_best) {
+    return false;
+  }
+  *column = best.column;
+  *similarity = best.similarity;
+  return true;
+}
+
+/* --------------------------------------------------------------------------------------------------------------------
+ * Marks: what a search matched in a text. */
+
+/* What a search marks in a text. It has its own copies of the query's patterns, so it does not need the query. */
+struct jnsl_search_highlight {
+  memory memory;
+  pattern *patterns;
+  size_t pattern_count;
+  comparison *comparisons;
+  size_t comparison_count;
+};
+
+#define MIN_MARKED_LENGTH 2
+
+static span copy_units(memory *owner, span units) {
+  span copy = { copy_items(owner, units.items, units.length, sizeof(int32_t)), units.length };
+  return copy;
+}
+
+static const element *copy_elements(memory *owner, const element *elements, size_t count) {
+  element *copies = copy_items(owner, elements, count, sizeof(element));
+  for (size_t index = 0; copies != NULL && index < count; index++) {
+    if (copies[index].excluded_count > 0) {
+      /* The elements of an exclusion are written text: they have no exclusions of their own to copy. */
+      copies[index].excluded = copy_items(owner, elements[index].excluded, elements[index].excluded_count, sizeof(element));
+    }
+  }
+  return copies;
+}
+
+static pattern copy_pattern(memory *owner, const pattern *copied) {
+  pattern copy = *copied;
+  copy.elements = copy_elements(owner, copied->elements, copied->element_count);
+  copy.wildcards = copy_items(owner, copied->wildcards, copied->piece_count, sizeof(bool));
+  copy.text = copy_units(owner, copied->text);
+  if (copied->columns != NULL) {
+    copy.columns = copy_items(owner, copied->columns, copied->column_count, sizeof(size_t));
+  }
+  return copy;
+}
+
+/* A highlight with room for this many patterns and comparisons; NULL when memory has run out. */
+static struct jnsl_search_highlight *new_highlight(memory *owner, size_t capacity) {
+  struct jnsl_search_highlight *marked = memory_allocate(owner, 1, sizeof(struct jnsl_search_highlight));
+  pattern *patterns = memory_allocate(owner, capacity, sizeof(pattern));
+  comparison *comparisons = memory_allocate(owner, capacity, sizeof(comparison));
+  if (marked == NULL || patterns == NULL || comparisons == NULL) {
+    return NULL;
+  }
+  marked->patterns = patterns;
+  marked->pattern_count = 0;
+  marked->comparisons = comparisons;
+  marked->comparison_count = 0;
+  return marked;
+}
+
+/*
+ * The highlight as the owner of everything that was allocated for it; NULL, with nothing kept, when it marks
+ * nothing or memory ran out.
+ */
+static struct jnsl_search_highlight *finished_highlight(memory *owner, struct jnsl_search_highlight *marked) {
+  if (owner->failed || marked == NULL || (marked->pattern_count == 0 && marked->comparison_count == 0)) {
+    memory_release(owner);
+    return NULL;
+  }
+  marked->memory = *owner;
+  return marked;
+}
+
+struct jnsl_search_highlight *jnsl_search_highlight(const jnsl_search_query *query, const char *column_key, size_t key_length) {
+  size_t column = NONE;
+  for (size_t index = 0; column_key != NULL && index < query->column_count && column == NONE; index++) {
+    const parsed_column *candidate = &query->columns[index];
+    if (candidate->written_key_length == key_length && (key_length == 0 || memcmp(candidate->written_key, column_key, key_length) == 0)) {
+      column = index;
+    }
+  }
+  size_t capacity = 0;
+  for (size_t index = 0; index < query->part_count; index++) {
+    for (size_t marking = 0; marking < query->parts[index].term_count; marking++) {
+      capacity += query->parts[index].terms[marking].pattern_count;
+    }
+  }
+  memory owner = { NULL, false };
+  struct jnsl_search_highlight *marked = new_highlight(&owner, capacity);
+  if (marked == NULL) {
+    return finished_highlight(&owner, NULL);
+  }
+  for (size_t index = 0; index < query->part_count; index++) {
+    for (size_t marking = 0; marking < query->parts[index].term_count; marking++) {
+      const term *current = &query->parts[index].terms[marking];
+      if (current->negated) {
+        continue;
+      }
+      for (size_t tried = 0; tried < current->pattern_count; tried++) {
+        const pattern *candidate = &current->patterns[tried];
+        const bool searched = candidate->columns != NULL
+          ? column != NONE && searches_column(candidate, query, column)
+          : column == NONE || !query->columns[column].named_only;
+        if (!searched) {
+          continue;
+        }
+        const size_t least = candidate->columns != NULL ? 1 : MIN_MARKED_LENGTH;
+        if (candidate->compares) {
+          marked->comparisons[marked->comparison_count].relation = candidate->comparison.relation;
+          marked->comparisons[marked->comparison_count].operand = copy_units(&owner, candidate->comparison.operand);
+          marked->comparison_count++;
+        } else if (candidate->text.length >= least) {
+          marked->patterns[marked->pattern_count] = copy_pattern(&owner, candidate);
+          marked->pattern_count++;
+        }
+      }
+    }
+  }
+  return finished_highlight(&owner, marked);
+}
+
+struct jnsl_search_highlight *jnsl_search_literal_highlight(const char *query, size_t length) {
+  memory owner = { NULL, false };
+  const text decoded = decode(&owner, query, length);
+  const span units = raw_of(&decoded);
+  const size_t range_count = split_parts(units, NULL, 0);
+  range *ranges = memory_allocate(&owner, range_count, sizeof(range));
+  struct jnsl_search_highlight *marked = new_highlight(&owner, range_count);
+  if (ranges == NULL || marked == NULL) {
+    return finished_highlight(&owner, NULL);
+  }
+  split_parts(units, ranges, range_count);
+  for (size_t index = 0; index < range_count; index++) {
+    const span written = slice(units, ranges[index].start, ranges[index].end);
+    if (written.length < MIN_MARKED_LENGTH) {
+      continue;
+    }
+    element_list elements = { NULL, 0, 0 };
+    literal_elements(&owner, written, &elements);
+    if (elements.length > 0) {
+      elements.items[0].piece = 0;
+    }
+    pattern plain = pattern_of(TYPE_CONTAINS, EVERY_COLUMN);
+    plain.elements = elements.items;
+    plain.element_count = elements.length;
+    plain.wildcards = NOT_A_WILDCARD;
+    plain.piece_count = 1;
+    plain.text = fold_all(&owner, written);
+    marked->patterns[marked->pattern_count] = plain;
+    marked->pattern_count++;
+  }
+  return finished_highlight(&owner, marked);
+}
+
+void jnsl_search_highlight_free(struct jnsl_search_highlight *highlight) {
+  if (highlight != NULL) {
+    /* The highlight itself is in the memory it owns. */
+    memory owner = highlight->memory;
+    memory_release(&owner);
+  }
+}
+
+/* The marks found: `count` of them, of which the first `capacity` are written to `items`. */
+typedef struct mark_list {
+  jnsl_search_mark *items;
+  size_t capacity;
+  size_t count;
+} mark_list;
+
+static void add_mark(mark_list *found, size_t start, size_t end, bool wildcard) {
+  if (found->count < found->capacity) {
+    found->items[found->count].start = start;
+    found->items[found->count].end = end;
+    found->items[found->count].wildcard = wildcard;
+  }
+  found->count++;
+}
+
+/*
+ * A comparison that holds marks the whole value; otherwise every match of the patterns, piece by piece, telling
+ * what a wildcard covered from the written text. `matchers` has the matcher's memory for each pattern; `bounds`
+ * has room for where every piece of any one of the patterns starts, and for where the match ends.
+ */
+static void find_marks(memory *owner, const struct jnsl_search_highlight *marked, const text *value, const matcher *matchers, size_t *bounds, mark_list *found) {
+  if (!is_empty_text(value)) {
+    for (size_t index = 0; index < marked->comparison_count; index++) {
+      if (holds(owner, &marked->comparisons[index], value)) {
+        const range trimmed = trimmed_range(raw_of(value), 0, value->length);
+        add_mark(found, value->offsets[trimmed.start], value->offsets[trimmed.end], false);
+        return;
+      }
+    }
+  }
+  const size_t length = value->length;
+  size_t from = 0;
+  while (from <= length && marked->pattern_count > 0) {
+    /* The leftmost match; at the same place, the first pattern's. */
+    const pattern *matched = NULL;
+    size_t end = NONE;
+    for (size_t start = from; start <= length && matched == NULL; start++) {
+      for (size_t index = 0; index < marked->pattern_count && matched == NULL; index++) {
+        const pattern *candidate = &marked->patterns[index];
+        end = match_at(candidate, value, start, &matchers[index], bounds);
+        if (end != NONE) {
+          matched = candidate;
+        }
+      }
+    }
+    if (matched == NULL) {
+      break;
+    }
+    for (size_t piece = 0; piece < matched->piece_count; piece++) {
+      if (bounds[piece + 1] > bounds[piece]) {
+        add_mark(found, value->offsets[bounds[piece]], value->offsets[bounds[piece + 1]], matched->wildcards[piece]);
+      }
+    }
+    from = end > bounds[0] ? end : end + 1;
+  }
+}
+
+size_t jnsl_search_marks(const struct jnsl_search_highlight *highlight, const char *marked_text, size_t length, jnsl_search_mark *marks, size_t capacity) {
+  if (highlight == NULL) {
+    return 0;
+  }
+  size_t most_pieces = 0;
+  for (size_t index = 0; index < highlight->pattern_count; index++) {
+    if (highlight->patterns[index].piece_count > most_pieces) {
+      most_pieces = highlight->patterns[index].piece_count;
+    }
+  }
+  memory owner = { NULL, false };
+  const text value = decode(&owner, marked_text, length);
+  size_t *bounds = memory_allocate(&owner, most_pieces + 1, sizeof(size_t));
+  matcher *matchers = memory_allocate(&owner, highlight->pattern_count, sizeof(matcher));
+  for (size_t index = 0; matchers != NULL && index < highlight->pattern_count; index++) {
+    if (!new_matcher(&owner, &highlight->patterns[index], &matchers[index])) {
+      break;
+    }
+  }
+  mark_list found = { marks, capacity, 0 };
+  if (!owner.failed) {
+    find_marks(&owner, highlight, &value, matchers, bounds, &found);
+  }
+  const bool answered = !owner.failed;
+  memory_release(&owner);
+  return answered ? found.count : 0;
+}
+
+int jnsl_search_compare_text(const char *a, size_t a_length, const char *b, size_t b_length) {
+  memory owner = { NULL, false };
+  const text decoded_a = decode(&owner, a, a_length);
+  const text decoded_b = decode(&owner, b, b_length);
+  const int order = owner.failed ? 0 : compare_units(raw_of(&decoded_a), raw_of(&decoded_b));
+  memory_release(&owner);
+  return order;
+}

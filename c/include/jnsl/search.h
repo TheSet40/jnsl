@@ -1,0 +1,162 @@
+/*
+ * jnsl: the list search. One syntax, ranked results and marked matches; accents, case and spacing are optional.
+ *
+ *   a|b                  either
+ *   a & b, a && b        both, each in any column; & binds tighter than |
+ *   dhl*oslo, dhl%oslo   any text between, as little as possible; doubled (**), as much as possible
+ *   dhl*!oslo            dhl without oslo anywhere after it; *!oslo or !oslo: rows where no searched column has oslo
+ *   ^dhl, dhl$, ^dhl$    the value starts with, ends with, is exactly (a leading - is ^; a trailing @, pound or euro sign is $)
+ *   prio:8               8 in the column whose key or header is "prio" (else the only column beginning with it),
+ *                        and the text "prio:8" anywhere; \prio:8 only in the column; prio:!8 rows without it there
+ *   t < 2026-12-05       compares the column t (<, <=, >, >=, =<, =>): a date at the precision written, a version
+ *                        part by part, a number by value, else alphabetically; an empty value is before everything
+ *   \^ \$ \* \% \& \!    the characters themselves
+ *
+ * spec/search.md defines every answer; every other language of the library gives the same ones.
+ *
+ * Text is bytes with a length: it need not end with a NUL (and may contain them) and need not be valid UTF-8
+ * (every byte that is not part of a well-formed sequence counts as one U+FFFD). Where a text may be empty, its
+ * pointer may be NULL when its length is 0. Positions are byte offsets.
+ *
+ * Nothing here keeps state between calls. A compiled query and a highlight are never changed by the functions
+ * that read them, so several threads may use the same one at once.
+ *
+ * When memory runs out, a function that returns a pointer returns NULL, one that returns a count 0 and one that
+ * returns a truth value false.
+ */
+#ifndef JNSL_SEARCH_H
+#define JNSL_SEARCH_H
+
+#include <stdbool.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* A column of the list: describes the value at the same index of every row. */
+typedef struct jnsl_search_column {
+  const char *key;
+  size_t key_length;
+  /* The header shown to the user, which a column term (name:) can use as well as the key. NULL: none. */
+  const char *name;
+  size_t name_length;
+  /* Searched only by a term that names it, e.g. a hidden column. */
+  bool named_only;
+  /* Multiplies the similarity of a match in this column: 1 to leave it as it is. */
+  double weight;
+} jnsl_search_column;
+
+/* A row's value. A NULL text is a missing value, which only a comparison matches; an empty text is a value. */
+typedef struct jnsl_search_value {
+  const char *text;
+  size_t length;
+} jnsl_search_value;
+
+/* How jnsl_search_compile_literal searches plain text. */
+typedef enum jnsl_search_type {
+  JNSL_SEARCH_CONTAINS,
+  JNSL_SEARCH_EQUALS,
+  JNSL_SEARCH_NOT_EQUALS,
+  JNSL_SEARCH_STARTS_WITH,
+  JNSL_SEARCH_ENDS_WITH
+} jnsl_search_type;
+
+/* A piece of a text, from the byte at `start` up to the one at `end`. */
+typedef struct jnsl_search_range {
+  size_t start;
+  size_t end;
+} jnsl_search_range;
+
+/* A marked piece of a text. */
+typedef struct jnsl_search_mark {
+  size_t start;
+  size_t end;
+  /* Covered by a wildcard, rather than written in the query. */
+  bool wildcard;
+} jnsl_search_mark;
+
+/* A compiled query. It keeps nothing of the query text or the columns it was compiled from. */
+typedef struct jnsl_search_query jnsl_search_query;
+
+/*
+ * What a search marks in a text. It shares its name with the function that makes it, so the type is written
+ * with its tag: struct jnsl_search_highlight.
+ */
+struct jnsl_search_highlight;
+
+/*
+ * The query in the search syntax, for rows whose values `columns` describes in order (needed for column terms,
+ * comparisons and ranking; `columns` may be NULL when `column_count` is 0). An empty query matches every row.
+ * Compile once per search, not per row. Free with jnsl_search_query_free.
+ */
+jnsl_search_query *jnsl_search_compile(const char *query, size_t length, const jnsl_search_column *columns, size_t column_count);
+
+/*
+ * The query as plain text, without the syntax, for a search box with its own "contains / equals / ..." choice:
+ * each | part is searched as it is written, by `type`, in the columns that are not `named_only`.
+ * NULL for a `type` that is not one of jnsl_search_type's (and when memory runs out).
+ */
+jnsl_search_query *jnsl_search_compile_literal(const char *query, size_t length, const jnsl_search_column *columns, size_t column_count, jnsl_search_type type);
+
+/* Frees a compiled query; NULL is allowed. */
+void jnsl_search_query_free(jnsl_search_query *query);
+
+/*
+ * Whether a row matches: some | part whose terms all match. Values are tested one by one, so a term never spans
+ * two values. A row is read with its columns: one with fewer values than there are columns has missing values for
+ * the rest. `values` may be NULL when `value_count` is 0.
+ */
+bool jnsl_search_matches(const jnsl_search_query *query, const jnsl_search_value *values, size_t value_count);
+
+/*
+ * Whether a row matches, with `column` set to the index of the column that matched and `similarity` to how alike
+ * the value and what was searched for are (1 for the value itself), times the column's weight: of the first
+ * matching column, the weakest of a part's & terms, the best of the | parts. Only the values of the query's
+ * columns rank (an excluded term still looks at every value, as matching does, so a row that has a score also
+ * matches). A blank query scores nothing; one without any terms (e.g. "^") every row, as column 0.
+ * Nothing is written when the row has no score.
+ */
+bool jnsl_search_score(const jnsl_search_query *query, const jnsl_search_value *values, size_t value_count, size_t *column, double *similarity);
+
+/*
+ * What the query marks in a text, or in the text of the first column with exactly this key (`column_key` NULL:
+ * no column). NULL when there is nothing to mark. Excluded terms mark nothing; a term over every column needs
+ * two characters of text, a column term one. The highlight does not depend on the query afterwards.
+ * Free with jnsl_search_highlight_free.
+ */
+struct jnsl_search_highlight *jnsl_search_highlight(const jnsl_search_query *query, const char *column_key, size_t key_length);
+
+/*
+ * Marks the | parts of two or more characters as plain text, as a search without the syntax finds them.
+ * NULL when there are none.
+ */
+struct jnsl_search_highlight *jnsl_search_literal_highlight(const char *query, size_t length);
+
+/* Frees a highlight; NULL is allowed. */
+void jnsl_search_highlight_free(struct jnsl_search_highlight *highlight);
+
+/*
+ * The marked pieces of a text, in order and without overlap: the first `capacity` of them are written to `marks`.
+ * Returns how many there are, which can be more than `capacity`: call it with a capacity of 0 (and `marks` NULL)
+ * to count them. A NULL highlight marks nothing.
+ */
+size_t jnsl_search_marks(const struct jnsl_search_highlight *highlight, const char *text, size_t length, jnsl_search_mark *marks, size_t capacity);
+
+/*
+ * The query's | parts, trimmed, without empty ones: the first `capacity` of them are written to `parts`.
+ * Returns how many there are, as jnsl_search_marks does.
+ */
+size_t jnsl_search_split_query(const char *query, size_t length, jnsl_search_range *parts, size_t capacity);
+
+/*
+ * -1, 0 or 1 for a before, equal to or after b in the search's alphabetical order: whitespace and punctuation,
+ * then numbers by value, then letters whatever their case and accents, with the Swedish letters after z.
+ */
+int jnsl_search_compare_text(const char *a, size_t a_length, const char *b, size_t b_length);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

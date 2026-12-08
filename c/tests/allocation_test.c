@@ -1,0 +1,161 @@
+/*
+ * What happens when memory runs out: whichever allocation of a function is the one that fails, the function gives
+ * its answer for that (NULL, 0 or false), frees everything it had allocated and does not crash.
+ * This file is the library itself (src/search.c), built with an allocator that can be told to fail.
+ */
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#define UNLIMITED ((size_t)-1)
+
+static size_t allocations_allowed = UNLIMITED;
+static bool refused = false;
+static size_t blocks_in_use = 0;
+
+static void *counted_allocate(size_t size) {
+  if (allocations_allowed == 0) {
+    refused = true;
+    return NULL;
+  }
+  allocations_allowed--;
+  void *block = malloc(size);
+  if (block != NULL) {
+    blocks_in_use++;
+  }
+  return block;
+}
+
+static void counted_release(void *block) {
+  blocks_in_use--;
+  free(block);
+}
+
+#define JNSL_SEARCH_ALLOCATE counted_allocate
+#define JNSL_SEARCH_RELEASE counted_release
+#include "../src/search.c"
+
+static int checks = 0;
+static int failures = 0;
+
+static const char QUERY[] = "\\prio:8 & name:*!pall | weight < 1000,50 | a*b**c$ | -x@ | !y & prio:7 | bri | ng*!z";
+static const char PLAIN[] = "bring | a*b | x";
+static const jnsl_search_column COLUMNS[] = {
+  { "name", 4, "Namn", 4, false, 1.0 },
+  { "prio", 4, NULL, 0, false, 0.5 },
+  { "weight", 6, "Vikt", 4, false, 1.0 },
+};
+static const jnsl_search_value VALUES[] = { { "Bring", 5 }, { "9", 1 }, { "999,5", 5 } };
+
+static jnsl_search_query *query = NULL;
+static struct jnsl_search_highlight *highlight = NULL;
+
+/* Each operation tells whether it gave its real answer; false is what it answers when memory has run out. */
+
+static bool compiles(void) {
+  jnsl_search_query *compiled = jnsl_search_compile(QUERY, sizeof(QUERY) - 1, COLUMNS, 3);
+  jnsl_search_query_free(compiled);
+  return compiled != NULL;
+}
+
+static bool compiles_literal(void) {
+  jnsl_search_query *compiled = jnsl_search_compile_literal(PLAIN, sizeof(PLAIN) - 1, COLUMNS, 3, JNSL_SEARCH_NOT_EQUALS);
+  jnsl_search_query_free(compiled);
+  return compiled != NULL;
+}
+
+static bool matches(void) {
+  return jnsl_search_matches(query, VALUES, 3);
+}
+
+static bool scores(void) {
+  size_t column = 99;
+  double similarity = -1.0;
+  return jnsl_search_score(query, VALUES, 3, &column, &similarity) && column == 2 && similarity == 1.0;
+}
+
+static bool highlights(void) {
+  struct jnsl_search_highlight *marked = jnsl_search_highlight(query, "weight", 6);
+  jnsl_search_highlight_free(marked);
+  return marked != NULL;
+}
+
+static bool highlights_literal(void) {
+  struct jnsl_search_highlight *marked = jnsl_search_literal_highlight(PLAIN, sizeof(PLAIN) - 1);
+  jnsl_search_highlight_free(marked);
+  return marked != NULL;
+}
+
+static bool marks_comparison(void) {
+  jnsl_search_mark marks[4];
+  return jnsl_search_marks(highlight, " 999,5 ", 7, marks, 4) == 1;
+}
+
+static bool marks_patterns(void) {
+  jnsl_search_mark marks[4];
+  return jnsl_search_marks(highlight, "1001 a to b or c", 16, marks, 4) == 5;
+}
+
+static bool splits(void) {
+  jnsl_search_range parts[4];
+  return jnsl_search_split_query(PLAIN, sizeof(PLAIN) - 1, parts, 4) == 3;
+}
+
+static bool compares(void) {
+  return jnsl_search_compare_text("item 2", 6, "item 10", 7) == -1;
+}
+
+/* Runs the operation with room for 0, 1, 2 ... allocations, until it has enough. */
+static void exhaust(const char *name, bool (*operation)(void)) {
+  const size_t blocks_before = blocks_in_use;
+  for (size_t allowed = 0;; allowed++) {
+    allocations_allowed = allowed;
+    refused = false;
+    const bool answered = operation();
+    allocations_allowed = UNLIMITED;
+    checks++;
+    if (answered == refused || blocks_in_use != blocks_before) {
+      failures++;
+      fprintf(stderr, "FAIL %s with room for %zu allocations: %s, %zu blocks not freed\n", name, allowed,
+        answered ? "answered although memory ran out" : refused ? "no answer" : "no answer although memory did not run out",
+        blocks_in_use - blocks_before);
+      return;
+    }
+    if (!refused) {
+      break;
+    }
+  }
+}
+
+int main(void) {
+  query = jnsl_search_compile(QUERY, sizeof(QUERY) - 1, COLUMNS, 3);
+  highlight = query == NULL ? NULL : jnsl_search_highlight(query, "weight", 6);
+  if (highlight == NULL) {
+    fprintf(stderr, "Out of memory\n");
+    return 1;
+  }
+  exhaust("compile", compiles);
+  exhaust("compile_literal", compiles_literal);
+  exhaust("matches", matches);
+  exhaust("score", scores);
+  exhaust("highlight", highlights);
+  exhaust("literal_highlight", highlights_literal);
+  exhaust("marks of a comparison", marks_comparison);
+  exhaust("marks of patterns", marks_patterns);
+  exhaust("split_query", splits);
+  exhaust("compare_text", compares);
+  jnsl_search_highlight_free(highlight);
+  jnsl_search_query_free(query);
+  checks++;
+  if (blocks_in_use != 0) {
+    failures++;
+    fprintf(stderr, "FAIL %zu blocks not freed at the end\n", blocks_in_use);
+  }
+  if (failures > 0) {
+    fprintf(stderr, "%d of %d checks failed.\n", failures, checks);
+    return 1;
+  }
+  printf("%d checks passed.\n", checks);
+  return 0;
+}
