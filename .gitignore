@@ -11,3 +11,4 @@ pkg/
 *.exe
 *.pdb
 *.ilk
+.vscode/

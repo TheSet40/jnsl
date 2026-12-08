@@ -1,0 +1,3 @@
+# Every text file is checked out with LF: the compiled test cases and the generated tables are compared byte for byte.
+* text=auto eol=lf
+*.wasm binary
