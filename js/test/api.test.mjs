@@ -1,0 +1,115 @@
+// The JavaScript API, beyond what the shared suite checks: values that are not text, items, string positions.
+// JNSL_SEARCH_MODULE runs the same checks against another module with this API (the WebAssembly wrapper).
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { pathToFileURL } from "node:url";
+
+const modulePath = process.env.JNSL_SEARCH_MODULE;
+const search = await import(modulePath ? pathToFileURL(modulePath).href : new URL("../src/search/index.ts", import.meta.url).href);
+const { createMatcher, searchItems, searchItemsWithScoring, matchHighlight, literalHighlight, findMarks, splitQuery, compareText, toText } = search;
+
+test("toText: only null and undefined are missing", () => {
+  assert.equal(toText(null), null);
+  assert.equal(toText(undefined), null);
+  assert.equal(toText(""), "");
+  assert.equal(toText(0), "0");
+  assert.equal(toText(-0), "0");
+  assert.equal(toText(-1), "-1");
+  assert.equal(toText(0.5), "0.5");
+  assert.equal(toText(false), "false");
+  assert.equal(toText(true), "true");
+  assert.equal(toText(NaN), "NaN");
+  assert.equal(toText(10n), "10");
+  assert.equal(toText(["a", 1]), "a,1");
+  assert.equal(toText({}), "[object Object]");
+  assert.equal(toText({ toString: () => "custom" }), "custom");
+});
+
+test("a matcher takes any values", () => {
+  const row = [0, false, null, undefined, -1, "", 1.5, "text"];
+  const found = (query) => createMatcher(query)(row);
+  assert.equal(found("0"), true);
+  assert.equal(found("^0$"), true);
+  assert.equal(found("false"), true);
+  assert.equal(found("null"), false, "a missing value is not the text null");
+  assert.equal(found("undefined"), false);
+  assert.equal(found("^-1$"), true);
+  assert.equal(found("1.5"), true);
+  assert.equal(found("true"), false);
+  assert.equal(createMatcher("")([]), true, "an empty query matches everything");
+  assert.equal(createMatcher("x")([]), false);
+  assert.equal(createMatcher("!x")([]), true);
+});
+
+test("a matcher is compiled once and reusable", () => {
+  const matches = createMatcher("dhl & prio:8", [{ key: "name" }, { key: "prio" }]);
+  assert.equal(matches(["DHL Express", 8]), true);
+  assert.equal(matches(["DHL Express", 9]), false);
+  assert.equal(matches(["UPS", 8]), false);
+  assert.equal(matches(["DHL Express", 8]), true);
+});
+
+test("searchItems reads values through the caller's function", () => {
+  const items = [{ id: 1, data: { name: "DHL", city: "Oslo" } }, { id: 2, data: { name: "UPS", city: null } }, { id: 3, data: { name: "Bring", city: "Bergen" } }];
+  const columns = [{ key: "name", name: "Namn" }, { key: "city", name: "Ort", namedOnly: true }];
+  const value = (item, key) => item.data[key];
+  const ids = (query) => searchItems(items, query, columns, value).map((item) => item.id);
+  assert.deepEqual(ids("dhl|ups"), [1, 2]);
+  assert.deepEqual(ids("oslo"), [], "a namedOnly column is not searched");
+  assert.deepEqual(ids("ort:oslo"), [1]);
+  assert.deepEqual(ids("o:berg"), [3]);
+  assert.deepEqual(ids("ort < c"), [2, 3], "a comparison names a namedOnly column without a colon; a missing value is before everything");
+  assert.equal(searchItems(items, "  ", columns, value), items, "a blank query returns the same list");
+  assert.deepEqual(ids("^"), [1, 2, 3]);
+  assert.deepEqual(ids("!dhl"), [2, 3]);
+});
+
+test("searchItemsWithScoring names the matched column and keeps the items' order", () => {
+  const items = [{ code: "1037", label: "Delta Norr" }, { code: "20", label: "Delta Syd 1037" }, { code: "30", label: "Beta" }];
+  const results = searchItemsWithScoring(items, "1037", [{ key: "code" }, { key: "label", weight: 0.5 }]);
+  assert.deepEqual(results.map(({ item, matchedColumn }) => [item.code, matchedColumn]), [["1037", "code"], ["20", "label"]]);
+  assert.equal(results[0].item, items[0], "the item itself");
+  assert.equal(results[0].similarity, 1);
+  assert.ok(results[1].similarity < 0.5);
+  assert.deepEqual(searchItemsWithScoring(items, "", [{ key: "code" }]), []);
+  assert.equal(searchItemsWithScoring(items, "^", [{ key: "code" }]).length, 3);
+  assert.deepEqual(searchItemsWithScoring(items, "x", []), []);
+});
+
+test("marks are string positions", () => {
+  const marksOf = (query, text) => findMarks(text, matchHighlight(query)).map(({ start, end, wildcard }) => [text.slice(start, end), wildcard]);
+  assert.deepEqual(marksOf("truck", "🚚 truck 🚚"), [["truck", false]]);
+  assert.deepEqual(marksOf("🚚*🚚", "a 🚚 b 🚚 c"), [["🚚", false], [" b ", true], ["🚚", false]]);
+  assert.deepEqual(marksOf("café", "Café au lait"), [["Café", false]], "a letter and its combining mark are marked together");
+  assert.deepEqual(findMarks("🚚 ab", matchHighlight("ab")), [{ start: 3, end: 5, wildcard: false }], "an emoji is two positions in a JavaScript string");
+  assert.deepEqual(findMarks("", matchHighlight("ab")), []);
+});
+
+test("nothing to mark is null", () => {
+  assert.equal(matchHighlight(""), null);
+  assert.equal(matchHighlight("a"), null);
+  assert.equal(matchHighlight("!abc"), null);
+  assert.equal(literalHighlight("a"), null);
+  assert.notEqual(literalHighlight("ab"), null);
+  assert.equal(matchHighlight("\\name:a", [{ key: "name" }], "other"), null, "a column term marks only its column");
+  assert.notEqual(matchHighlight("\\name:a", [{ key: "name" }], "name"), null);
+});
+
+test("a highlight is reusable", () => {
+  const highlight = matchHighlight("ab|cd");
+  assert.equal(findMarks("ab cd", highlight).length, 2);
+  assert.equal(findMarks("xx", highlight).length, 0);
+  assert.equal(findMarks("cd ab", highlight).length, 2);
+});
+
+test("splitQuery gives the parts as written", () => {
+  assert.deepEqual(splitQuery(" a | b || c "), ["a", "b", "c"]);
+  assert.deepEqual(splitQuery(""), []);
+  assert.deepEqual(splitQuery("Å | ö"), ["Å", "ö"]);
+});
+
+test("compareText sorts", () => {
+  const sorted = ["z", "Ö", "a10", "a9", "å", "Ä", "A", "b", "_", "10", "9", " "].sort(compareText);
+  assert.deepEqual(sorted, [" ", "_", "9", "10", "A", "a9", "a10", "b", "z", "å", "Ä", "Ö"]);
+  assert.equal(compareText("a", "A"), 0);
+});

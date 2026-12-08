@@ -1,0 +1,1643 @@
+/**
+ * The search, as spec/search.md defines it. This file is the reference the other languages are ported from: it uses
+ * no regular expressions, locale functions or other features that differ between languages, only arrays of code
+ * points and the tables of spec/tables.json.
+ */
+import { ACCENTS, COLLATION, COMPOSE, EMPTY_TEXT, FOLD, LETTERS, PUNCTUATION, STRIP, WHITESPACE } from "./tables.ts";
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Text: a string as units (code points, a letter and its combining marks composed), each with its place in the string.
+
+export interface Text {
+  /** The units as written. */
+  raw: number[];
+  /** The units folded (case). */
+  folded: number[];
+  /** Where each unit starts in the string, in the string's own positions (UTF-16 here); one more entry for the end. */
+  offsets: number[];
+}
+
+const REPLACEMENT = 0xfffd;
+const FIRST_MARK = 0x300;
+const LAST_MARK = 0x36f;
+
+/** The second value of the sorted pairs' entry for `key`, or -1. */
+function lookupPair(table: readonly number[], key: number): number {
+  let low = 0;
+  let high = table.length / 2 - 1;
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    const found = table[middle * 2];
+    if (found === key) {
+      return table[middle * 2 + 1];
+    }
+    if (found < key) {
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+  return -1;
+}
+
+export function fold(codePoint: number): number {
+  if (codePoint < 0x80) {
+    return codePoint >= 0x41 && codePoint <= 0x5a ? codePoint + 0x20 : codePoint;
+  }
+  const folded = lookupPair(FOLD, codePoint);
+  return folded < 0 ? codePoint : folded;
+}
+
+function isWhitespace(codePoint: number): boolean {
+  for (let index = 0; index < WHITESPACE.length; index++) {
+    if (WHITESPACE[index] === codePoint) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** What `base` and the combining `mark` compose to, or -1. */
+function compose(base: number, mark: number): number {
+  let low = 0;
+  let high = COMPOSE.length / 3 - 1;
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    const foundBase = COMPOSE[middle * 3];
+    const foundMark = COMPOSE[middle * 3 + 1];
+    if (foundBase === base && foundMark === mark) {
+      return COMPOSE[middle * 3 + 2];
+    }
+    if (foundBase < base || (foundBase === base && foundMark < mark)) {
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+  return -1;
+}
+
+/**
+ * A JavaScript string as units. A lone surrogate is U+FFFD. A combining mark (U+0300–U+036F) composes with the unit
+ * before it when the two have a composed form, so "o" + U+0308 is the one unit "ö".
+ */
+export function decode(text: string): Text {
+  const raw: number[] = [];
+  const offsets: number[] = [];
+  let index = 0;
+  while (index < text.length) {
+    const start = index;
+    let codePoint = text.charCodeAt(index);
+    index++;
+    if (codePoint >= 0xd800 && codePoint <= 0xdbff && index < text.length) {
+      const low = text.charCodeAt(index);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        codePoint = 0x10000 + ((codePoint - 0xd800) << 10) + (low - 0xdc00);
+        index++;
+      } else {
+        codePoint = REPLACEMENT;
+      }
+    } else if (codePoint >= 0xd800 && codePoint <= 0xdfff) {
+      codePoint = REPLACEMENT;
+    }
+    if (codePoint >= FIRST_MARK && codePoint <= LAST_MARK && raw.length > 0) {
+      const composed = compose(raw[raw.length - 1], codePoint);
+      if (composed >= 0) {
+        raw[raw.length - 1] = composed;
+        continue;
+      }
+    }
+    raw.push(codePoint);
+    offsets.push(start);
+  }
+  offsets.push(text.length);
+  return fromUnits(raw, offsets);
+}
+
+function fromUnits(raw: number[], offsets: number[]): Text {
+  const folded: number[] = [];
+  for (let index = 0; index < raw.length; index++) {
+    folded.push(fold(raw[index]));
+  }
+  return { raw, folded, offsets };
+}
+
+/** [start, end) of the units without the whitespace around them. */
+function trimmedRange(units: number[], start: number, end: number): [number, number] {
+  while (start < end && isWhitespace(units[start])) {
+    start++;
+  }
+  while (end > start && isWhitespace(units[end - 1])) {
+    end--;
+  }
+  return [start, end];
+}
+
+function trimUnits(units: number[]): number[] {
+  const [start, end] = trimmedRange(units, 0, units.length);
+  return units.slice(start, end);
+}
+
+/** Nothing, only whitespace, or the dash lists show for a missing value. */
+function isEmptyText(text: Text): boolean {
+  const [start, end] = trimmedRange(text.raw, 0, text.raw.length);
+  return start === end || (end - start === 1 && text.raw[start] === EMPTY_TEXT);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Patterns: what a term matches in one value.
+
+const KIND_CHAR = 0;
+const KIND_SPACES = 1;
+const KIND_LAZY = 2;
+const KIND_GREEDY = 3;
+const KIND_NOT_AFTER = 4;
+const KIND_START = 5;
+const KIND_END = 6;
+
+/** In an alternative: one whitespace character. */
+const ANY_WHITESPACE = -1;
+
+interface Element {
+  kind: number;
+  /** KIND_CHAR: the alternatives, tried in order; each is folded code points or ANY_WHITESPACE, and may be empty. */
+  alternatives: number[][];
+  /** KIND_NOT_AFTER: what must not match anywhere from here on. */
+  excluded: Element[];
+  /** The piece this element begins, or -1. */
+  piece: number;
+}
+
+function element(kind: number): Element {
+  return { kind, alternatives: [], excluded: [], piece: -1 };
+}
+
+export const SearchType = {
+  contains: "contains",
+  equals: "equals",
+  notEquals: "notEquals",
+  startsWith: "startsWith",
+  endsWith: "endsWith",
+  regex: "regex",
+} as const;
+export type SearchType = (typeof SearchType)[keyof typeof SearchType];
+/** The types plain text can be searched by: every one but `regex`, which is what a term with a marker is. */
+export type LiteralSearchType = Exclude<SearchType, "regex">;
+
+interface Comparison {
+  /** "<", "<=", ">" or ">=". */
+  operator: string;
+  operand: number[];
+}
+
+/** One way a term can match: in the given columns (null: every column that is not `namedOnly`). */
+interface Pattern {
+  elements: Element[];
+  /** Whether each piece is the text a wildcard covers. */
+  wildcards: boolean[];
+  /** The written text, folded: what the term says without its markers. */
+  text: number[];
+  searchType: SearchType;
+  columns: number[] | null;
+  /** Tested instead of the elements. */
+  comparison: Comparison | null;
+  /** A value matches when the elements do not (the literal notEquals). */
+  inverted: boolean;
+}
+
+/** A term matches when any of its patterns matches one of its columns, or, `negated`, when none does. */
+interface Term {
+  patterns: Pattern[];
+  negated: boolean;
+}
+
+/** The alternatives a written character finds: itself, or what the accents table gives. */
+function alternativesOf(folded: number): number[][] {
+  let index = 0;
+  while (index < ACCENTS.length) {
+    const key = ACCENTS[index];
+    const count = ACCENTS[index + 1];
+    index += 2;
+    const alternatives: number[][] = [];
+    for (let alternative = 0; alternative < count; alternative++) {
+      const length = ACCENTS[index];
+      alternatives.push(ACCENTS.slice(index + 1, index + 1 + length));
+      index += 1 + length;
+    }
+    if (key === folded) {
+      return alternatives;
+    }
+  }
+  return [[folded]];
+}
+
+function isLowerOrDigit(codePoint: number): boolean {
+  return (codePoint >= 0x61 && codePoint <= 0x7a) || (codePoint >= 0x30 && codePoint <= 0x39);
+}
+
+function isUpper(codePoint: number): boolean {
+  return codePoint >= 0x41 && codePoint <= 0x5a;
+}
+
+/**
+ * Written text as elements: camel case counts as words ("orderVikt" is "order Vikt"), any whitespace is optional
+ * whitespace, and every character finds its accent alternatives.
+ */
+function literalElements(written: number[]): Element[] {
+  const elements: Element[] = [];
+  let spaced = false;
+  for (let index = 0; index < written.length; index++) {
+    const codePoint = written[index];
+    if (isWhitespace(codePoint)) {
+      if (!spaced) {
+        elements.push(element(KIND_SPACES));
+        spaced = true;
+      }
+      continue;
+    }
+    if (index > 0 && isUpper(codePoint) && isLowerOrDigit(written[index - 1])) {
+      elements.push(element(KIND_SPACES));
+    }
+    spaced = false;
+    const char = element(KIND_CHAR);
+    char.alternatives = alternativesOf(fold(codePoint));
+    elements.push(char);
+  }
+  return elements;
+}
+
+function zeros(count: number): number[] {
+  const list: number[] = [];
+  for (let index = 0; index < count; index++) {
+    list.push(0);
+  }
+  return list;
+}
+
+/**
+ * The end of the match of `elements` that starts at `start`, or -1. `positions` gets where each element begins and,
+ * last, where the match ends; `tried` is the matcher's own memory. Both need a place per element and one more.
+ *
+ * The elements are matched one after another. Each remembers what it tries next: when a later element fails, the one
+ * before it tries its next possibility (the next alternative; less whitespace; more, or less, of a wildcard), and
+ * when it has none left, the one before that does. So the first complete possibility in that order is found.
+ * There is no recursion: how long a query is does not limit what can be searched.
+ */
+function run(elements: Element[], text: Text, start: number, positions: number[], tried: number[]): number {
+  const count = elements.length;
+  const length = text.folded.length;
+  let index = 0;
+  let entering = true;
+  positions[0] = start;
+  while (index >= 0) {
+    if (index === count) {
+      return positions[count];
+    }
+    const current = elements[index];
+    const position = positions[index];
+    let end = -1;
+    if (current.kind === KIND_CHAR) {
+      // tried: the next alternative.
+      let alternative = entering ? 0 : tried[index];
+      while (alternative < current.alternatives.length && end < 0) {
+        const items = current.alternatives[alternative];
+        let at = position;
+        let matched = true;
+        for (let item = 0; item < items.length; item++) {
+          if (at >= length || (items[item] === ANY_WHITESPACE ? !isWhitespace(text.folded[at]) : text.folded[at] !== items[item])) {
+            matched = false;
+            break;
+          }
+          at++;
+        }
+        if (matched) {
+          end = at;
+        }
+        alternative++;
+      }
+      tried[index] = alternative;
+    } else if (current.kind === KIND_SPACES) {
+      // tried: the end to try next, from the most whitespace down to none.
+      if (entering) {
+        let most = position;
+        while (most < length && isWhitespace(text.folded[most])) {
+          most++;
+        }
+        tried[index] = most;
+      }
+      if (tried[index] >= position) {
+        end = tried[index];
+        tried[index]--;
+      }
+    } else if (current.kind === KIND_LAZY) {
+      // tried: the end to try next, from nothing up to the rest of the value.
+      if (entering) {
+        tried[index] = position;
+      }
+      if (tried[index] <= length) {
+        end = tried[index];
+        tried[index]++;
+      }
+    } else if (current.kind === KIND_GREEDY) {
+      // tried: the end to try next, from the rest of the value down to nothing.
+      if (entering) {
+        tried[index] = length;
+      }
+      if (tried[index] >= position) {
+        end = tried[index];
+        tried[index]--;
+      }
+    } else if (entering) {
+      // One possibility each, covering nothing.
+      if (current.kind === KIND_NOT_AFTER) {
+        end = matchesFrom(current.excluded, text, position) ? -1 : position;
+      } else if (current.kind === KIND_START) {
+        end = position === 0 ? position : -1;
+      } else {
+        end = position === length ? position : -1;
+      }
+    }
+    if (end >= 0) {
+      index++;
+      positions[index] = end;
+      entering = true;
+    } else {
+      index--;
+      entering = false;
+    }
+  }
+  return -1;
+}
+
+/** Whether the elements match at some position from `position` on. */
+function matchesFrom(elements: Element[], text: Text, position: number): boolean {
+  const positions = zeros(elements.length + 1);
+  const tried = zeros(elements.length + 1);
+  for (let at = position; at <= text.folded.length; at++) {
+    if (run(elements, text, at, positions, tried) >= 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * The pattern's match that starts at `start`: where each piece starts and, last, where the match ends; null without
+ * one. `positions` and `tried` are run's.
+ */
+function matchAt(pattern: Pattern, text: Text, start: number, positions: number[], tried: number[]): number[] | null {
+  const end = run(pattern.elements, text, start, positions, tried);
+  if (end < 0) {
+    return null;
+  }
+  const bounds: number[] = [];
+  for (let index = 0; index < pattern.elements.length; index++) {
+    if (pattern.elements[index].piece >= 0) {
+      bounds.push(positions[index]);
+    }
+  }
+  bounds.push(end);
+  return bounds;
+}
+
+/** The first match of the pattern at or after `from` (see matchAt); null without one. */
+function find(pattern: Pattern, text: Text, from: number): number[] | null {
+  const positions = zeros(pattern.elements.length + 1);
+  const tried = zeros(pattern.elements.length + 1);
+  for (let start = from; start <= text.folded.length; start++) {
+    const bounds = matchAt(pattern, text, start, positions, tried);
+    if (bounds !== null) {
+      return bounds;
+    }
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Comparisons: `t < 2026-12-05`.
+
+const DIGIT_0 = 0x30;
+const DIGIT_9 = 0x39;
+
+function isDigit(codePoint: number): boolean {
+  return codePoint >= DIGIT_0 && codePoint <= DIGIT_9;
+}
+
+/** The position after `count` digits at `at`, or -1 when there are fewer. */
+function digits(units: number[], at: number, count: number): number {
+  for (let index = 0; index < count; index++) {
+    if (at + index >= units.length || !isDigit(units[at + index])) {
+      return -1;
+    }
+  }
+  return at + count;
+}
+
+/**
+ * The end of a date and time at `at`, as far as it is written: YYYY-MM, then -DD, then "T" or a space and HH,
+ * then :MM, then :SS. -1 without at least YYYY-MM.
+ */
+function dateEnd(units: number[], at: number): number {
+  let end = digits(units, at, 4);
+  if (end < 0 || end >= units.length || units[end] !== 0x2d) {
+    return -1;
+  }
+  end = digits(units, end + 1, 2);
+  if (end < 0) {
+    return -1;
+  }
+  const separators = [0x2d, -1, 0x3a, 0x3a];
+  for (let part = 0; part < separators.length; part++) {
+    if (end >= units.length) {
+      break;
+    }
+    const separator = units[end];
+    const fits = part === 1 ? separator === 0x54 || separator === 0x20 : separator === separators[part];
+    const next = fits ? digits(units, end + 1, 2) : -1;
+    if (next < 0) {
+      break;
+    }
+    end = next;
+  }
+  return end;
+}
+
+/** The end of digits and then any ".digits" groups at `at`; `groups` gets the number of groups. -1 without a digit. */
+function dottedEnd(units: number[], at: number, groups: number[]): number {
+  let end = at;
+  while (end < units.length && isDigit(units[end])) {
+    end++;
+  }
+  if (end === at) {
+    return -1;
+  }
+  let count = 0;
+  while (end + 1 < units.length && units[end] === 0x2e && isDigit(units[end + 1])) {
+    end++;
+    while (end < units.length && isDigit(units[end])) {
+      end++;
+    }
+    count++;
+  }
+  groups.push(count);
+  return end;
+}
+
+function skipWhitespace(units: number[], at: number): number {
+  while (at < units.length && isWhitespace(units[at])) {
+    at++;
+  }
+  return at;
+}
+
+/** Digits as a number: -1, 0 or 1 for a before, equal to or after b, whatever their length or leading zeros. */
+function compareDigits(a: number[], b: number[]): number {
+  let startA = 0;
+  while (startA < a.length - 1 && a[startA] === DIGIT_0) {
+    startA++;
+  }
+  let startB = 0;
+  while (startB < b.length - 1 && b[startB] === DIGIT_0) {
+    startB++;
+  }
+  const lengthA = a.length - startA;
+  const lengthB = b.length - startB;
+  if (lengthA !== lengthB) {
+    return lengthA < lengthB ? -1 : 1;
+  }
+  for (let index = 0; index < lengthA; index++) {
+    const difference = a[startA + index] - b[startB + index];
+    if (difference !== 0) {
+      return difference < 0 ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+/** Versions part by part, a missing part as 0: 1.8 is 1.8.0, before 1.8.7. */
+function compareVersions(a: number[], b: number[]): number {
+  const partsA = splitUnits(a, 0x2e);
+  const partsB = splitUnits(b, 0x2e);
+  const zero = [DIGIT_0];
+  for (let index = 0; index < partsA.length || index < partsB.length; index++) {
+    const order = compareDigits(index < partsA.length ? partsA[index] : zero, index < partsB.length ? partsB[index] : zero);
+    if (order !== 0) {
+      return order;
+    }
+  }
+  return 0;
+}
+
+function splitUnits(units: number[], separator: number): number[][] {
+  const parts: number[][] = [];
+  let start = 0;
+  for (let index = 0; index <= units.length; index++) {
+    if (index === units.length || units[index] === separator) {
+      parts.push(units.slice(start, index));
+      start = index + 1;
+    }
+  }
+  return parts;
+}
+
+interface Decimal {
+  negative: boolean;
+  whole: number[];
+  fraction: number[];
+}
+
+/** A number as written: "-", digits (whitespace between them ignored) and "." or "," with decimals. */
+function parseDecimal(units: number[]): Decimal {
+  const decimal: Decimal = { negative: false, whole: [], fraction: [] };
+  let inFraction = false;
+  for (let index = 0; index < units.length; index++) {
+    const codePoint = units[index];
+    if (codePoint === 0x2d) {
+      decimal.negative = true;
+    } else if (codePoint === 0x2e || codePoint === 0x2c) {
+      inFraction = true;
+    } else if (isDigit(codePoint)) {
+      (inFraction ? decimal.fraction : decimal.whole).push(codePoint);
+    }
+  }
+  while (decimal.fraction.length > 0 && decimal.fraction[decimal.fraction.length - 1] === DIGIT_0) {
+    decimal.fraction.pop();
+  }
+  let isZero = decimal.fraction.length === 0;
+  for (let index = 0; index < decimal.whole.length; index++) {
+    if (decimal.whole[index] !== DIGIT_0) {
+      isZero = false;
+    }
+  }
+  if (isZero) {
+    decimal.negative = false;
+  }
+  return decimal;
+}
+
+/** -1, 0 or 1 for a before, equal to or after b, exactly: no floating point. */
+function compareDecimals(a: Decimal, b: Decimal): number {
+  if (a.negative !== b.negative) {
+    return a.negative ? -1 : 1;
+  }
+  let order = compareDigits(a.whole, b.whole);
+  if (order === 0) {
+    for (let index = 0; index < a.fraction.length || index < b.fraction.length; index++) {
+      const digitA = index < a.fraction.length ? a.fraction[index] : DIGIT_0;
+      const digitB = index < b.fraction.length ? b.fraction[index] : DIGIT_0;
+      if (digitA !== digitB) {
+        order = digitA < digitB ? -1 : 1;
+        break;
+      }
+    }
+  }
+  return a.negative ? -order : order;
+}
+
+const ORDER_NONE = 2;
+
+/** How the value orders against the operand: -1 before, 0 equal, 1 after; ORDER_NONE when they cannot be compared. */
+function orderAgainst(written: number[], text: Text): number {
+  if (isEmptyText(text)) {
+    return -1;
+  }
+  const value = text.raw;
+  const start = skipWhitespace(value, 0);
+
+  // "v1.8" is the version 1.8: a "v" before a dotted number is not part of it.
+  let operand = written;
+  if (written.length > 0 && (written[0] === 0x76 || written[0] === 0x56)) {
+    const groups: number[] = [];
+    if (dottedEnd(written, 1, groups) === written.length && groups[0] >= 1) {
+      operand = written.slice(1);
+    }
+  }
+
+  // A date, at the operand's precision.
+  if (dateEnd(operand, 0) === operand.length) {
+    const end = dateEnd(value, start);
+    if (end < 0) {
+      return ORDER_NONE;
+    }
+    const length = Math.min(end - start, operand.length);
+    for (let index = 0; index < length; index++) {
+      const a = value[start + index] === 0x54 ? 0x20 : value[start + index];
+      const b = operand[index] === 0x54 ? 0x20 : operand[index];
+      if (a !== b) {
+        return a < b ? -1 : 1;
+      }
+    }
+    return end - start < operand.length ? -1 : 0;
+  }
+
+  // A version: two dots or more.
+  const operandGroups: number[] = [];
+  if (dottedEnd(operand, 0, operandGroups) === operand.length && operandGroups[0] >= 2) {
+    const at = start < value.length && (value[start] === 0x76 || value[start] === 0x56) ? start + 1 : start;
+    const end = dottedEnd(value, at, []);
+    return end < 0 ? ORDER_NONE : compareVersions(value.slice(at, end), operand);
+  }
+
+  // A number; a value that is a version is compared as one, unless the operand is negative or has a decimal comma.
+  const numberEnd = operandNumberEnd(operand);
+  if (numberEnd === operand.length) {
+    let plain = true;
+    for (let index = 0; index < operand.length; index++) {
+      if (operand[index] === 0x2d || operand[index] === 0x2c) {
+        plain = false;
+      }
+    }
+    if (plain) {
+      const at = start < value.length && (value[start] === 0x76 || value[start] === 0x56) ? start + 1 : start;
+      const groups: number[] = [];
+      const end = dottedEnd(value, at, groups);
+      if (end >= 0 && groups[0] >= 2) {
+        return compareVersions(value.slice(at, end), operand);
+      }
+    }
+    const end = valueNumberEnd(value, start);
+    return end < 0 ? ORDER_NONE : compareDecimals(parseDecimal(value.slice(start, end)), parseDecimal(operand));
+  }
+
+  // Text, by the collation.
+  const [from, to] = trimmedRange(value, 0, value.length);
+  return compareUnits(value.slice(from, to), operand);
+}
+
+/** The end of an operand that is a number ("-"? digits, then "." or "," and digits), or -1. */
+function operandNumberEnd(operand: number[]): number {
+  let at = operand.length > 0 && operand[0] === 0x2d ? 1 : 0;
+  const first = at;
+  while (at < operand.length && isDigit(operand[at])) {
+    at++;
+  }
+  if (at === first) {
+    return -1;
+  }
+  if (at + 1 < operand.length && (operand[at] === 0x2e || operand[at] === 0x2c) && isDigit(operand[at + 1])) {
+    at++;
+    while (at < operand.length && isDigit(operand[at])) {
+      at++;
+    }
+  }
+  return at;
+}
+
+/** The end of the number a value starts with at `at`: "-"? a digit, digits and whitespace, then "." or "," and digits. -1 without one. */
+function valueNumberEnd(value: number[], at: number): number {
+  if (at < value.length && value[at] === 0x2d) {
+    at++;
+  }
+  if (at >= value.length || !isDigit(value[at])) {
+    return -1;
+  }
+  while (at < value.length && (isDigit(value[at]) || isWhitespace(value[at]))) {
+    at++;
+  }
+  if (at + 1 < value.length && (value[at] === 0x2e || value[at] === 0x2c) && isDigit(value[at + 1])) {
+    at++;
+    while (at < value.length && isDigit(value[at])) {
+      at++;
+    }
+  }
+  return at;
+}
+
+function holds(comparison: Comparison, text: Text): boolean {
+  const order = orderAgainst(comparison.operand, text);
+  if (order === ORDER_NONE) {
+    return false;
+  }
+  if (comparison.operator === "<") {
+    return order < 0;
+  }
+  if (comparison.operator === "<=") {
+    return order <= 0;
+  }
+  if (comparison.operator === ">") {
+    return order > 0;
+  }
+  return order >= 0;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Collation: text in alphabetical order.
+
+const CLASS_OTHER = 0;
+const CLASS_NUMBER = 1;
+const CLASS_LETTER = 2;
+
+/** The base letter of a folded code point: without its accents. */
+function stripAccents(folded: number): number {
+  const base = lookupPair(STRIP, folded);
+  return base < 0 ? folded : base;
+}
+
+/** A unit's weight among letters, or -1 when it is no letter. å ä ö follow z; other accents do not count. */
+function letterWeight(codePoint: number): number {
+  const folded = fold(codePoint);
+  for (let index = 0; index < COLLATION.length; index += 2) {
+    if (COLLATION[index] === folded) {
+      return COLLATION[index + 1];
+    }
+  }
+  const base = fold(stripAccents(folded));
+  if (base >= 0x61 && base <= 0x7a) {
+    return base - 0x60;
+  }
+  if (base >= 0x80 && isLetter(base)) {
+    return 1000 + base;
+  }
+  return -1;
+}
+
+/** Whether a code point outside ASCII is a letter. */
+function isLetter(codePoint: number): boolean {
+  let low = 0;
+  let high = LETTERS.length / 2 - 1;
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    if (codePoint < LETTERS[middle * 2]) {
+      high = middle - 1;
+    } else if (codePoint > LETTERS[middle * 2 + 1]) {
+      low = middle + 1;
+    } else {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** The weight of a unit that is no letter or digit: whitespace first, then ASCII punctuation in its order, then the rest by code point. */
+function otherWeight(codePoint: number): number {
+  if (isWhitespace(codePoint)) {
+    return 0;
+  }
+  for (let index = 0; index < PUNCTUATION.length; index++) {
+    if (PUNCTUATION[index] === codePoint) {
+      return 1 + index;
+    }
+  }
+  return 1000 + fold(codePoint);
+}
+
+/**
+ * -1, 0 or 1 for a before, equal to or after b: whitespace, punctuation and symbols first, then numbers by value,
+ * then letters a–z å ä ö whatever their case and accents, then other letters; text that begins another comes first.
+ */
+export function compareUnits(a: number[], b: number[]): number {
+  let indexA = 0;
+  let indexB = 0;
+  while (indexA < a.length && indexB < b.length) {
+    const digitA = isDigit(a[indexA]);
+    const digitB = isDigit(b[indexB]);
+    const weightA = digitA ? -1 : letterWeight(a[indexA]);
+    const weightB = digitB ? -1 : letterWeight(b[indexB]);
+    const classA = digitA ? CLASS_NUMBER : weightA >= 0 ? CLASS_LETTER : CLASS_OTHER;
+    const classB = digitB ? CLASS_NUMBER : weightB >= 0 ? CLASS_LETTER : CLASS_OTHER;
+    if (classA !== classB) {
+      return classA < classB ? -1 : 1;
+    }
+    if (classA === CLASS_NUMBER) {
+      let endA = indexA;
+      while (endA < a.length && isDigit(a[endA])) {
+        endA++;
+      }
+      let endB = indexB;
+      while (endB < b.length && isDigit(b[endB])) {
+        endB++;
+      }
+      const order = compareDigits(a.slice(indexA, endA), b.slice(indexB, endB));
+      if (order !== 0) {
+        return order;
+      }
+      indexA = endA;
+      indexB = endB;
+      continue;
+    }
+    const keyA = classA === CLASS_LETTER ? weightA : otherWeight(a[indexA]);
+    const keyB = classB === CLASS_LETTER ? weightB : otherWeight(b[indexB]);
+    if (keyA !== keyB) {
+      return keyA < keyB ? -1 : 1;
+    }
+    indexA++;
+    indexB++;
+  }
+  if (indexA < a.length) {
+    return 1;
+  }
+  return indexB < b.length ? -1 : 0;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Parsing: a query as the terms that must match.
+
+export interface Column {
+  key: string;
+  /** The header shown to the user, which a column term can use as well as the key. */
+  name?: string | null;
+  /** Searched only by a term that names it, e.g. a hidden column. */
+  namedOnly?: boolean;
+  /** Multiplies the similarity of a match in this column (default 1). */
+  weight?: number;
+}
+
+interface ParsedColumn {
+  key: number[];
+  name: number[];
+  namedOnly: boolean;
+  weight: number;
+}
+
+const MARK_LAZY = -1;
+const MARK_GREEDY = -2;
+const MARK_NOT_AFTER = -3;
+
+/** A name as it is compared: trimmed, folded, without accents or lone combining marks. */
+function normalizeName(units: number[]): number[] {
+  const trimmed = trimUnits(units);
+  const name: number[] = [];
+  for (let index = 0; index < trimmed.length; index++) {
+    const base = stripAccents(fold(trimmed[index]));
+    if (base < FIRST_MARK || base > LAST_MARK) {
+      name.push(base);
+    }
+  }
+  return name;
+}
+
+function sameUnits(a: number[], b: number[]): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let index = 0; index < a.length; index++) {
+    if (a[index] !== b[index]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function beginsWith(units: number[], beginning: number[]): boolean {
+  if (units.length < beginning.length) {
+    return false;
+  }
+  for (let index = 0; index < beginning.length; index++) {
+    if (units[index] !== beginning[index]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * The columns with exactly this key or header; without any, the one column whose key or header begins with it.
+ * A beginning that several columns share names none.
+ */
+function namedColumns(name: number[], columns: ParsedColumn[]): number[] {
+  for (let index = 0; index < name.length; index++) {
+    if (name[index] < 0) {
+      return [];
+    }
+  }
+  const wanted = normalizeName(name);
+  if (wanted.length === 0) {
+    return [];
+  }
+  const exact: number[] = [];
+  const beginning: number[] = [];
+  for (let index = 0; index < columns.length; index++) {
+    const column = columns[index];
+    if (sameUnits(column.key, wanted) || sameUnits(column.name, wanted)) {
+      exact.push(index);
+    }
+    if (beginsWith(column.key, wanted) || beginsWith(column.name, wanted)) {
+      beginning.push(index);
+    }
+  }
+  if (exact.length > 0) {
+    return exact;
+  }
+  return beginning.length === 1 ? beginning : [];
+}
+
+function termSearchType(hasMarker: boolean, startsWith: boolean, endsWith: boolean): SearchType {
+  if (hasMarker) {
+    return SearchType.regex;
+  }
+  if (startsWith && endsWith) {
+    return SearchType.equals;
+  }
+  if (startsWith) {
+    return SearchType.startsWith;
+  }
+  return endsWith ? SearchType.endsWith : SearchType.contains;
+}
+
+function foldAll(units: number[]): number[] {
+  const folded: number[] = [];
+  for (let index = 0; index < units.length; index++) {
+    folded.push(fold(units[index]));
+  }
+  return folded;
+}
+
+function emptyPiece(): Element[] {
+  // A piece without text still counts: it matches nothing, at its place.
+  const nothing = element(KIND_CHAR);
+  nothing.alternatives = [[]];
+  return [nothing];
+}
+
+/** A term's text (code points and markers) as a pattern in `columns`. */
+function buildPattern(text: number[], startsWith: boolean, endsWith: boolean, columns: number[] | null): Pattern {
+  const pattern: Pattern = { elements: [], wildcards: [], text: [], searchType: SearchType.contains, columns, comparison: null, inverted: false };
+  const addPiece = (elements: Element[], wildcard: boolean) => {
+    elements[0].piece = pattern.wildcards.length;
+    pattern.wildcards.push(wildcard);
+    for (let index = 0; index < elements.length; index++) {
+      pattern.elements.push(elements[index]);
+    }
+  };
+  const addWritten = (written: number[]) => {
+    const elements = literalElements(written);
+    addPiece(elements.length > 0 ? elements : emptyPiece(), false);
+    for (let index = 0; index < written.length; index++) {
+      pattern.text.push(fold(written[index]));
+    }
+  };
+
+  // The text between the markers: parts[0], then one part after each marker.
+  const parts: number[][] = [[]];
+  const markers: number[] = [];
+  for (let index = 0; index < text.length; index++) {
+    if (text[index] < 0) {
+      markers.push(text[index]);
+      parts.push([]);
+    } else {
+      parts[parts.length - 1].push(text[index]);
+    }
+  }
+
+  // An exclusion with nothing before it holds at the end of any value, so it is read from the value's start.
+  if (startsWith) {
+    addPiece([element(KIND_START), element(KIND_SPACES)], false);
+  } else if (markers.length > 0 && markers[0] === MARK_NOT_AFTER && parts[0].length === 0) {
+    addPiece([element(KIND_START)], false);
+  }
+  addWritten(parts[0]);
+  for (let index = 0; index < markers.length; index++) {
+    if (markers[index] === MARK_NOT_AFTER) {
+      // The text up to the next marker must not come after this point; it is not written text.
+      const excluded = trimUnits(parts[index + 1]);
+      if (excluded.length > 0) {
+        const notAfter = element(KIND_NOT_AFTER);
+        notAfter.excluded = literalElements(excluded);
+        addPiece([notAfter], false);
+      }
+    } else {
+      addPiece([element(markers[index] === MARK_GREEDY ? KIND_GREEDY : KIND_LAZY)], true);
+      addWritten(parts[index + 1]);
+    }
+  }
+  if (endsWith) {
+    addPiece([element(KIND_SPACES), element(KIND_END)], false);
+  }
+  pattern.searchType = termSearchType(markers.length > 0, startsWith, endsWith);
+  return pattern;
+}
+
+const OPERATORS = ["<=", ">=", "=<", "=>", "<", ">"];
+
+/** The operator written at `at`: its index in OPERATORS, or -1. */
+function operatorAt(body: number[], at: number): number {
+  for (let index = 0; index < OPERATORS.length; index++) {
+    const operator = OPERATORS[index];
+    let fits = at + operator.length <= body.length;
+    for (let offset = 0; fits && offset < operator.length; offset++) {
+      if (body[at + offset] !== operator.charCodeAt(offset)) {
+        fits = false;
+      }
+    }
+    if (fits) {
+      return index;
+    }
+  }
+  return -1;
+}
+
+interface ComparisonTerm {
+  name: number[];
+  operator: string;
+  operand: number[];
+}
+
+/** `name < value`, with or without a colon after the name, the name starting at `from`: the shortest name that fits. */
+function comparisonFrom(body: number[], from: number): ComparisonTerm | null {
+  for (let nameEnd = from + 1; nameEnd <= body.length; nameEnd++) {
+    const last = body[nameEnd - 1];
+    if (last === 0x3c || last === 0x3e || last === 0x3a) {
+      return null;
+    }
+    let at = skipWhitespace(body, nameEnd);
+    if (at < body.length && body[at] === 0x3a) {
+      at = skipWhitespace(body, at + 1);
+    }
+    const operator = operatorAt(body, at);
+    if (operator >= 0) {
+      const written = OPERATORS[operator];
+      const operand = body.slice(skipWhitespace(body, at + written.length));
+      return { name: body.slice(from, nameEnd), operator: written === "=<" ? "<=" : written === "=>" ? ">=" : written, operand };
+    }
+  }
+  return null;
+}
+
+/** null for a term that asks for nothing (yet), e.g. "^" or "prio:". */
+function parseTerm(source: number[], columns: ParsedColumn[]): Term | null {
+  // A leading "-" is "^"; a trailing "@", "£" or "€" is "$".
+  let startsWith = source.length > 0 && source[0] === 0x2d;
+  const lastUnit = source.length > 0 ? source[source.length - 1] : 0;
+  let endsWith = lastUnit === 0x40 || lastUnit === 0xa3 || lastUnit === 0x20ac;
+  const from = startsWith ? 1 : 0;
+  const to = Math.max(from, endsWith ? source.length - 1 : source.length);
+  const written = source.slice(from, to);
+
+  // The markers. A "!" that begins the term, or the value after its first colon, is short for "*!":
+  // nothing but whitespace and "^" may stand between it and the term's start or that colon.
+  const text: number[] = [];
+  let bangMayExclude = true;
+  let colonSeen = false;
+  let index = 0;
+  while (index < written.length) {
+    const codePoint = written[index];
+    const next = index + 1 < written.length ? written[index + 1] : -1;
+    if (codePoint === 0x5c && (next === 0x5e || next === 0x24 || next === 0x2a || next === 0x25 || next === 0x26 || next === 0x21)) {
+      text.push(next);
+      bangMayExclude = false;
+      index += 2;
+      continue;
+    }
+    if (codePoint === 0x5e) {
+      startsWith = true;
+      index++;
+      continue;
+    }
+    if (codePoint === 0x24) {
+      endsWith = true;
+      bangMayExclude = false;
+      index++;
+      continue;
+    }
+    if (codePoint === 0x2a || codePoint === 0x25) {
+      let end = index;
+      while (end < written.length && (written[end] === 0x2a || written[end] === 0x25)) {
+        end++;
+      }
+      if (end < written.length && written[end] === 0x21) {
+        text.push(MARK_NOT_AFTER);
+        end++;
+      } else {
+        text.push(end - index > 1 ? MARK_GREEDY : MARK_LAZY);
+      }
+      bangMayExclude = false;
+      index = end;
+      continue;
+    }
+    if (codePoint === 0x21 && bangMayExclude) {
+      text.push(MARK_NOT_AFTER);
+      bangMayExclude = false;
+      index++;
+      continue;
+    }
+    text.push(codePoint);
+    if (codePoint === 0x3a && !colonSeen) {
+      colonSeen = true;
+      bangMayExclude = true;
+    } else if (!isWhitespace(codePoint)) {
+      bangMayExclude = false;
+    }
+    index++;
+  }
+
+  // A row may match a term in one column and not in another, so an exclusion at the start is read for the whole row.
+  const trimmed = trimMarked(text);
+  const negated = trimmed.length > 0 && trimmed[0] === MARK_NOT_AFTER;
+  const body = trimMarked(negated ? trimmed.slice(1) : trimmed);
+  if (body.length === 0) {
+    return null;
+  }
+
+  // A comparison: only when the name before the operator is a column.
+  let hasMarker = false;
+  for (let unit = 0; unit < body.length; unit++) {
+    if (body[unit] < 0) {
+      hasMarker = true;
+    }
+  }
+  if (!hasMarker) {
+    let comparison = body[0] === 0x5c ? comparisonFrom(body, 1) : null;
+    if (comparison === null) {
+      comparison = comparisonFrom(body, 0);
+    }
+    if (comparison !== null) {
+      const named = namedColumns(comparison.name, columns);
+      if (named.length > 0) {
+        const operand = trimUnits(comparison.operand);
+        if (operand.length === 0) {
+          return null;
+        }
+        const pattern: Pattern = { elements: [], wildcards: [], text: [], searchType: SearchType.equals, columns: named, comparison: { operator: comparison.operator, operand }, inverted: false };
+        return { patterns: [pattern], negated };
+      }
+    }
+  }
+
+  const anywhere = buildPattern(body, startsWith, endsWith, null);
+  let colon = -1;
+  for (let unit = 0; unit < body.length && colon < 0; unit++) {
+    if (body[unit] === 0x3a) {
+      colon = unit;
+    }
+  }
+  if (colon < 0) {
+    return { patterns: [anywhere], negated };
+  }
+  const columnsOnly = body[0] === 0x5c;
+  const named = namedColumns(body.slice(columnsOnly ? 1 : 0, colon), columns);
+  if (named.length === 0) {
+    return { patterns: [anywhere], negated };
+  }
+  const value = trimMarked(body.slice(colon + 1));
+  const valueNegated = value.length > 0 && value[0] === MARK_NOT_AFTER;
+  const excluded = trimMarked(valueNegated ? value.slice(1) : value);
+  if (excluded.length === 0) {
+    return null;
+  }
+  const inColumns = buildPattern(excluded, startsWith, endsWith, named);
+  if (valueNegated) {
+    return { patterns: [inColumns], negated: !negated };
+  }
+  return { patterns: columnsOnly ? [inColumns] : [inColumns, anywhere], negated };
+}
+
+/** Without the whitespace around it; a marker is not whitespace. */
+function trimMarked(text: number[]): number[] {
+  let start = 0;
+  let end = text.length;
+  while (start < end && text[start] >= 0 && isWhitespace(text[start])) {
+    start++;
+  }
+  while (end > start && text[end - 1] >= 0 && isWhitespace(text[end - 1])) {
+    end--;
+  }
+  return text.slice(start, end);
+}
+
+/** [start, end) of the query's "|" parts, trimmed, without empty ones. */
+function splitParts(units: number[]): [number, number][] {
+  const parts: [number, number][] = [];
+  let start = 0;
+  for (let index = 0; index <= units.length; index++) {
+    if (index === units.length || units[index] === 0x7c) {
+      const range = trimmedRange(units, start, index);
+      if (range[0] < range[1]) {
+        parts.push(range);
+      }
+      start = index + 1;
+    }
+  }
+  return parts;
+}
+
+/** The terms between unescaped "&" (so "&&" too); "\&" is the character. */
+function splitTerms(part: number[]): number[][] {
+  const terms: number[][] = [];
+  let term: number[] = [];
+  let index = 0;
+  while (index < part.length) {
+    if (part[index] === 0x5c && index + 1 < part.length && part[index + 1] === 0x26) {
+      term.push(0x5c, 0x26);
+      index += 2;
+    } else if (part[index] === 0x26) {
+      if (term.length > 0) {
+        terms.push(term);
+      }
+      term = [];
+      index++;
+    } else {
+      term.push(part[index]);
+      index++;
+    }
+  }
+  if (term.length > 0) {
+    terms.push(term);
+  }
+  return terms;
+}
+
+/** A compiled query: the "|" parts, each as the terms that must all match. */
+export interface Query {
+  parts: Term[][];
+  columns: ParsedColumn[];
+  columnKeys: string[];
+  /** Nothing but whitespace and "|". */
+  blank: boolean;
+}
+
+function parseColumns(columns: readonly Column[]): ParsedColumn[] {
+  const parsed: ParsedColumn[] = [];
+  for (let index = 0; index < columns.length; index++) {
+    const column = columns[index];
+    parsed.push({
+      key: normalizeName(decode(column.key).raw),
+      name: normalizeName(decode(column.name ?? "").raw),
+      namedOnly: column.namedOnly === true,
+      weight: column.weight ?? 1,
+    });
+  }
+  return parsed;
+}
+
+function columnKeys(columns: readonly Column[]): string[] {
+  const keys: string[] = [];
+  for (let index = 0; index < columns.length; index++) {
+    keys.push(columns[index].key);
+  }
+  return keys;
+}
+
+/** The query in the search syntax. `columns` describes a row's values in order. */
+export function compile(query: string, columns: readonly Column[]): Query {
+  const units = decode(query).raw;
+  const parsedColumns = parseColumns(columns);
+  const ranges = splitParts(units);
+  const parts: Term[][] = [];
+  for (let index = 0; index < ranges.length; index++) {
+    const terms: Term[] = [];
+    const sources = splitTerms(units.slice(ranges[index][0], ranges[index][1]));
+    for (let source = 0; source < sources.length; source++) {
+      const term = parseTerm(trimUnits(sources[source]), parsedColumns);
+      if (term !== null) {
+        terms.push(term);
+      }
+    }
+    if (terms.length > 0) {
+      parts.push(terms);
+    }
+  }
+  return { parts, columns: parsedColumns, columnKeys: columnKeys(columns), blank: ranges.length === 0 };
+}
+
+/**
+ * The query as plain text: each "|" part is searched as it is written, by one search type (contains, equals,
+ * notEquals, startsWith or endsWith) in the columns that are not `namedOnly`.
+ */
+export function compileLiteral(query: string, searchType: LiteralSearchType, columns: readonly Column[]): Query {
+  if ((searchType as SearchType) === SearchType.regex || !Object.prototype.hasOwnProperty.call(SearchType, searchType)) {
+    throw new RangeError(`Not a search type for plain text: ${String(searchType)}`);
+  }
+  const units = decode(query).raw;
+  const ranges = splitParts(units);
+  const parts: Term[][] = [];
+  for (let index = 0; index < ranges.length; index++) {
+    const written = units.slice(ranges[index][0], ranges[index][1]);
+    const pattern: Pattern = { elements: [], wildcards: [false], text: foldAll(written), searchType, columns: null, comparison: null, inverted: searchType === SearchType.notEquals };
+    if (searchType === SearchType.startsWith || searchType === SearchType.equals || searchType === SearchType.notEquals) {
+      pattern.elements.push(element(KIND_START));
+    }
+    const elements = literalElements(written);
+    for (let unit = 0; unit < elements.length; unit++) {
+      pattern.elements.push(elements[unit]);
+    }
+    if (searchType === SearchType.endsWith || searchType === SearchType.equals || searchType === SearchType.notEquals) {
+      pattern.elements.push(element(KIND_END));
+    }
+    pattern.elements[0].piece = 0;
+    parts.push([{ patterns: [pattern], negated: false }]);
+  }
+  return { parts, columns: parseColumns(columns), columnKeys: columnKeys(columns), blank: ranges.length === 0 };
+}
+
+/** The query's "|" parts as text: trimmed, without empty ones. */
+export function splitQuery(query: string): string[] {
+  const text = decode(query);
+  const ranges = splitParts(text.raw);
+  const parts: string[] = [];
+  for (let index = 0; index < ranges.length; index++) {
+    parts.push(query.slice(text.offsets[ranges[index][0]], text.offsets[ranges[index][1]]));
+  }
+  return parts;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Matching and ranking a row.
+
+/** A row's values, each decoded once and only when a term needs it. */
+interface Row {
+  values: readonly (string | null | undefined)[];
+  texts: (Text | null | undefined)[];
+}
+
+function textAt(row: Row, index: number): Text | null {
+  if (index >= row.values.length) {
+    return null;
+  }
+  let text = row.texts[index];
+  if (text === undefined) {
+    const value = row.values[index];
+    text = value === null || value === undefined ? null : decode(value);
+    row.texts[index] = text;
+  }
+  return text;
+}
+
+function searchesColumn(pattern: Pattern, query: Query, column: number): boolean {
+  if (pattern.columns !== null) {
+    for (let index = 0; index < pattern.columns.length; index++) {
+      if (pattern.columns[index] === column) {
+        return true;
+      }
+    }
+    return false;
+  }
+  return column >= query.columns.length || !query.columns[column].namedOnly;
+}
+
+const EMPTY: Text = { raw: [], folded: [], offsets: [0] };
+
+/** Whether the pattern matches the value. A missing value (null) is tested by a comparison only, as empty. */
+function testPattern(pattern: Pattern, text: Text | null): boolean {
+  if (pattern.comparison !== null) {
+    return holds(pattern.comparison, text === null ? EMPTY : text);
+  }
+  if (text === null) {
+    return false;
+  }
+  return (find(pattern, text, 0) !== null) !== pattern.inverted;
+}
+
+/**
+ * Whether the term matches the row. A row is read with its columns: one that has fewer values than there are columns
+ * has missing values for the rest.
+ */
+function termMatches(term: Term, query: Query, row: Row): boolean {
+  const count = Math.max(row.values.length, query.columns.length);
+  for (let index = 0; index < term.patterns.length; index++) {
+    const pattern = term.patterns[index];
+    for (let column = 0; column < count; column++) {
+      if (searchesColumn(pattern, query, column) && testPattern(pattern, textAt(row, column))) {
+        return !term.negated;
+      }
+    }
+  }
+  return term.negated;
+}
+
+/**
+ * Whether a row matches: any "|" part whose terms all match. Values are tested one by one, so a term never spans two
+ * values; a column without a value is missing. A query without terms matches everything.
+ */
+export function matches(query: Query, values: readonly (string | null | undefined)[]): boolean {
+  if (query.parts.length === 0) {
+    return true;
+  }
+  const row: Row = { values, texts: [] };
+  for (let part = 0; part < query.parts.length; part++) {
+    const terms = query.parts[part];
+    let all = true;
+    for (let term = 0; term < terms.length && all; term++) {
+      all = termMatches(terms[term], query, row);
+    }
+    if (all) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export interface Score {
+  /** The index of the column that matched. */
+  column: number;
+  similarity: number;
+}
+
+/** How alike the value and what the pattern found in it are: 1 for the value itself, less the less of it matched. */
+function similarityOf(pattern: Pattern, text: Text): number {
+  if (pattern.comparison !== null || pattern.searchType === SearchType.equals) {
+    return 1;
+  }
+  const length = text.raw.length;
+  const ratio = length === 0 ? 1 : Math.min(1, pattern.text.length / length);
+  if (pattern.searchType === SearchType.startsWith) {
+    return 0.95 + ratio * 0.05;
+  }
+  if (pattern.searchType === SearchType.endsWith) {
+    return 0.85 + ratio * 0.15;
+  }
+  if (pattern.searchType === SearchType.regex) {
+    return 0.5 + ratio * 0.5;
+  }
+  if (pattern.searchType === SearchType.notEquals) {
+    return ratio;
+  }
+  if (sameUnits(text.folded, pattern.text)) {
+    return 1;
+  }
+  // The first match that covers something; a match of nothing (every written character was optional) ranks lowest.
+  let bounds = find(pattern, text, 0);
+  while (bounds !== null && bounds[bounds.length - 1] === bounds[0]) {
+    bounds = find(pattern, text, bounds[0] + 1);
+  }
+  if (bounds === null) {
+    return 0.3;
+  }
+  const start = bounds[0];
+  const end = bounds[bounds.length - 1];
+  const matched = (end - start) / length;
+  if (start === 0) {
+    return 0.9 + matched * 0.1;
+  }
+  if (text.raw[start - 1] === 0x20) {
+    return 0.8 + matched * 0.2;
+  }
+  const base = 0.7 + matched * 0.3;
+  const penalty = (start / length) * 0.5;
+  return Math.max(0.3, base * (1 - penalty));
+}
+
+function scoreTerm(term: Term, query: Query, row: Row): Score | null {
+  if (term.negated) {
+    // As in matching: no value of the row may match, also those beyond the columns.
+    return termMatches(term, query, row) && query.columns.length > 0 ? { column: 0, similarity: 1 } : null;
+  }
+  for (let index = 0; index < term.patterns.length; index++) {
+    const pattern = term.patterns[index];
+    for (let column = 0; column < query.columns.length; column++) {
+      if (!searchesColumn(pattern, query, column)) {
+        continue;
+      }
+      const text = textAt(row, column);
+      if (testPattern(pattern, text)) {
+        return { column, similarity: similarityOf(pattern, text === null ? EMPTY : text) * query.columns[column].weight };
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * The row's match with its similarity: of the first matching column, the weakest of a part's "&" terms, the best
+ * of the "|" parts. Only the values of the query's columns rank (an excluded term still looks at every value, as
+ * matching does, so a row that ranks also matches). null when the row does not match; a blank
+ * query ranks nothing, one without any terms (e.g. "^") everything, as a match of the first column.
+ */
+export function score(query: Query, values: readonly (string | null | undefined)[]): Score | null {
+  if (query.parts.length === 0) {
+    return query.blank || query.columns.length === 0 ? null : { column: 0, similarity: 1 };
+  }
+  const row: Row = { values, texts: [] };
+  let best: Score | null = null;
+  for (let part = 0; part < query.parts.length; part++) {
+    const terms = query.parts[part];
+    let weakest: Score | null = null;
+    for (let term = 0; term < terms.length; term++) {
+      const scored = scoreTerm(terms[term], query, row);
+      if (scored === null) {
+        weakest = null;
+        break;
+      }
+      if (weakest === null || scored.similarity < weakest.similarity) {
+        weakest = scored;
+      }
+    }
+    if (weakest !== null && (best === null || weakest.similarity > best.similarity)) {
+      best = weakest;
+    }
+  }
+  return best;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Marks: what a search matched in a text.
+
+/** What a search marks in a text. */
+export interface Highlight {
+  patterns: Pattern[];
+  comparisons: Comparison[];
+}
+
+export interface Mark {
+  /** In the string's own positions (UTF-16 here). */
+  start: number;
+  end: number;
+  /** Covered by a wildcard, rather than written in the query. */
+  wildcard: boolean;
+}
+
+const MIN_MARKED_LENGTH = 2;
+
+/**
+ * What the query marks in a text, or in the text of the column with this key; null when there is nothing to mark.
+ * Excluded terms mark nothing; a term over every column needs two characters of text, a column term one.
+ */
+export function highlight(query: Query, columnKey: string | null | undefined): Highlight | null {
+  let column = -1;
+  for (let index = 0; index < query.columnKeys.length && column < 0; index++) {
+    if (query.columnKeys[index] === columnKey) {
+      column = index;
+    }
+  }
+  const marked: Highlight = { patterns: [], comparisons: [] };
+  for (let part = 0; part < query.parts.length; part++) {
+    for (let term = 0; term < query.parts[part].length; term++) {
+      if (query.parts[part][term].negated) {
+        continue;
+      }
+      const patterns = query.parts[part][term].patterns;
+      for (let index = 0; index < patterns.length; index++) {
+        const pattern = patterns[index];
+        const searched = pattern.columns !== null ? column >= 0 && searchesColumn(pattern, query, column) : column < 0 || !query.columns[column].namedOnly;
+        if (!searched) {
+          continue;
+        }
+        if (pattern.comparison !== null) {
+          marked.comparisons.push(pattern.comparison);
+        } else if (pattern.text.length >= (pattern.columns !== null ? 1 : MIN_MARKED_LENGTH)) {
+          marked.patterns.push(pattern);
+        }
+      }
+    }
+  }
+  return marked.patterns.length === 0 && marked.comparisons.length === 0 ? null : marked;
+}
+
+/** Marks the "|" parts of two or more characters as plain text, as a search without the syntax finds them; null when there are none. */
+export function literalHighlight(query: string): Highlight | null {
+  const units = decode(query).raw;
+  const ranges = splitParts(units);
+  const marked: Highlight = { patterns: [], comparisons: [] };
+  for (let index = 0; index < ranges.length; index++) {
+    const written = units.slice(ranges[index][0], ranges[index][1]);
+    if (written.length < MIN_MARKED_LENGTH) {
+      continue;
+    }
+    const pattern: Pattern = { elements: literalElements(written), wildcards: [false], text: foldAll(written), searchType: SearchType.contains, columns: null, comparison: null, inverted: false };
+    pattern.elements[0].piece = 0;
+    marked.patterns.push(pattern);
+  }
+  return marked.patterns.length === 0 ? null : marked;
+}
+
+/**
+ * The marked pieces of a text, in order. A comparison that holds marks the whole value; otherwise every match of
+ * the patterns, piece by piece, telling what a wildcard covered from the written text.
+ */
+export function marks(marked: Highlight, value: string): Mark[] {
+  const text = decode(value);
+  const found: Mark[] = [];
+  if (!isEmptyText(text)) {
+    for (let index = 0; index < marked.comparisons.length; index++) {
+      if (holds(marked.comparisons[index], text)) {
+        const [start, end] = trimmedRange(text.raw, 0, text.raw.length);
+        found.push({ start: text.offsets[start], end: text.offsets[end], wildcard: false });
+        return found;
+      }
+    }
+  }
+  const length = text.raw.length;
+  const positions: number[][] = [];
+  const tried: number[][] = [];
+  for (let index = 0; index < marked.patterns.length; index++) {
+    positions.push(zeros(marked.patterns[index].elements.length + 1));
+    tried.push(zeros(marked.patterns[index].elements.length + 1));
+  }
+  let from = 0;
+  while (from <= length && marked.patterns.length > 0) {
+    // The leftmost match; at the same place, the first pattern's.
+    let bounds: number[] | null = null;
+    let pattern = marked.patterns[0];
+    for (let start = from; start <= length && bounds === null; start++) {
+      for (let index = 0; index < marked.patterns.length && bounds === null; index++) {
+        pattern = marked.patterns[index];
+        bounds = matchAt(pattern, text, start, positions[index], tried[index]);
+      }
+    }
+    if (bounds === null) {
+      break;
+    }
+    for (let piece = 0; piece < pattern.wildcards.length; piece++) {
+      if (bounds[piece + 1] > bounds[piece]) {
+        found.push({ start: text.offsets[bounds[piece]], end: text.offsets[bounds[piece + 1]], wildcard: pattern.wildcards[piece] });
+      }
+    }
+    const end = bounds[bounds.length - 1];
+    from = end > bounds[0] ? end : end + 1;
+  }
+  return found;
+}
+
+/** -1, 0 or 1 for a before, equal to or after b in alphabetical order (see compareUnits). */
+export function compareText(a: string, b: string): number {
+  return compareUnits(decode(a).raw, decode(b).raw);
+}
