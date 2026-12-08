@@ -1,0 +1,33 @@
+// Package search is the list search: one syntax, ranked results and marked matches. Accents, case and spacing are
+// optional: "goteborg" finds Göteborg, "post nord" finds PostNord.
+//
+//   - a|b either, a&b or a&&b both (each in any column); & binds tighter.
+//   - * and % stand for any text, as little as possible; doubled (**), as much as possible. Every other character
+//     is literal.
+//   - ^ and $ anywhere in a term: the value starts or ends with it. A leading - is also ^, a trailing @ £ € also $.
+//   - prio:8 searches the column named "prio" (key or header; without one, the only column beginning with it), and
+//     still the text "prio:8" everywhere. \prio:8 searches the column alone. A column term reaches NamedOnly
+//     columns too.
+//   - *! excludes what follows it: bring*!export is "bring" without "export" anywhere after it. A term that starts
+//     with it is about the whole row: *!test (or prio:*!8) finds the rows where no searched column matches. There
+//     a lone ! is enough: !test, prio:!8.
+//   - t < 2026-12-05 (or t: < 2026-12-05; also <=, >, >=, and =< / =>) compares the column named "t": a date at its
+//     precision, a version part by part, a number by value, else alphabetically. An empty value is before
+//     everything.
+//   - \^ \$ \* \% \& \! are the characters themselves.
+//
+// Compile a query once and test every row with it:
+//
+//	columns := []search.Column{{Key: "name", Name: "Namn"}, {Key: "prio", Name: "Prioritet"}}
+//	query := search.Compile("dhl & prio:8", columns)
+//	query.MatchesStrings([]string{"DHL Express", "8"}) // true
+//
+// A row is a list of values in the order of the columns. Matches takes []*string, where nil is a missing value;
+// Score ranks a row; Highlight and Marks tell what to mark in a text.
+//
+// Strings are byte strings, read as UTF-8: every byte that is not part of a well-formed sequence counts as U+FFFD.
+// The positions of marks are byte offsets.
+//
+// spec/search.md in the repository has the details; every other language of this library gives the same answers,
+// bit for bit, which the shared suite in tests/ enforces.
+package search
