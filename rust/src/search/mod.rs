@@ -46,7 +46,10 @@ use std::sync::Arc;
 use collation::compare_units;
 use comparison::{holds, Comparison};
 use parse::{parse_columns, parse_term, split_parts, split_terms, ParsedColumn};
-use pattern::{can_begin, find, has_required, match_at, Kind, Pattern, PatternType, Scratch, Term};
+use pattern::{
+    can_begin, find, has_plain_units, has_required, match_at, plain_in_bytes, Kind, Pattern, PatternType, PlainIn,
+    Scratch, Term,
+};
 use text::{decode, decode_onto, decode_text, fold_all, is_empty_text, trim_units, trimmed_range};
 
 /// What a row's value at one index is, for a query.
@@ -226,13 +229,20 @@ fn test_pattern<V: AsRef<[u8]>>(pattern: &Pattern, row: &mut Row<V>, column: usi
         let units = row.units_at(column);
         return holds(comparison, units.map_or(&[], |units| &row.memory.raw[units]));
     }
-    if !row.value_at(column).is_some_and(|value| has_required(value, &pattern.required)) {
+    let plain = match row.value_at(column) {
+        Some(value) if has_required(value, &pattern.required) => plain_in_bytes(pattern, value),
+        _ => return false,
+    };
+    if plain == PlainIn::Missing {
         return false;
     }
     let Some(units) = row.units_at(column) else {
         return false;
     };
     let Memory { folded, scratch, .. } = &mut row.memory;
+    if plain == PlainIn::InUnits && !has_plain_units(pattern, &folded[units.clone()]) {
+        return false;
+    }
     find(&pattern.elements, &folded[units], 0, pattern.remembers, scratch).is_some() != pattern.inverted
 }
 

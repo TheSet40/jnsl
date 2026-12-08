@@ -148,11 +148,13 @@ final class Core
         // The bytes as numbers (from 1 on), as they are and with ASCII letters in lower case: read natively, so that
         // an ASCII byte, which is its own unit and folds to its other case, costs no arithmetic here.
         $bytes = unpack("C*", $text);
-        $lower = unpack("C*", strtr($text, self::ASCII_UPPER, self::ASCII_LOWER));
         if (max($bytes) < 0x80) {
-            // Most text is ASCII: every byte is a unit and nothing composes.
-            return new Text(array_values($bytes), array_values($lower), $withOffsets ? range(0, $length) : []);
+            // Most text is ASCII: every byte is a unit and nothing composes. Without capitals, it is its own fold.
+            $raw = array_values($bytes);
+            $folded = strpbrk($text, self::ASCII_UPPER) === false ? $raw : array_values(unpack("C*", strtr($text, self::ASCII_UPPER, self::ASCII_LOWER)));
+            return new Text($raw, $folded, $withOffsets ? range(0, $length) : []);
         }
+        $lower = unpack("C*", strtr($text, self::ASCII_UPPER, self::ASCII_LOWER));
         $raw = [];
         $folded = [];
         $offsets = [];
@@ -590,13 +592,11 @@ final class Core
      * without alternatives matches are in the value as these bytes, next to each other. A run with letters that also
      * find accented units (å, ä and æ for a) is in the value's plain form: there those units are written as the letter.
      */
-    private static function hasRequired(Pattern $pattern, string $value): bool
+    private static function hasRequired(Pattern $pattern, string $value, string $lower): bool
     {
         if (count($pattern->requiredPlain) === 0) {
             return true;
         }
-        // strtr and not stripos(): before PHP 8.2 that one follows the locale.
-        $lower = strtr($value, self::ASCII_UPPER, self::ASCII_LOWER);
         foreach ($pattern->required as $text) {
             if (!str_contains($lower, $text)) {
                 return false;
@@ -1017,19 +1017,18 @@ final class Core
 
     private const ORDER_NONE = 2;
 
+    public const OPERAND_DATE = 0;
+    public const OPERAND_VERSION = 1;
+    public const OPERAND_NUMBER = 2;
+    public const OPERAND_TEXT = 3;
+
     /**
-     * How the value orders against the operand: -1 before, 0 equal, 1 after; ORDER_NONE when they cannot be compared.
+     * A comparison with its operand read once: what kind of operand it is decides how every value is compared.
      *
      * @param int[] $written
      */
-    private static function orderAgainst(array $written, Text $text): int
+    private static function comparisonOf(string $operator, array $written): Comparison
     {
-        if (self::isEmptyText($text)) {
-            return -1;
-        }
-        $value = $text->raw;
-        $start = self::skipWhitespace($value, 0);
-
         // "v1.8" is the version 1.8: a "v" before a dotted number is not part of it.
         $operand = $written;
         if (count($written) > 0 && ($written[0] === 0x76 || $written[0] === 0x56)) {
@@ -1038,9 +1037,37 @@ final class Core
                 $operand = array_slice($written, 1);
             }
         }
+        $operandGroups = 0;
+        if (self::dateEnd($operand, 0) === count($operand)) {
+            return new Comparison($operator, $operand, self::OPERAND_DATE, null, false);
+        }
+        if (self::dottedEnd($operand, 0, $operandGroups) === count($operand) && $operandGroups >= 2) {
+            return new Comparison($operator, $operand, self::OPERAND_VERSION, null, false);
+        }
+        if (self::operandNumberEnd($operand) === count($operand)) {
+            $plain = true;
+            for ($index = 0; $index < count($operand); $index++) {
+                if ($operand[$index] === 0x2d || $operand[$index] === 0x2c) {
+                    $plain = false;
+                }
+            }
+            return new Comparison($operator, $operand, self::OPERAND_NUMBER, self::parseDecimal($operand), $plain);
+        }
+        return new Comparison($operator, $operand, self::OPERAND_TEXT, null, false);
+    }
+
+    /** How the value orders against the operand: -1 before, 0 equal, 1 after; ORDER_NONE when they cannot be compared. */
+    private static function orderAgainst(Comparison $comparison, Text $text): int
+    {
+        if (self::isEmptyText($text)) {
+            return -1;
+        }
+        $value = $text->raw;
+        $start = self::skipWhitespace($value, 0);
+        $operand = $comparison->operand;
 
         // A date, at the operand's precision.
-        if (self::dateEnd($operand, 0) === count($operand)) {
+        if ($comparison->kind === self::OPERAND_DATE) {
             $end = self::dateEnd($value, $start);
             if ($end < 0) {
                 return self::ORDER_NONE;
@@ -1057,8 +1084,7 @@ final class Core
         }
 
         // A version: two dots or more.
-        $operandGroups = 0;
-        if (self::dottedEnd($operand, 0, $operandGroups) === count($operand) && $operandGroups >= 2) {
+        if ($comparison->kind === self::OPERAND_VERSION) {
             $at = $start < count($value) && ($value[$start] === 0x76 || $value[$start] === 0x56) ? $start + 1 : $start;
             $groups = 0;
             $end = self::dottedEnd($value, $at, $groups);
@@ -1066,15 +1092,8 @@ final class Core
         }
 
         // A number; a value that is a version is compared as one, unless the operand is negative or has a decimal comma.
-        $numberEnd = self::operandNumberEnd($operand);
-        if ($numberEnd === count($operand)) {
-            $plain = true;
-            for ($index = 0; $index < count($operand); $index++) {
-                if ($operand[$index] === 0x2d || $operand[$index] === 0x2c) {
-                    $plain = false;
-                }
-            }
-            if ($plain) {
+        if ($comparison->kind === self::OPERAND_NUMBER) {
+            if ($comparison->plainNumber) {
                 $at = $start < count($value) && ($value[$start] === 0x76 || $value[$start] === 0x56) ? $start + 1 : $start;
                 $groups = 0;
                 $end = self::dottedEnd($value, $at, $groups);
@@ -1083,7 +1102,7 @@ final class Core
                 }
             }
             $end = self::valueNumberEnd($value, $start);
-            return $end < 0 ? self::ORDER_NONE : self::compareDecimals(self::parseDecimal(array_slice($value, $start, $end - $start)), self::parseDecimal($operand));
+            return $end < 0 ? self::ORDER_NONE : self::compareDecimals(self::parseDecimal(array_slice($value, $start, $end - $start)), $comparison->decimal);
         }
 
         // Text, by the collation.
@@ -1142,7 +1161,7 @@ final class Core
 
     private static function holds(Comparison $comparison, Text $text): bool
     {
-        $order = self::orderAgainst($comparison->operand, $text);
+        $order = self::orderAgainst($comparison, $text);
         if ($order === self::ORDER_NONE) {
             return false;
         }
@@ -1645,7 +1664,7 @@ final class Core
                         return null;
                     }
                     $pattern = new Pattern(SearchType::EQUALS, $named);
-                    $pattern->comparison = new Comparison($comparison->operator, $operand);
+                    $pattern->comparison = self::comparisonOf($comparison->operator, $operand);
                     return new Term([$pattern], $negated);
                 }
             }
@@ -1891,6 +1910,37 @@ final class Core
         return $row->texts[$index];
     }
 
+    /** The value with ASCII letters in lower case: strtr and not strtolower() or stripos(), which before PHP 8.2 follow the locale. */
+    private static function lowerAt(Row $row, int $column, string $value): string
+    {
+        return $row->lowers[$column] ??= strtr($value, self::ASCII_UPPER, self::ASCII_LOWER);
+    }
+
+    /**
+     * The longest text the pattern requires (hasRequired, which testPattern checks in full), for the loops over a row's
+     * values to skip a value without it without a call: most values. null when the pattern requires none.
+     */
+    private static function quickRequired(Pattern $pattern): ?string
+    {
+        return $pattern->comparison === null ? ($pattern->required[0] ?? null) : null;
+    }
+
+    /**
+     * Whether some value of the row may have the texts the pattern requires: hasRequired on the values joined, which
+     * has every text any one of them has. One native scan for the row instead of one per value, where most rows fail.
+     */
+    private static function rowMayMatch(Pattern $pattern, Row $row): bool
+    {
+        if ($pattern->comparison !== null || count($pattern->requiredPlain) === 0) {
+            return true;
+        }
+        if ($row->joined === null) {
+            $row->joined = implode("\x00", $row->values);
+            $row->joinedLower = strtr($row->joined, self::ASCII_UPPER, self::ASCII_LOWER);
+        }
+        return self::hasRequired($pattern, $row->joined, $row->joinedLower);
+    }
+
     private static function searchesColumn(Pattern $pattern, Query $query, int $column): bool
     {
         if ($pattern->columns !== null) {
@@ -1923,7 +1973,7 @@ final class Core
         if ($value === null) {
             return false;
         }
-        if (!self::hasRequired($pattern, $value)) {
+        if (!self::hasRequired($pattern, $value, self::lowerAt($row, $column, $value))) {
             return false;
         }
         $text = self::textAt($row, $column);
@@ -1940,9 +1990,16 @@ final class Core
         $named = count($query->columns);
         for ($index = 0; $index < count($term->patterns); $index++) {
             $pattern = $term->patterns[$index];
+            if (!self::rowMayMatch($pattern, $row)) {
+                continue;
+            }
+            $quick = self::quickRequired($pattern);
             // The columns the pattern searches (searchesColumn), in order, without a call per column.
             if ($pattern->columns !== null) {
                 foreach ($pattern->columns as $column) {
+                    if ($quick !== null && (!isset($row->values[$column]) || !str_contains($row->lowers[$column] ??= strtr($row->values[$column], self::ASCII_UPPER, self::ASCII_LOWER), $quick))) {
+                        continue;
+                    }
                     if (self::testPattern($pattern, $row, $column)) {
                         return !$term->negated;
                     }
@@ -1950,6 +2007,9 @@ final class Core
                 continue;
             }
             for ($column = 0; $column < $count; $column++) {
+                if ($quick !== null && (!isset($row->values[$column]) || !str_contains($row->lowers[$column] ??= strtr($row->values[$column], self::ASCII_UPPER, self::ASCII_LOWER), $quick))) {
+                    continue;
+                }
                 if (($column >= $named || !$query->columns[$column]->namedOnly) && self::testPattern($pattern, $row, $column)) {
                     return !$term->negated;
                 }
@@ -2043,8 +2103,15 @@ final class Core
         }
         for ($index = 0; $index < count($term->patterns); $index++) {
             $pattern = $term->patterns[$index];
+            if (!self::rowMayMatch($pattern, $row)) {
+                continue;
+            }
+            $quick = self::quickRequired($pattern);
             for ($column = 0; $column < count($query->columns); $column++) {
                 if (!self::searchesColumn($pattern, $query, $column)) {
+                    continue;
+                }
+                if ($quick !== null && (!isset($row->values[$column]) || !str_contains($row->lowers[$column] ??= strtr($row->values[$column], self::ASCII_UPPER, self::ASCII_LOWER), $quick))) {
                     continue;
                 }
                 if (self::testPattern($pattern, $row, $column)) {
@@ -2170,8 +2237,9 @@ final class Core
         $found = [];
         // Only the patterns whose required text the value has can match it.
         $patterns = [];
+        $lower = strtr($value, self::ASCII_UPPER, self::ASCII_LOWER);
         for ($index = 0; $index < count($marked->patterns); $index++) {
-            if (self::hasRequired($marked->patterns[$index], $value)) {
+            if (self::hasRequired($marked->patterns[$index], $value, $lower)) {
                 $patterns[] = $marked->patterns[$index];
             }
         }

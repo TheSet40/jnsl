@@ -438,9 +438,30 @@ typedef enum relation {
   RELATION_NOT_BEFORE
 } relation;
 
+typedef struct decimal {
+  bool negative;
+  span whole;
+  span fraction;
+} decimal;
+
+/* How an operand compares (comparison_of). */
+typedef enum operand_kind {
+  OPERAND_DATE,
+  OPERAND_VERSION,
+  OPERAND_NUMBER,
+  OPERAND_TEXT
+} operand_kind;
+
+/* A comparison with its operand read once (comparisonOf in the reference). */
 typedef struct comparison {
   relation relation;
+  /* What the value is compared with: the operand as written, without the "v" of a version. */
   span operand;
+  operand_kind kind;
+  /* OPERAND_NUMBER: the operand's value. */
+  decimal number;
+  /* OPERAND_NUMBER: neither negative nor with a decimal comma, so a value that is a version is compared as one. */
+  bool plain_number;
 } comparison;
 
 /* One way a term can match: in the given columns (none: every column that is not `named_only`). */
@@ -474,6 +495,14 @@ typedef struct pattern {
    */
   const char *required;
   size_t required_length;
+  /*
+   * The runs of elements that are one plain letter whatever their accent (set_plain), longest first: `plain_runs`
+   * has each run's first element and the one after its last, `plain` their letters, one run after another. A value
+   * without one of them is not searched further.
+   */
+  const char *plain;
+  const size_t *plain_runs;
+  size_t plain_count;
   /* Whether a search remembers where it failed (remembers_failures). */
   bool remembers;
 } pattern;
@@ -1027,6 +1056,179 @@ static const char *required_text(memory *owner, const element *elements, size_t 
   return required;
 }
 
+/*
+ * The ASCII letter whose written character also finds this folded unit as one of its alternatives, all of them
+ * single units (å, ä and æ are "a"); the unit itself when it is ASCII; else -1 (plainLetterOf). Read when compiling
+ * a query only.
+ */
+static int32_t plain_letter_of(int32_t unit) {
+  if (unit < 0x80) {
+    return unit;
+  }
+  size_t index = 0;
+  while (index < JNSL_ACCENTS_COUNT) {
+    const int32_t key = JNSL_ACCENTS[index];
+    const size_t count = (size_t)JNSL_ACCENTS[index + 1];
+    index += 2;
+    bool single = key < 0x80;
+    bool finds = false;
+    for (size_t alternative = 0; alternative < count; alternative++) {
+      const size_t length = (size_t)JNSL_ACCENTS[index];
+      if (length != 1 || JNSL_ACCENTS[index + 1] < 0) {
+        single = false;
+      } else if (JNSL_ACCENTS[index + 1] == unit) {
+        finds = true;
+      }
+      index += 1 + length;
+    }
+    if (single && finds) {
+      return key;
+    }
+  }
+  return -1;
+}
+
+/* The plain letter every alternative of the element is, or -1. */
+static int32_t plain_letter_of_element(const element *written) {
+  if (written->kind != KIND_CHAR) {
+    return -1;
+  }
+  const int32_t *items = written->alternatives != NULL ? written->alternatives : written->own;
+  int32_t letter = -1;
+  for (size_t alternative = 0; alternative < written->alternative_count; alternative++) {
+    const int32_t found = items[0] == 1 && items[1] >= 0 ? plain_letter_of(items[1]) : -1;
+    if (found < 0 || (alternative > 0 && found != letter)) {
+      return -1;
+    }
+    letter = found;
+    items += 1 + (size_t)items[0];
+  }
+  return letter;
+}
+
+/*
+ * The pattern's plain runs (setPlain): each run of elements that are one plain letter, whatever their accent,
+ * longest first; a run with the same letters as one before it, or as `required`, is left out.
+ */
+static void set_plain(memory *owner, pattern *built) {
+  const size_t count = built->element_count;
+  char *letters = memory_allocate(owner, count + 1, sizeof(char));
+  size_t *runs = memory_allocate(owner, 2 * (count + 1), sizeof(size_t));
+  if (letters == NULL || runs == NULL) {
+    return;
+  }
+  size_t run_count = 0;
+  size_t total = 0;
+  size_t start = NONE;
+  for (size_t index = 0; index <= count; index++) {
+    const int32_t letter = index < count ? plain_letter_of_element(&built->elements[index]) : -1;
+    if (letter >= 0) {
+      letters[index] = (char)letter;
+      if (start == NONE) {
+        start = index;
+      }
+      continue;
+    }
+    if (start == NONE) {
+      continue;
+    }
+    const size_t length = index - start;
+    /* The text without alternatives is checked first, on its own. */
+    bool seen = length == built->required_length && memcmp(&letters[start], built->required, length) == 0;
+    for (size_t run = 0; run < run_count && !seen; run++) {
+      seen = runs[2 * run + 1] - runs[2 * run] == length && memcmp(&letters[runs[2 * run]], &letters[start], length) == 0;
+    }
+    if (!seen) {
+      /* Longest first; a run as long as one before it after that one. */
+      size_t at = run_count;
+      while (at > 0 && runs[2 * at - 1] - runs[2 * at - 2] < length) {
+        runs[2 * at] = runs[2 * at - 2];
+        runs[2 * at + 1] = runs[2 * at - 1];
+        at--;
+      }
+      runs[2 * at] = start;
+      runs[2 * at + 1] = index;
+      run_count++;
+      total += length;
+    }
+    start = NONE;
+  }
+  char *plain = memory_allocate(owner, total, sizeof(char));
+  if (plain == NULL) {
+    return;
+  }
+  size_t written = 0;
+  for (size_t run = 0; run < run_count; run++) {
+    memcpy(&plain[written], &letters[runs[2 * run]], runs[2 * run + 1] - runs[2 * run]);
+    written += runs[2 * run + 1] - runs[2 * run];
+  }
+  built->plain = plain;
+  built->plain_runs = runs;
+  built->plain_count = run_count;
+}
+
+static bool is_ascii(const char *bytes, size_t length) {
+  for (size_t index = 0; index < length; index++) {
+    if ((unsigned char)bytes[index] >= 0x80) {
+      return false;
+    }
+  }
+  return true;
+}
+
+#define REQUIRED_MISSING 0
+#define REQUIRED_FOUND 1
+/* The value has more than ASCII, and a plain run was not in it as written: its units tell (has_plain_units). */
+#define REQUIRED_IN_UNITS 2
+
+/*
+ * Whether the value has the plain runs (requiredIn after the text without alternatives): a run with letters that
+ * also find accented units is only in an ASCII value as written; in another, it may be written with those units.
+ */
+static int plain_in_bytes(const pattern *tested, const char *bytes, size_t length) {
+  const char *letters = tested->plain;
+  for (size_t run = 0; run < tested->plain_count; run++) {
+    const size_t run_length = tested->plain_runs[2 * run + 1] - tested->plain_runs[2 * run];
+    if (!has_required(bytes, length, letters, run_length)) {
+      return is_ascii(bytes, length) ? REQUIRED_MISSING : REQUIRED_IN_UNITS;
+    }
+    letters += run_length;
+  }
+  return REQUIRED_FOUND;
+}
+
+/* Whether an element of a plain run, whose alternatives are single units, finds this one. */
+static bool finds_unit(const element *written, int32_t unit) {
+  const int32_t *items = written->alternatives != NULL ? written->alternatives : written->own;
+  for (size_t alternative = 0; alternative < written->alternative_count; alternative++) {
+    if (items[1] == unit) {
+      return true;
+    }
+    items += 1 + (size_t)items[0];
+  }
+  return false;
+}
+
+/* Whether the value's units have every plain run: units that the run's elements find, one each, next to each other. */
+static bool has_plain_units(const pattern *tested, const text *value) {
+  for (size_t run = 0; run < tested->plain_count; run++) {
+    const size_t first = tested->plain_runs[2 * run];
+    const size_t length = tested->plain_runs[2 * run + 1] - first;
+    bool found = false;
+    for (size_t start = 0; start + length <= value->length && !found; start++) {
+      size_t at = 0;
+      while (at < length && finds_unit(&tested->elements[first + at], value->folded[start + at])) {
+        at++;
+      }
+      found = at == length;
+    }
+    if (!found) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /* --------------------------------------------------------------------------------------------------------------------
  * Comparisons: `t < 2026-12-05`. */
 
@@ -1177,12 +1379,6 @@ static int compare_versions(span a, span b) {
   }
 }
 
-typedef struct decimal {
-  bool negative;
-  span whole;
-  span fraction;
-} decimal;
-
 /* A number as written: "-", digits (whitespace between them ignored) and "." or "," with decimals. */
 static decimal parse_decimal(memory *owner, span units) {
   decimal parsed = { false, { NULL, 0 }, { NULL, 0 } };
@@ -1293,14 +1489,8 @@ static int compare_units(span a, span b);
 
 #define ORDER_NONE 2
 
-/* How the value orders against the operand: -1 before, 0 equal, 1 after; ORDER_NONE when they cannot be compared. */
-static int order_against(memory *owner, span written, const text *compared) {
-  if (is_empty_text(compared)) {
-    return -1;
-  }
-  const span value = raw_of(compared);
-  const size_t start = skip_whitespace(value, 0);
-
+/* A comparison with its operand read once: what kind of operand it is decides how every value is compared. */
+static comparison comparison_of(memory *owner, relation meaning, span written) {
   /* "v1.8" is the version 1.8: a "v" before a dotted number is not part of it. */
   span operand = written;
   if (written.length > 0 && is_version_letter(written.items[0])) {
@@ -1309,9 +1499,37 @@ static int order_against(memory *owner, span written, const text *compared) {
       operand = slice(written, 1, written.length);
     }
   }
+  const decimal no_number = { false, { NULL, 0 }, { NULL, 0 } };
+  comparison made = { meaning, operand, OPERAND_TEXT, no_number, false };
+  size_t operand_groups = 0;
+  if (date_end(operand, 0) == operand.length) {
+    made.kind = OPERAND_DATE;
+  } else if (dotted_end(operand, 0, &operand_groups) == operand.length && operand_groups >= 2) {
+    made.kind = OPERAND_VERSION;
+  } else if (operand_number_end(operand) == operand.length) {
+    made.kind = OPERAND_NUMBER;
+    made.number = parse_decimal(owner, operand);
+    made.plain_number = true;
+    for (size_t index = 0; index < operand.length; index++) {
+      if (operand.items[index] == 0x2d || operand.items[index] == 0x2c) {
+        made.plain_number = false;
+      }
+    }
+  }
+  return made;
+}
+
+/* How the value orders against the operand: -1 before, 0 equal, 1 after; ORDER_NONE when they cannot be compared. */
+static int order_against(memory *owner, const comparison *compared, const text *value_text) {
+  if (is_empty_text(value_text)) {
+    return -1;
+  }
+  const span value = raw_of(value_text);
+  const size_t start = skip_whitespace(value, 0);
+  const span operand = compared->operand;
 
   /* A date, at the operand's precision. */
-  if (date_end(operand, 0) == operand.length) {
+  if (compared->kind == OPERAND_DATE) {
     const size_t end = date_end(value, start);
     if (end == NONE) {
       return ORDER_NONE;
@@ -1328,22 +1546,15 @@ static int order_against(memory *owner, span written, const text *compared) {
   }
 
   /* A version: two dots or more. */
-  size_t operand_groups = 0;
-  if (dotted_end(operand, 0, &operand_groups) == operand.length && operand_groups >= 2) {
+  if (compared->kind == OPERAND_VERSION) {
     const size_t at = start < value.length && is_version_letter(value.items[start]) ? start + 1 : start;
     const size_t end = dotted_end(value, at, NULL);
     return end == NONE ? ORDER_NONE : compare_versions(slice(value, at, end), operand);
   }
 
   /* A number; a value that is a version is compared as one, unless the operand is negative or has a decimal comma. */
-  if (operand_number_end(operand) == operand.length) {
-    bool plain = true;
-    for (size_t index = 0; index < operand.length; index++) {
-      if (operand.items[index] == 0x2d || operand.items[index] == 0x2c) {
-        plain = false;
-      }
-    }
-    if (plain) {
+  if (compared->kind == OPERAND_NUMBER) {
+    if (compared->plain_number) {
       const size_t at = start < value.length && is_version_letter(value.items[start]) ? start + 1 : start;
       size_t groups = 0;
       const size_t end = dotted_end(value, at, &groups);
@@ -1355,7 +1566,7 @@ static int order_against(memory *owner, span written, const text *compared) {
     if (end == NONE) {
       return ORDER_NONE;
     }
-    return compare_decimals(parse_decimal(owner, slice(value, start, end)), parse_decimal(owner, operand));
+    return compare_decimals(parse_decimal(owner, slice(value, start, end)), compared->number);
   }
 
   /* Text, by the collation. */
@@ -1363,7 +1574,7 @@ static int order_against(memory *owner, span written, const text *compared) {
 }
 
 static bool holds(memory *owner, const comparison *compared, const text *value) {
-  const int order = order_against(owner, compared->operand, value);
+  const int order = order_against(owner, compared, value);
   if (order == ORDER_NONE) {
     return false;
   }
@@ -1648,11 +1859,19 @@ static pattern pattern_of(search_type type, column_list columns) {
   created.comparison.relation = RELATION_BEFORE;
   created.comparison.operand.items = NULL;
   created.comparison.operand.length = 0;
+  created.comparison.kind = OPERAND_TEXT;
+  created.comparison.number.negative = false;
+  created.comparison.number.whole = created.comparison.operand;
+  created.comparison.number.fraction = created.comparison.operand;
+  created.comparison.plain_number = false;
   created.inverted = false;
   created.strict = NULL;
   created.strict_count = 0;
   created.required = NULL;
   created.required_length = 0;
+  created.plain = NULL;
+  created.plain_runs = NULL;
+  created.plain_count = 0;
   created.remembers = false;
   return created;
 }
@@ -1774,6 +1993,7 @@ static pattern build_pattern(memory *owner, span marked, bool starts_with, bool 
   built.strict = builder.strict.items;
   built.strict_count = builder.strict.length;
   built.required = required_text(owner, built.elements, built.element_count, &built.required_length);
+  set_plain(owner, &built);
   built.remembers = remembers_failures(built.elements, built.element_count);
   return built;
 }
@@ -1962,8 +2182,7 @@ static bool parse_term(memory *owner, span source, const parsed_column *columns,
         }
         parsed->patterns[0] = pattern_of(TYPE_EQUALS, named);
         parsed->patterns[0].compares = true;
-        parsed->patterns[0].comparison.relation = compared.relation;
-        parsed->patterns[0].comparison.operand = operand;
+        parsed->patterns[0].comparison = comparison_of(owner, compared.relation, operand);
         return true;
       }
     }
@@ -2228,6 +2447,7 @@ jnsl_search_query *jnsl_search_compile_literal_with_options(const char *query_te
     /* A value without the text matches a notEquals pattern, so nothing can be required of it. */
     if (!plain.inverted) {
       plain.required = required_text(&owner, plain.elements, plain.element_count, &plain.required_length);
+      set_plain(&owner, &plain);
     }
     plain.remembers = remembers_failures(plain.elements, plain.element_count);
     terms[index].patterns[0] = plain;
@@ -2336,8 +2556,12 @@ static bool test_pattern(const pattern *tested, row *searched, size_t column) {
   if (written->text == NULL || !has_required(written->text, written->length, tested->required, tested->required_length)) {
     return false;
   }
+  const int required = plain_in_bytes(tested, written->text, written->length);
+  if (required == REQUIRED_MISSING) {
+    return false;
+  }
   const text *value = text_at(searched, column);
-  if (value == NULL) {
+  if (value == NULL || (required == REQUIRED_IN_UNITS && !has_plain_units(tested, value))) {
     return false;
   }
   matcher search = matcher_of(&searched->memory, tested->elements, tested->element_count, tested->longest_exclusion, tested->remembers, value);
@@ -2554,6 +2778,10 @@ static pattern copy_pattern(memory *owner, const pattern *copied) {
   pattern copy = *copied;
   copy.strict = NULL;
   copy.strict_count = 0;
+  /* Marking checks only `required` before it decodes a text. */
+  copy.plain = NULL;
+  copy.plain_runs = NULL;
+  copy.plain_count = 0;
   copy.required = copy_items(owner, copied->required, copied->required_length, sizeof(char));
   copy.elements = copy_elements(owner, copied->elements, copied->element_count);
   copy.wildcards = copy_items(owner, copied->wildcards, copied->piece_count, sizeof(bool));
@@ -2627,8 +2855,12 @@ struct jnsl_search_highlight *jnsl_search_highlight(const jnsl_search_query *que
         }
         const size_t least = candidate->columns != NULL ? 1 : MIN_MARKED_LENGTH;
         if (candidate->compares) {
-          marked->comparisons[marked->comparison_count].relation = candidate->comparison.relation;
-          marked->comparisons[marked->comparison_count].operand = copy_units(&owner, candidate->comparison.operand);
+          /* Read again from its own copy: the operand without a "v" reads as itself. */
+          const span operand = copy_units(&owner, candidate->comparison.operand);
+          if (owner.failed) {
+            return finished_highlight(&owner, NULL);
+          }
+          marked->comparisons[marked->comparison_count] = comparison_of(&owner, candidate->comparison.relation, operand);
           marked->comparison_count++;
         } else if (candidate->text.length >= least) {
           marked->patterns[marked->pattern_count] = copy_pattern(&owner, candidate);

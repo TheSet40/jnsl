@@ -43,6 +43,29 @@ C++ is the C core behind a wrapper and measures like C; its runner starts slower
 40 ms), which hides its small figures. 0 ms means within the noise of the baseline: PHP's long-value workload is
 almost all rejected before decoding, because every query in it needs a text no value has.
 
+## 2.2.0
+
+The same bench on the same machine the same day: 2.1.0 (best of 3) and the current code (best of 5), in
+milliseconds beyond the baseline. Each version was also timed against a build of 2.1.0, alternating runs, which is
+steadier than these figures: there, workloads 1, 3 and 4 are 3–20 % faster in every version, and workload 2 is
+2–5 % slower in C, Rust and Go (see below).
+
+| Workload | | js | php | c | rust | go | wasm |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 1-filter-words | 2.1.0 | 330 | 1 713 | 136 | 121 | 115 | 318 |
+| | now | 268 | 1 426 | 116 | 115 | 120 | 266 |
+| 2-filter-syntax | 2.1.0 | 385 | 2 148 | 139 | 158 | 148 | 414 |
+| | now | 367 | 1 692 | 151 | 151 | 156 | 342 |
+| 3-filter-compare | 2.1.0 | 115 | 1 239 | 22 | 26 | 48 | 115 |
+| | now | 92 | 954 | 22 | 41 | 38 | 113 |
+| 4-rank | 2.1.0 | 470 | 2 944 | 181 | 158 | 162 | 451 |
+| | now | 426 | 2 444 | 160 | 162 | 158 | 375 |
+| 6-wildcards-on-long-values | 2.1.0 | 205 | 8 | 81 | 73 | 108 | 92 |
+| | now | 0 | 9 | 0 | 0 | 0 | 0 |
+
+Rust's baseline was 48 ms in the first run and 31 ms in the second, so its figures above are the noisiest; against
+its own 2.1.0 build, workload 3 is 12 % faster and workload 4 5 %.
+
 ## What made the difference
 
 - **Remembering failures.** A search notes each (element, position) that could not lead to a match and does not try
@@ -50,22 +73,32 @@ almost all rejected before decoding, because every query in it needs a text no v
   wildcard, for patterns with 6 or more elements that may cover different lengths (optional spacing, `ö` as nothing,
   `o` or `oe`), and inside `*!` exclusions. This is what turned workload 6 from over 90 s into a tenth of a second,
   and it is what a long `öööööö…` query needs.
-- **The text a match needs.** Each pattern keeps its longest run of plain ASCII letters (PHP keeps every run, and an
-  accent-free form), and a value that does not contain it is skipped before it is decoded. Most values in a filter
-  never reach the matcher.
+- **The text a match needs.** Each pattern keeps its longest run of plain ASCII letters, and every accent-free run
+  (`oslo`, whose `o` also finds `ö` and `ø`), and a value that does not contain them is skipped before it is decoded.
+  An ASCII value is decided on its bytes; one with more is decoded and checked on its units against the pattern's own
+  alternatives. Most values in a filter never reach the matcher, and in workload 6 almost none do.
 - **Skipping starts that cannot begin a match**, and in Go and Rust starts too far from the needed text.
+- **A comparison reads its operand once**: whether it is a date, a version, a number or text, and its value, are
+  worked out when the query is compiled.
 - **Less work per value**: ASCII fast paths in decoding and whitespace, decoding offsets only for marks, and memory
   reused from row to row (stack room in C, pools in Go, per-thread lists in Rust). The WebAssembly wrapper checks the
-  needed text in JavaScript and only hands over values that pass.
+  needed text in JavaScript and only hands over values that pass. JavaScript and PHP lower-case a value once per row;
+  PHP checks the text a pattern needs on the whole row (its values joined) before it looks at any one value, since
+  every call costs more there than the scan.
 
 None of this changes an answer: the shared suite, `tests/every-letter.mjs` (every version on 1.7 million accent and
 case variants) and the bench's own answer check hold every version to the reference.
 
 ## Where it is still slow
 
-- **PHP** is 5–10× slower than the compiled versions; comparisons decode every value and analyse the operand per row.
+- **PHP** is 5–10× slower than the compiled versions: about 1 µs per row and query is calls, before any work, and
+  decoding a value that passes the shortcuts costs several more.
 - **JavaScript** is behind 1.3's regular expressions on plain filters (250–400 ms against 100–150 ms for 20 queries
-  over 20 000 rows: about 1 µs per row and query). It ranks 2.5× faster than 1.3, and 1.3 never finishes workload 6.
-- **Comparisons** (workload 3) allocate per row in most versions; precomputing the operand's kind is the next step.
-- **A pattern needs only its longest plain run**: `oslo` needs only `l`, because `o` has accent alternatives. PHP's
-  accent-free form fixes that and could be ported.
+  over 20 000 rows). Most of what is left is `toLowerCase` of each value; a case-insensitive `RegExp` prefilter would
+  halve that, but the reference uses no regular expressions. A packed `decode`, an ASCII loop instead of
+  `toLowerCase` and a check on the row's values joined were all slower in V8.
+- **Workload 2 in C, Rust and Go** is 2–5 % slower than in 2.1.0: a value with the strict text but not an accent-free
+  run (`oslo` and a value with an `l`) costs a scan and an ASCII check where deciding it by matching was about as
+  cheap, and the larger pattern costs a little everywhere. Skipping the check for short values was slower still.
+- **Marks compile a query per value in the bench**, and compiling now reads the accents table for every alternative
+  (`plainLetterOf`): about 1 µs per query.

@@ -3,6 +3,7 @@ package search
 import (
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"unicode/utf8"
 )
@@ -233,7 +234,14 @@ const (
 type valueComparison struct {
 	// "<", "<=", ">" or ">=".
 	operator string
-	operand  []rune
+	// What the value is compared with: the operand as written, without the "v" of a version.
+	operand []rune
+	// How the operand compares: operandDate, operandVersion, operandNumber or operandText.
+	kind int
+	// operandNumber: the operand's value.
+	number decimalNumber
+	// operandNumber: neither negative nor with a decimal comma, so a value that is a version is compared as one.
+	plainNumber bool
 }
 
 // termPattern is one way a term can match: in the given columns (nil: every column that is not NamedOnly).
@@ -256,6 +264,11 @@ type termPattern struct {
 	// ASCII text, folded, that every value the elements match must contain: the longest run of written characters
 	// that have no alternatives. A value without it is not searched further. "" when there is none.
 	required string
+	// The runs of elements that are one plain letter whatever their accent (setPlain), longest first, as text and
+	// as where they are in the elements (first element, and the one after the last). A value without one of them
+	// is not searched further.
+	plain     []string
+	plainRuns [][2]int
 	// Whether a search remembers where it failed: see remembersFailures.
 	remembers bool
 	// What find knows of the elements, and of the strict ones, before it tries a start.
@@ -266,9 +279,12 @@ type termPattern struct {
 // finish works out what a search needs of the pattern's elements, once they are all there.
 func (pattern *termPattern) finish() {
 	pattern.required = ""
+	pattern.plain = nil
+	pattern.plainRuns = nil
 	if !pattern.inverted {
 		// A value without the text matches a NotEquals pattern, so nothing can be required of it.
 		pattern.required = requiredText(pattern.elements)
+		pattern.setPlain()
 	}
 	pattern.remembers = remembersFailures(pattern.elements)
 	pattern.plan = planOf(pattern.elements)
@@ -777,6 +793,151 @@ func requiredText(elements []element) string {
 	return string(text)
 }
 
+// plainLetterOf returns the ASCII letter whose written character also finds this folded unit as one of its
+// alternatives, all of them single units (å, ä and æ are "a"); the unit itself when it is ASCII; else -1. Read when
+// compiling a query only.
+func plainLetterOf(unit rune) rune {
+	if unit < 0x80 {
+		return unit
+	}
+	index := 0
+	for index < len(tableAccents) {
+		key := tableAccents[index]
+		count := int(tableAccents[index+1])
+		index += 2
+		single := key < 0x80
+		finds := false
+		for alternative := 0; alternative < count; alternative++ {
+			length := int(tableAccents[index])
+			if length != 1 || tableAccents[index+1] < 0 {
+				single = false
+			} else if tableAccents[index+1] == unit {
+				finds = true
+			}
+			index += 1 + length
+		}
+		if single && finds {
+			return key
+		}
+	}
+	return -1
+}
+
+// plainLetterOfElement returns the plain letter every alternative of the element is, or -1.
+func plainLetterOfElement(written *element) rune {
+	if written.kind != kindChar {
+		return -1
+	}
+	letter := rune(-1)
+	for place, alternative := range written.alternatives {
+		found := rune(-1)
+		if len(alternative) == 1 && alternative[0] >= 0 {
+			found = plainLetterOf(alternative[0])
+		}
+		if found < 0 || (place > 0 && found != letter) {
+			return -1
+		}
+		letter = found
+	}
+	return letter
+}
+
+// setPlain sets the pattern's plain runs: each run of elements that are one plain letter, whatever their accent,
+// longest first; a run with the same text as one before it, or as required, is left out (that one is checked first).
+func (pattern *termPattern) setPlain() {
+	letters := make([]byte, 0, len(pattern.elements))
+	start := 0
+	for index := 0; index <= len(pattern.elements); index++ {
+		letter := rune(-1)
+		if index < len(pattern.elements) {
+			letter = plainLetterOfElement(&pattern.elements[index])
+		}
+		if letter >= 0 {
+			if len(letters) == 0 {
+				start = index
+			}
+			letters = append(letters, byte(letter))
+			continue
+		}
+		if len(letters) == 0 {
+			continue
+		}
+		text := string(letters)
+		letters = letters[:0]
+		if text == pattern.required || slices.Contains(pattern.plain, text) {
+			continue
+		}
+		// Longest first; a run as long as one before it after that one.
+		at := len(pattern.plain)
+		for at > 0 && len(pattern.plain[at-1]) < len(text) {
+			at--
+		}
+		pattern.plain = slices.Insert(pattern.plain, at, text)
+		pattern.plainRuns = slices.Insert(pattern.plainRuns, at, [2]int{start, index})
+	}
+}
+
+const (
+	requiredMissing = iota
+	requiredFound
+	// The value has more than ASCII, and a plain run was not in it as written: its units tell (hasPlainUnits).
+	requiredInUnits
+)
+
+// plainInBytes tells whether the value has the plain runs (requiredIn after the text without alternatives): a run with
+// letters that also find accented units is only in an ASCII value as written; in another, it may be written with
+// those units.
+func plainInBytes(pattern *termPattern, value string) int {
+	for _, text := range pattern.plain {
+		if !hasRequired(value, text) {
+			if isASCII(value) {
+				return requiredMissing
+			}
+			return requiredInUnits
+		}
+	}
+	return requiredFound
+}
+
+func isASCII(value string) bool {
+	for index := 0; index < len(value); index++ {
+		if value[index] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+// hasPlainUnits tells whether the units have every plain run: units that the run's elements find, one each, next to
+// each other.
+func hasPlainUnits(pattern *termPattern, folded []rune) bool {
+	for _, run := range pattern.plainRuns {
+		length := run[1] - run[0]
+		found := false
+		for start := 0; start+length <= len(folded) && !found; start++ {
+			at := 0
+			for at < length && findsUnit(&pattern.elements[run[0]+at], folded[start+at]) {
+				at++
+			}
+			found = at == length
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+// findsUnit tells whether an element of a plain run, whose alternatives are single units, finds this one.
+func findsUnit(written *element, unit rune) bool {
+	for _, alternative := range written.alternatives {
+		if alternative[0] == unit {
+			return true
+		}
+	}
+	return false
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Comparisons: `t < 2026-12-05`.
 
@@ -1001,15 +1162,15 @@ func isVersionLetter(codePoint rune) bool {
 	return codePoint == 'v' || codePoint == 'V'
 }
 
-// orderAgainst tells how the value orders against the operand: -1 before, 0 equal, 1 after; orderNone when they
-// cannot be compared.
-func orderAgainst(written []rune, text *decodedText) int {
-	if isEmptyText(text) {
-		return -1
-	}
-	value := text.raw
-	start := skipWhitespace(value, 0)
+const (
+	operandDate = iota
+	operandVersion
+	operandNumber
+	operandText
+)
 
+// comparisonOf reads a comparison's operand once: what kind of operand it is decides how every value is compared.
+func comparisonOf(operator string, written []rune) *valueComparison {
 	// "v1.8" is the version 1.8: a "v" before a dotted number is not part of it.
 	operand := written
 	if len(written) > 0 && isVersionLetter(written[0]) {
@@ -1018,9 +1179,37 @@ func orderAgainst(written []rune, text *decodedText) int {
 			operand = written[1:]
 		}
 	}
+	comparison := &valueComparison{operator: operator, operand: operand, kind: operandText}
+	operandEnd, operandGroups := dottedEnd(operand, 0)
+	if dateEnd(operand, 0) == len(operand) {
+		comparison.kind = operandDate
+	} else if operandEnd == len(operand) && operandGroups >= 2 {
+		comparison.kind = operandVersion
+	} else if operandNumberEnd(operand) == len(operand) {
+		comparison.kind = operandNumber
+		comparison.number = parseDecimal(operand)
+		comparison.plainNumber = true
+		for index := 0; index < len(operand); index++ {
+			if operand[index] == '-' || operand[index] == ',' {
+				comparison.plainNumber = false
+			}
+		}
+	}
+	return comparison
+}
+
+// orderAgainst tells how the value orders against the operand: -1 before, 0 equal, 1 after; orderNone when they
+// cannot be compared.
+func orderAgainst(comparison *valueComparison, text *decodedText) int {
+	if isEmptyText(text) {
+		return -1
+	}
+	value := text.raw
+	start := skipWhitespace(value, 0)
+	operand := comparison.operand
 
 	// A date, at the operand's precision.
-	if dateEnd(operand, 0) == len(operand) {
+	if comparison.kind == operandDate {
 		end := dateEnd(value, start)
 		if end < 0 {
 			return orderNone
@@ -1049,8 +1238,7 @@ func orderAgainst(written []rune, text *decodedText) int {
 	}
 
 	// A version: two dots or more.
-	operandEnd, operandGroups := dottedEnd(operand, 0)
-	if operandEnd == len(operand) && operandGroups >= 2 {
+	if comparison.kind == operandVersion {
 		at := start
 		if start < len(value) && isVersionLetter(value[start]) {
 			at = start + 1
@@ -1063,15 +1251,8 @@ func orderAgainst(written []rune, text *decodedText) int {
 	}
 
 	// A number; a value that is a version is compared as one, unless the operand is negative or has a decimal comma.
-	numberEnd := operandNumberEnd(operand)
-	if numberEnd == len(operand) {
-		plain := true
-		for index := 0; index < len(operand); index++ {
-			if operand[index] == '-' || operand[index] == ',' {
-				plain = false
-			}
-		}
-		if plain {
+	if comparison.kind == operandNumber {
+		if comparison.plainNumber {
 			at := start
 			if start < len(value) && isVersionLetter(value[start]) {
 				at = start + 1
@@ -1085,7 +1266,7 @@ func orderAgainst(written []rune, text *decodedText) int {
 		if end < 0 {
 			return orderNone
 		}
-		return compareDecimals(parseDecimal(value[start:end]), parseDecimal(operand))
+		return compareDecimals(parseDecimal(value[start:end]), comparison.number)
 	}
 
 	// Text, by the collation.
@@ -1137,7 +1318,7 @@ func valueNumberEnd(value []rune, at int) int {
 }
 
 func holds(comparison *valueComparison, text *decodedText) bool {
-	order := orderAgainst(comparison.operand, text)
+	order := orderAgainst(comparison, text)
 	if order == orderNone {
 		return false
 	}
@@ -1670,7 +1851,7 @@ func parseTerm(source []rune, columns []parsedColumn) *queryTerm {
 				if len(operand) == 0 {
 					return nil
 				}
-				pattern := &termPattern{searchType: Equals, columns: named, comparison: &valueComparison{operator: comparison.operator, operand: operand}}
+				pattern := &termPattern{searchType: Equals, columns: named, comparison: comparisonOf(comparison.operator, operand)}
 				return &queryTerm{patterns: []*termPattern{pattern}, negated: negated}
 			}
 		}
@@ -2042,7 +2223,15 @@ func testPattern(pattern *termPattern, row *searchedRow, column int) bool {
 	if !present || !hasRequired(value, pattern.required) {
 		return false
 	}
-	_, _, found := find(pattern.elements, &pattern.plan, textAt(row, column), 0, pattern.remembers, &row.failed)
+	required := plainInBytes(pattern, value)
+	if required == requiredMissing {
+		return false
+	}
+	text := textAt(row, column)
+	if required == requiredInUnits && !hasPlainUnits(pattern, text.folded) {
+		return false
+	}
+	_, _, found := find(pattern.elements, &pattern.plan, text, 0, pattern.remembers, &row.failed)
 	return found != pattern.inverted
 }
 

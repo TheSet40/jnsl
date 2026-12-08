@@ -1,7 +1,7 @@
 // Every version against the reference on every letter a–z inside a word, with each code point of the Basic
 // Multilingual Plane (and the letter with each combining mark) in its place: about 1.7 million rows. The shortcuts
-// that skip a value before matching it (the text a match needs, and PHP's form of it without accents) must never
-// skip a value the matcher would find; the shared suite only has a sample of these.
+// that skip a value before matching it (the text a match needs, and its accent-free runs) must never skip a value
+// the matcher would find; the shared suite only has a sample of these.
 // Usage: node tests/every-letter.mjs [versions…]   (versions that are not built are left out)
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

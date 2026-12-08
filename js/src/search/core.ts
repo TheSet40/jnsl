@@ -201,7 +201,14 @@ export type LiteralSearchType = Exclude<SearchType, "regex">;
 interface Comparison {
   /** "<", "<=", ">" or ">=". */
   operator: string;
+  /** What the value is compared with: the operand as written, without the "v" of a version. */
   operand: number[];
+  /** How the operand compares: OPERAND_DATE, OPERAND_VERSION, OPERAND_NUMBER or OPERAND_TEXT. */
+  kind: number;
+  /** OPERAND_NUMBER: the operand's value. */
+  decimal: Decimal | null;
+  /** OPERAND_NUMBER: neither negative nor with a decimal comma, so a value that is a version is compared as one. */
+  plainNumber: boolean;
 }
 
 /** One way a term can match: in the given columns (null: every column that is not `namedOnly`). */
@@ -227,6 +234,13 @@ interface Pattern {
    * that have no alternatives. A value without it is not searched further. "" when there is none.
    */
   required: string;
+  /**
+   * The texts, longest first, that every value the elements match has in its plain form (plainLetterOf): each run of
+   * written characters whose alternatives are all one unit of the same plain letter ("oslo", whose o also finds ö).
+   */
+  plain: string[];
+  /** Where each text of `plain` is in the elements: its first element and the one after its last, in pairs. */
+  plainRuns: number[];
   /** Whether a search remembers where it failed: worth it when the pattern has a wildcard. */
   remembers: boolean;
 }
@@ -519,13 +533,97 @@ function find(elements: Element[], text: Text, from: number, remembers: boolean)
   return null;
 }
 
+const REQUIRED_MISSING = 0;
+const REQUIRED_FOUND = 1;
+/** The value has more than ASCII, and a plain text was not in it as written: its units tell. */
+const REQUIRED_IN_UNITS = 2;
+
 /**
- * Whether the value has the text every match needs (Pattern.required): checked on the value as it is, before it is
- * decoded, so most values that cannot match cost one scan. An ASCII character is only ever its own unit or that of
- * its other case, so the units a match needs are in the value as these characters, next to each other.
+ * Whether the value has the texts every match needs (Pattern.required and Pattern.plain): checked on the value as it
+ * is, before it is decoded, so most values that cannot match cost a scan or two. An ASCII character is only ever its
+ * own unit or that of its other case, so the units a match needs are in the value as these characters, next to each
+ * other. A plain text with letters that also find accented units is only in an ASCII value as written; in another,
+ * it may be written with those units (REQUIRED_IN_UNITS, decided by hasPlainUnits).
  */
-function hasRequired(value: string, required: string): boolean {
-  return required === "" || value.toLowerCase().includes(required);
+function requiredIn(value: string, lower: string, pattern: Pattern): number {
+  if (pattern.required === "" && pattern.plain.length === 0) {
+    return REQUIRED_FOUND;
+  }
+  if (!lower.includes(pattern.required)) {
+    return REQUIRED_MISSING;
+  }
+  for (let index = 0; index < pattern.plain.length; index++) {
+    if (!lower.includes(pattern.plain[index])) {
+      return isAscii(value) ? REQUIRED_MISSING : REQUIRED_IN_UNITS;
+    }
+  }
+  return REQUIRED_FOUND;
+}
+
+function isAscii(value: string): boolean {
+  for (let index = 0; index < value.length; index++) {
+    if (value.charCodeAt(index) >= 0x80) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Whether the folded units have every plain run: units that the run's elements find, one each, next to each other. */
+function hasPlainUnits(folded: number[], pattern: Pattern): boolean {
+  for (let run = 0; run < pattern.plainRuns.length; run += 2) {
+    const first = pattern.plainRuns[run];
+    const length = pattern.plainRuns[run + 1] - first;
+    let found = false;
+    for (let start = 0; start + length <= folded.length && !found; start++) {
+      let at = 0;
+      while (at < length && findsUnit(pattern.elements[first + at], folded[start + at])) {
+        at++;
+      }
+      found = at === length;
+    }
+    if (!found) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Whether an element of a plain run, whose alternatives are single units, finds this one. */
+function findsUnit(written: Element, unit: number): boolean {
+  for (let index = 0; index < written.alternatives.length; index++) {
+    if (written.alternatives[index][0] === unit) {
+      return true;
+    }
+  }
+  return false;
+}
+
+let plainLetters: Map<number, number> | null = null;
+
+/**
+ * The ASCII letter whose written character also finds this folded unit as one of its alternatives, all of them
+ * single units (å, ä and æ are "a"); the unit itself when it is ASCII; else -1. Read when compiling a query only.
+ */
+function plainLetterOf(unit: number): number {
+  if (unit < 0x80) {
+    return unit;
+  }
+  if (plainLetters === null) {
+    plainLetters = new Map();
+    alternativesOf(0);
+    for (const [key, alternatives] of accents!) {
+      if (key >= 0x80 || alternatives.some((alternative) => alternative.length !== 1 || alternative[0] < 0)) {
+        continue;
+      }
+      for (let index = 0; index < alternatives.length; index++) {
+        if (alternatives[index][0] >= 0x80 && !plainLetters.has(alternatives[index][0])) {
+          plainLetters.set(alternatives[index][0], key);
+        }
+      }
+    }
+  }
+  return plainLetters.get(unit) ?? -1;
 }
 
 /** Elements that may cover different lengths from which a search remembers failures, even without a wildcard. */
@@ -569,6 +667,42 @@ function requiredText(elements: Element[]): string {
     }
   }
   return longest;
+}
+
+/**
+ * Pattern.plain and Pattern.plainRuns: each run of elements that are one plain letter, whatever their accent, longest
+ * first; a run with the same text as one before it, or as Pattern.required, is left out.
+ */
+function setPlain(pattern: Pattern): void {
+  const runs: { text: string; start: number; end: number }[] = [];
+  const elements = pattern.elements;
+  let current = "";
+  for (let index = 0; index <= elements.length; index++) {
+    let letter = -1;
+    if (index < elements.length && elements[index].kind === KIND_CHAR) {
+      const alternatives = elements[index].alternatives;
+      for (let place = 0; place < alternatives.length; place++) {
+        const found = alternatives[place].length === 1 && alternatives[place][0] >= 0 ? plainLetterOf(alternatives[place][0]) : -1;
+        if (found < 0 || (place > 0 && found !== letter)) {
+          letter = -1;
+          break;
+        }
+        letter = found;
+      }
+    }
+    if (letter >= 0) {
+      current += String.fromCharCode(letter);
+    } else if (current !== "") {
+      // The text without alternatives is checked first, on its own.
+      if (current !== pattern.required && !runs.some((run) => run.text === current)) {
+        runs.push({ text: current, start: index - current.length, end: index });
+      }
+      current = "";
+    }
+  }
+  runs.sort((a, b) => b.text.length - a.text.length);
+  pattern.plain = runs.map((run) => run.text);
+  pattern.plainRuns = runs.flatMap((run) => [run.start, run.end]);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -754,14 +888,13 @@ function compareDecimals(a: Decimal, b: Decimal): number {
 
 const ORDER_NONE = 2;
 
-/** How the value orders against the operand: -1 before, 0 equal, 1 after; ORDER_NONE when they cannot be compared. */
-function orderAgainst(written: number[], text: Text): number {
-  if (isEmptyText(text)) {
-    return -1;
-  }
-  const value = text.raw;
-  const start = skipWhitespace(value, 0);
+const OPERAND_DATE = 0;
+const OPERAND_VERSION = 1;
+const OPERAND_NUMBER = 2;
+const OPERAND_TEXT = 3;
 
+/** A comparison with its operand read once: what kind of operand it is decides how every value is compared. */
+function comparisonOf(operator: string, written: number[]): Comparison {
   // "v1.8" is the version 1.8: a "v" before a dotted number is not part of it.
   let operand = written;
   if (written.length > 0 && (written[0] === 0x76 || written[0] === 0x56)) {
@@ -770,9 +903,36 @@ function orderAgainst(written: number[], text: Text): number {
       operand = written.slice(1);
     }
   }
+  const comparison: Comparison = { operator, operand, kind: OPERAND_TEXT, decimal: null, plainNumber: false };
+  const operandGroups: number[] = [];
+  if (dateEnd(operand, 0) === operand.length) {
+    comparison.kind = OPERAND_DATE;
+  } else if (dottedEnd(operand, 0, operandGroups) === operand.length && operandGroups[0] >= 2) {
+    comparison.kind = OPERAND_VERSION;
+  } else if (operandNumberEnd(operand) === operand.length) {
+    comparison.kind = OPERAND_NUMBER;
+    comparison.decimal = parseDecimal(operand);
+    comparison.plainNumber = true;
+    for (let index = 0; index < operand.length; index++) {
+      if (operand[index] === 0x2d || operand[index] === 0x2c) {
+        comparison.plainNumber = false;
+      }
+    }
+  }
+  return comparison;
+}
+
+/** How the value orders against the operand: -1 before, 0 equal, 1 after; ORDER_NONE when they cannot be compared. */
+function orderAgainst(comparison: Comparison, text: Text): number {
+  if (isEmptyText(text)) {
+    return -1;
+  }
+  const value = text.raw;
+  const start = skipWhitespace(value, 0);
+  const operand = comparison.operand;
 
   // A date, at the operand's precision.
-  if (dateEnd(operand, 0) === operand.length) {
+  if (comparison.kind === OPERAND_DATE) {
     const end = dateEnd(value, start);
     if (end < 0) {
       return ORDER_NONE;
@@ -789,23 +949,15 @@ function orderAgainst(written: number[], text: Text): number {
   }
 
   // A version: two dots or more.
-  const operandGroups: number[] = [];
-  if (dottedEnd(operand, 0, operandGroups) === operand.length && operandGroups[0] >= 2) {
+  if (comparison.kind === OPERAND_VERSION) {
     const at = start < value.length && (value[start] === 0x76 || value[start] === 0x56) ? start + 1 : start;
     const end = dottedEnd(value, at, []);
     return end < 0 ? ORDER_NONE : compareVersions(value.slice(at, end), operand);
   }
 
   // A number; a value that is a version is compared as one, unless the operand is negative or has a decimal comma.
-  const numberEnd = operandNumberEnd(operand);
-  if (numberEnd === operand.length) {
-    let plain = true;
-    for (let index = 0; index < operand.length; index++) {
-      if (operand[index] === 0x2d || operand[index] === 0x2c) {
-        plain = false;
-      }
-    }
-    if (plain) {
+  if (comparison.kind === OPERAND_NUMBER) {
+    if (comparison.plainNumber) {
       const at = start < value.length && (value[start] === 0x76 || value[start] === 0x56) ? start + 1 : start;
       const groups: number[] = [];
       const end = dottedEnd(value, at, groups);
@@ -814,7 +966,7 @@ function orderAgainst(written: number[], text: Text): number {
       }
     }
     const end = valueNumberEnd(value, start);
-    return end < 0 ? ORDER_NONE : compareDecimals(parseDecimal(value.slice(start, end)), parseDecimal(operand));
+    return end < 0 ? ORDER_NONE : compareDecimals(parseDecimal(value.slice(start, end)), comparison.decimal!);
   }
 
   // Text, by the collation.
@@ -862,7 +1014,7 @@ function valueNumberEnd(value: number[], at: number): number {
 }
 
 function holds(comparison: Comparison, text: Text): boolean {
-  const order = orderAgainst(comparison.operand, text);
+  const order = orderAgainst(comparison, text);
   if (order === ORDER_NONE) {
     return false;
   }
@@ -1108,7 +1260,7 @@ function emptyPiece(): Element[] {
 }
 
 function newPattern(searchType: SearchType, columns: number[] | null): Pattern {
-  return { elements: [], wildcards: [], text: [], searchType, columns, comparison: null, inverted: false, strict: [], required: "", remembers: false };
+  return { elements: [], wildcards: [], text: [], searchType, columns, comparison: null, inverted: false, strict: [], required: "", plain: [], plainRuns: [], remembers: false };
 }
 
 /** A term's text (code points and markers) as a pattern in `columns`. */
@@ -1174,6 +1326,7 @@ function buildPattern(text: number[], startsWith: boolean, endsWith: boolean, co
   }
   pattern.searchType = termSearchType(markers.length > 0, startsWith, endsWith);
   pattern.required = requiredText(pattern.elements);
+  setPlain(pattern);
   pattern.remembers = remembersFailures(pattern.elements);
   return pattern;
 }
@@ -1324,7 +1477,7 @@ function parseTerm(source: number[], columns: ParsedColumn[]): Term | null {
           return null;
         }
         const pattern = newPattern(SearchType.equals, named);
-        pattern.comparison = { operator: comparison.operator, operand };
+        pattern.comparison = comparisonOf(comparison.operator, operand);
         return { patterns: [pattern], negated };
       }
     }
@@ -1517,6 +1670,9 @@ export function compileLiteral(query: string, searchType: LiteralSearchType, col
     pattern.elements[0].piece = 0;
     // A value without the text matches a notEquals pattern, so nothing can be required of it.
     pattern.required = pattern.inverted ? "" : requiredText(pattern.elements);
+    if (!pattern.inverted) {
+      setPlain(pattern);
+    }
     pattern.remembers = remembersFailures(pattern.elements);
     parts.push([{ patterns: [pattern], negated: false }]);
   }
@@ -1537,10 +1693,24 @@ export function splitQuery(query: string): string[] {
 // ---------------------------------------------------------------------------------------------------------------------
 // Matching and ranking a row.
 
-/** A row's values, each decoded once and only when a term needs it. */
+/** A row's values, each decoded (and lower-cased) once and only when a term needs it. */
 interface Row {
   values: readonly (string | null | undefined)[];
   texts: (Text | null | undefined)[];
+  lowers: (string | undefined)[];
+}
+
+function newRow(values: readonly (string | null | undefined)[]): Row {
+  return { values, texts: [], lowers: [] };
+}
+
+function lowerAt(row: Row, index: number, value: string): string {
+  let lower = row.lowers[index];
+  if (lower === undefined) {
+    lower = value.toLowerCase();
+    row.lowers[index] = lower;
+  }
+  return lower;
 }
 
 function textAt(row: Row, index: number): Text | null {
@@ -1580,11 +1750,18 @@ function testPattern(pattern: Pattern, row: Row, column: number): boolean {
     return holds(pattern.comparison, text === null ? EMPTY : text);
   }
   const value = column < row.values.length ? row.values[column] : null;
-  if (value === null || value === undefined || !hasRequired(value, pattern.required)) {
+  if (value === null || value === undefined) {
+    return false;
+  }
+  const required = requiredIn(value, lowerAt(row, column, value), pattern);
+  if (required === REQUIRED_MISSING) {
     return false;
   }
   const text = textAt(row, column);
-  return text !== null && (find(pattern.elements, text, 0, pattern.remembers) !== null) !== pattern.inverted;
+  if (text === null || (required === REQUIRED_IN_UNITS && !hasPlainUnits(text.folded, pattern))) {
+    return false;
+  }
+  return (find(pattern.elements, text, 0, pattern.remembers) !== null) !== pattern.inverted;
 }
 
 /**
@@ -1612,7 +1789,7 @@ export function matches(query: Query, values: readonly (string | null | undefine
   if (query.parts.length === 0) {
     return true;
   }
-  const row: Row = { values, texts: [] };
+  const row = newRow(values);
   for (let part = 0; part < query.parts.length; part++) {
     const terms = query.parts[part];
     let all = true;
@@ -1713,7 +1890,7 @@ export function score(query: Query, values: readonly (string | null | undefined)
   if (query.parts.length === 0) {
     return query.blank || query.columns.length === 0 ? null : { column: 0, similarity: 1 };
   }
-  const row: Row = { values, texts: [] };
+  const row = newRow(values);
   let best: Score | null = null;
   for (let part = 0; part < query.parts.length; part++) {
     const terms = query.parts[part];
@@ -1806,6 +1983,7 @@ export function literalHighlight(query: string): Highlight | null {
     pattern.text = foldAll(written);
     pattern.elements[0].piece = 0;
     pattern.required = requiredText(pattern.elements);
+    setPlain(pattern);
     pattern.remembers = remembersFailures(pattern.elements);
     marked.patterns.push(pattern);
   }
@@ -1820,15 +1998,24 @@ export function marks(marked: Highlight, value: string): Mark[] {
   const found: Mark[] = [];
   // Only the patterns whose required text the value has can match it.
   const patterns: Pattern[] = [];
+  const undecided: boolean[] = [];
+  const lower = value.toLowerCase();
   for (let index = 0; index < marked.patterns.length; index++) {
-    if (hasRequired(value, marked.patterns[index].required)) {
+    const required = requiredIn(value, lower, marked.patterns[index]);
+    if (required !== REQUIRED_MISSING) {
       patterns.push(marked.patterns[index]);
+      undecided.push(required === REQUIRED_IN_UNITS);
     }
   }
   if (patterns.length === 0 && marked.comparisons.length === 0) {
     return found;
   }
   const text = decode(value);
+  for (let index = patterns.length - 1; index >= 0; index--) {
+    if (undecided[index] && !hasPlainUnits(text.folded, patterns[index])) {
+      patterns.splice(index, 1);
+    }
+  }
   if (!isEmptyText(text)) {
     for (let index = 0; index < marked.comparisons.length; index++) {
       if (holds(marked.comparisons[index], text)) {

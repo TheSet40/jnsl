@@ -269,7 +269,7 @@ pub(crate) fn parse_term(source: &[i32], columns: &[ParsedColumn]) -> Option<Ter
                     return None;
                 }
                 let mut pattern = Pattern::new(PatternType::Equals, Some(named));
-                pattern.comparison = Some(Comparison { operator: comparison.operator, operand: operand.to_vec() });
+                pattern.comparison = Some(Comparison::new(comparison.operator, operand));
                 return Some(Term { patterns: vec![Arc::new(pattern)], negated });
             }
         }

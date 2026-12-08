@@ -13,10 +13,47 @@ pub(crate) enum Operator {
     GreaterOrEqual,
 }
 
+/// A comparison with its operand read once: what kind of operand it is decides how every value is compared.
 #[derive(Debug, Clone)]
 pub(crate) struct Comparison {
     pub(crate) operator: Operator,
-    pub(crate) operand: Vec<i32>,
+    /// What the value is compared with: the operand as written, without the "v" of a version.
+    operand: Vec<i32>,
+    kind: OperandKind,
+}
+
+#[derive(Debug, Clone)]
+enum OperandKind {
+    Date,
+    Version,
+    /// The operand's value, and whether it is neither negative nor with a decimal comma, so that a value that is a
+    /// version is compared as one.
+    Number(Decimal, bool),
+    Text,
+}
+
+impl Comparison {
+    pub(crate) fn new(operator: Operator, written: &[i32]) -> Comparison {
+        // "v1.8" is the version 1.8: a "v" before a dotted number is not part of it.
+        let mut operand = written;
+        if written.first().is_some_and(|&first| is_version_letter(first)) {
+            if let Some((end, groups)) = dotted_end(written, 1) {
+                if end == written.len() && groups >= 1 {
+                    operand = &written[1..];
+                }
+            }
+        }
+        let kind = if date_end(operand, 0) == Some(operand.len()) {
+            OperandKind::Date
+        } else if dotted_end(operand, 0).is_some_and(|(end, groups)| end == operand.len() && groups >= 2) {
+            OperandKind::Version
+        } else if operand_number_end(operand) == Some(operand.len()) {
+            OperandKind::Number(parse_decimal(operand), !operand.iter().any(|&unit| unit == 0x2d || unit == 0x2c))
+        } else {
+            OperandKind::Text
+        };
+        Comparison { operator, operand: operand.to_vec(), kind }
+    }
 }
 
 const DIGIT_0: i32 = 0x30;
@@ -114,6 +151,7 @@ fn split_units(units: &[i32], separator: i32) -> Vec<&[i32]> {
     units.split(|&unit| unit == separator).collect()
 }
 
+#[derive(Debug, Clone)]
 struct Decimal {
     negative: bool,
     whole: Vec<i32>,
@@ -175,59 +213,48 @@ fn is_version_letter(code_point: i32) -> bool {
 }
 
 /// How the value orders against the operand; `None` when they cannot be compared.
-fn order_against(written: &[i32], value: &[i32]) -> Option<Ordering> {
+fn order_against(comparison: &Comparison, value: &[i32]) -> Option<Ordering> {
     if is_empty_text(value) {
         return Some(Ordering::Less);
     }
     let start = skip_whitespace(value, 0);
-
-    // "v1.8" is the version 1.8: a "v" before a dotted number is not part of it.
-    let mut operand = written;
-    if written.first().is_some_and(|&first| is_version_letter(first)) {
-        if let Some((end, groups)) = dotted_end(written, 1) {
-            if end == written.len() && groups >= 1 {
-                operand = &written[1..];
-            }
-        }
-    }
-
-    // A date, at the operand's precision.
-    if date_end(operand, 0) == Some(operand.len()) {
-        let end = date_end(value, start)?;
-        let length = (end - start).min(operand.len());
-        for index in 0..length {
-            let a = if value[start + index] == 0x54 { 0x20 } else { value[start + index] };
-            let b = if operand[index] == 0x54 { 0x20 } else { operand[index] };
-            if a != b {
-                return Some(a.cmp(&b));
-            }
-        }
-        return Some(if end - start < operand.len() { Ordering::Less } else { Ordering::Equal });
-    }
-
-    // A version: two dots or more.
+    let operand = &comparison.operand[..];
     let after_letter = if value.get(start).is_some_and(|&first| is_version_letter(first)) { start + 1 } else { start };
-    if dotted_end(operand, 0).is_some_and(|(end, groups)| end == operand.len() && groups >= 2) {
-        let (end, _) = dotted_end(value, after_letter)?;
-        return Some(compare_versions(&value[after_letter..end], operand));
-    }
-
-    // A number; a value that is a version is compared as one, unless the operand is negative or has a decimal comma.
-    if operand_number_end(operand) == Some(operand.len()) {
-        let plain = !operand.iter().any(|&unit| unit == 0x2d || unit == 0x2c);
-        if plain {
-            if let Some((end, groups)) = dotted_end(value, after_letter) {
-                if groups >= 2 {
-                    return Some(compare_versions(&value[after_letter..end], operand));
+    match &comparison.kind {
+        // A date, at the operand's precision.
+        OperandKind::Date => {
+            let end = date_end(value, start)?;
+            let length = (end - start).min(operand.len());
+            for index in 0..length {
+                let a = if value[start + index] == 0x54 { 0x20 } else { value[start + index] };
+                let b = if operand[index] == 0x54 { 0x20 } else { operand[index] };
+                if a != b {
+                    return Some(a.cmp(&b));
                 }
             }
+            Some(if end - start < operand.len() { Ordering::Less } else { Ordering::Equal })
         }
-        let end = value_number_end(value, start)?;
-        return Some(compare_decimals(&parse_decimal(&value[start..end]), &parse_decimal(operand)));
+        // A version: two dots or more.
+        OperandKind::Version => {
+            let (end, _) = dotted_end(value, after_letter)?;
+            Some(compare_versions(&value[after_letter..end], operand))
+        }
+        // A number; a value that is a version is compared as one, unless the operand is negative or has a decimal
+        // comma.
+        OperandKind::Number(number, plain) => {
+            if *plain {
+                if let Some((end, groups)) = dotted_end(value, after_letter) {
+                    if groups >= 2 {
+                        return Some(compare_versions(&value[after_letter..end], operand));
+                    }
+                }
+            }
+            let end = value_number_end(value, start)?;
+            Some(compare_decimals(&parse_decimal(&value[start..end]), number))
+        }
+        // Text, by the collation.
+        OperandKind::Text => Some(compare_units(trim_units(value), operand)),
     }
-
-    // Text, by the collation.
-    Some(compare_units(trim_units(value), operand))
 }
 
 /// The end of an operand that is a number ("-"? digits, then "." or "," and digits).
@@ -271,7 +298,7 @@ fn value_number_end(value: &[i32], mut at: usize) -> Option<usize> {
 
 /// Whether the comparison holds for a value, given as its units as written.
 pub(crate) fn holds(comparison: &Comparison, value: &[i32]) -> bool {
-    let Some(order) = order_against(&comparison.operand, value) else {
+    let Some(order) = order_against(comparison, value) else {
         return false;
     };
     match comparison.operator {

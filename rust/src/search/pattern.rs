@@ -186,8 +186,20 @@ pub(crate) struct Pattern {
     /// ASCII text, folded, that every value the elements match must contain: the longest run of written characters
     /// that have no alternatives. A value without it is not searched further. Empty when there is none.
     pub(crate) required: Vec<u8>,
+    /// The runs of elements that are one plain letter whatever their accent (`plain_runs`), longest first: their
+    /// letters, and where they are in the elements. A value without one of them is not searched further.
+    pub(crate) plain: Vec<PlainRun>,
     /// Whether a search remembers where it failed: as its elements say.
     pub(crate) remembers: bool,
+}
+
+/// A run of elements that are one plain letter each: what a value has, one unit for each, when they match.
+#[derive(Debug, Clone)]
+pub(crate) struct PlainRun {
+    /// The letters, as an ASCII value has them (in lower case).
+    pub(crate) letters: Vec<u8>,
+    /// The elements: the first, and the one after the last.
+    elements: std::ops::Range<usize>,
 }
 
 impl Pattern {
@@ -202,6 +214,7 @@ impl Pattern {
             inverted: false,
             strict: Elements::default(),
             required: Vec::new(),
+            plain: Vec::new(),
             remembers: false,
         }
     }
@@ -225,6 +238,7 @@ impl Pattern {
         self.remembers = self.elements.remembers;
         // A value without the text matches an inverted pattern, so nothing can be required of it.
         self.required = if self.inverted { Vec::new() } else { required_text(&self.elements) };
+        self.plain = if self.inverted { Vec::new() } else { plain_runs(&self.elements, &self.required) };
     }
 }
 
@@ -610,4 +624,102 @@ fn keep_longer(longest: &mut Vec<u8>, run: &mut Vec<u8>) {
         std::mem::swap(longest, run);
     }
     run.clear();
+}
+
+/// The ASCII letter whose written character also finds this folded unit as one of its alternatives, all of them
+/// single units (å, ä and æ are "a"); the unit itself when it is ASCII. Read when compiling a query only.
+fn plain_letter_of(unit: i32) -> Option<u8> {
+    if (0..0x80).contains(&unit) {
+        return Some(unit as u8);
+    }
+    let mut index = 0;
+    while index < ACCENTS.len() {
+        let key = ACCENTS[index];
+        let start = index + 2;
+        let mut end = start;
+        for _ in 0..ACCENTS[index + 1] {
+            end += 1 + ACCENTS[end] as usize;
+        }
+        let alternatives = &ACCENTS[start..end];
+        if (0..0x80).contains(&key)
+            && each_alternative(alternatives).all(|items| matches!(items, &[0..=i32::MAX]))
+            && each_alternative(alternatives).any(|items| items == [unit])
+        {
+            return Some(key as u8);
+        }
+        index = end;
+    }
+    None
+}
+
+/// The plain letter every alternative of the element is.
+fn plain_letter_of_element(elements: &Elements, element: &Element) -> Option<u8> {
+    let mut letter = None;
+    for items in each_alternative(elements.alternatives_of(element)?) {
+        let &[unit @ 0..=i32::MAX] = items else {
+            return None;
+        };
+        let found = plain_letter_of(unit)?;
+        if letter.is_some_and(|letter| letter != found) {
+            return None;
+        }
+        letter = Some(found);
+    }
+    letter
+}
+
+/// `Pattern::plain`: each run of elements that are one plain letter, whatever their accent, longest first; a run with
+/// the same letters as one before it, or as `required` (which is checked first), is left out.
+fn plain_runs(elements: &Elements, required: &[u8]) -> Vec<PlainRun> {
+    let mut runs: Vec<PlainRun> = Vec::new();
+    let mut letters = Vec::new();
+    for index in 0..=elements.list.len() {
+        if let Some(letter) = elements.list.get(index).and_then(|element| plain_letter_of_element(elements, element)) {
+            letters.push(letter);
+            continue;
+        }
+        if letters.is_empty() || letters == required || runs.iter().any(|run| run.letters == letters) {
+            letters.clear();
+            continue;
+        }
+        // Longest first; a run as long as one before it after that one.
+        let at = runs.partition_point(|run| run.letters.len() >= letters.len());
+        let length = letters.len();
+        runs.insert(at, PlainRun { letters: std::mem::take(&mut letters), elements: index - length..index });
+    }
+    runs
+}
+
+/// What the value's bytes tell of the plain runs (requiredIn after the text without alternatives).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlainIn {
+    Missing,
+    Found,
+    /// The value has more than ASCII, and a run was not in it as written: its units tell (`has_plain_units`).
+    InUnits,
+}
+
+/// Whether the value has the plain runs: a run with letters that also find accented units is only in an ASCII value
+/// as written; in another, it may be written with those units.
+pub(crate) fn plain_in_bytes(pattern: &Pattern, value: &[u8]) -> PlainIn {
+    for run in &pattern.plain {
+        if !has_required(value, &run.letters) {
+            return if value.is_ascii() { PlainIn::Missing } else { PlainIn::InUnits };
+        }
+    }
+    PlainIn::Found
+}
+
+/// Whether the folded units have every plain run: units that the run's elements find, one each, next to each other.
+pub(crate) fn has_plain_units(pattern: &Pattern, folded: &[i32]) -> bool {
+    let elements = &pattern.elements;
+    pattern.plain.iter().all(|run| {
+        folded.windows(run.elements.len()).any(|units| {
+            units.iter().zip(&elements.list[run.elements.clone()]).all(|(&unit, element)| {
+                elements
+                    .alternatives_of(element)
+                    .is_some_and(|encoded| each_alternative(encoded).any(|items| items == [unit]))
+            })
+        })
+    })
 }

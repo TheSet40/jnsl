@@ -440,5 +440,43 @@
       {"literal":"=x","text":"x","marks":[["x","plain"]]},
       {"literal":"=x","text":"","marks":[]}
     ]
+  },
+  {
+    "name": "values the plain runs must not rule out: a run written with accents, decomposed, in another column, or with a comparison",
+    "columns": [{"key":"a"}, {"key":"b"}],
+    "rows": [
+      ["Åkeri AB",null],
+      ["Åkeri",null],
+      ["AKERI",null],
+      ["äkeri",null],
+      ["keri",null],
+      ["ak eri",null],
+      [null,"Göteborg"],
+      ["x","GÖTEBORG"],
+      ["goteborg","x"],
+      ["Oslo","x"],
+      ["x","Øslo"],
+      ["order vikt pall","kund zz"],
+      ["order vikt pall kund zz",null],
+      ["v1.8.2","1.10"],
+      ["1.9","v1.9.0"]
+    ],
+    "checks": [
+      {"query":"akeri","matches":[0,1,2,3]},
+      {"query":"åkeri","matches":[0,1,2,3,4]},
+      {"query":"goteborg","matches":[6,7,8]},
+      {"query":"b:göteborg","matches":[6,7]},
+      {"query":"oslo","matches":[9,10]},
+      {"query":"order*vikt*zz","matches":[12]},
+      {"query":"pall & kund & zz","matches":[11,12]},
+      {"query":"b >= v1.9.0","matches":[13,14]},
+      {"query":"a <= v1.8.2","matches":[6,13]},
+      {"query":"akeri","scores":[[0,0,0.8662500000000001],[1,0,0.9],[2,0,1],[3,0,0.9]]},
+      {"query":"goteborg","scores":[[6,1,0.9],[7,1,0.9],[8,0,1]]},
+      {"query":"akeri","type":"notEquals","matches":[0,4,5,6,7,8,9,10,11,12,13,14]},
+      {"query":"goteborg","type":"contains","matches":[6,7,8]},
+      {"query":"b >= v1.9.0","column":"b","text":"1.10","marks":[["1.10","written"]]},
+      {"query":"akeri","column":"a","text":"Åkeri och Åkeri","marks":[["Åkeri","written"],[" och ","plain"],["Åkeri","written"]]}
+    ]
   }
 ]
