@@ -154,6 +154,9 @@ static row *rows = NULL;
 static size_t row_count = 0;
 static size_t row_capacity = 0;
 
+/* How the group's queries rank: the defaults, or what a "W" line says. */
+static jnsl_search_options options = JNSL_SEARCH_DEFAULT_OPTIONS;
+
 static void add_column(char **fields) {
   const string key = string_of(fields[1]);
   const string name = string_of(fields[2]);
@@ -283,8 +286,8 @@ static void answer(char **fields, size_t field_count) {
   if (matching || scoring) {
     const string text = string_of(fields[literal ? 3 : 2]);
     jnsl_search_query *query = compiled(literal
-      ? jnsl_search_compile_literal(text.bytes, text.length, columns, column_count, search_type_of(fields[2]))
-      : jnsl_search_compile(text.bytes, text.length, columns, column_count));
+      ? jnsl_search_compile_literal_with_options(text.bytes, text.length, columns, column_count, search_type_of(fields[2]), &options)
+      : jnsl_search_compile_with_options(text.bytes, text.length, columns, column_count, &options));
     if (matching) {
       answer_matches(query);
     } else {
@@ -383,6 +386,9 @@ int main(int argc, char **argv) {
       forget_all();
       column_count = 0;
       row_count = 0;
+      options.loose_weight = JNSL_SEARCH_LOOSE_WEIGHT;
+    } else if (strcmp(fields[0], "W") == 0 && field_count >= 2 && strlen(fields[1]) == 16) {
+      options.loose_weight = double_of(fields[1]);
     } else if (strcmp(fields[0], "C") == 0 && field_count >= 5) {
       add_column(fields);
     } else if (strcmp(fields[0], "R") == 0 && field_count >= 2) {

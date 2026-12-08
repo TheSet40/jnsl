@@ -26,6 +26,17 @@
 #define JNSL_SEARCH_RELEASE free
 #endif
 
+/*
+ * The bytes that are asked of the allocator at a time (what is smaller shares a chunk), and the bytes a call that
+ * reads a row or a text has on the stack to begin with, so that most calls allocate nothing (a fixed amount: what
+ * a long query or value needs beyond it is allocated). The allocation test makes both next to nothing, so that
+ * everything is allocated on its own.
+ */
+#ifndef JNSL_SEARCH_CHUNK
+#define JNSL_SEARCH_CHUNK 4096
+#define JNSL_SEARCH_CALL_ROOM 16384
+#endif
+
 /* --------------------------------------------------------------------------------------------------------------------
  * Memory: everything a query, a highlight or one call allocates, freed together. */
 
@@ -39,23 +50,53 @@ typedef union block {
 
 typedef struct memory {
   block *blocks;
+  /* Room that is not used yet: in the newest chunk, or what the call began with. */
+  char *room;
+  size_t room_left;
   /* Memory ran out: what was built with it is incomplete and its answer must not be used. */
   bool failed;
 } memory;
 
+static const memory NO_MEMORY = { NULL, NULL, 0, false };
+
+/* The room a call has on its stack to begin with. */
+#define CALL_ROOM_BLOCKS ((JNSL_SEARCH_CALL_ROOM + sizeof(block) - 1) / sizeof(block))
+
+/* Memory that begins with the given room, which is not freed with it. */
+static memory memory_in(block *room, size_t block_count) {
+  memory owner = NO_MEMORY;
+  owner.room = (char *)room;
+  owner.room_left = block_count * sizeof(block);
+  return owner;
+}
+
 /* Room for `count` items (possibly none), or NULL when memory has run out. */
 static void *memory_allocate(memory *owner, size_t count, size_t item_size) {
-  if (owner->failed || count > (SIZE_MAX - sizeof(block)) / item_size) {
+  if (owner->failed || count > (SIZE_MAX - 2 * sizeof(block)) / item_size) {
     owner->failed = true;
     return NULL;
   }
-  block *allocated = (block *)JNSL_SEARCH_ALLOCATE(sizeof(block) + count * item_size);
+  /* Whole blocks, and at least one: what is handed out is aligned, and never NULL. */
+  const size_t size = (count * item_size / sizeof(block) + 1) * sizeof(block);
+  if (size <= owner->room_left) {
+    void *items = owner->room;
+    owner->room += size;
+    owner->room_left -= size;
+    return items;
+  }
+  const bool shared = size < JNSL_SEARCH_CHUNK;
+  const size_t chunk = shared ? JNSL_SEARCH_CHUNK : size;
+  block *allocated = (block *)JNSL_SEARCH_ALLOCATE(sizeof(block) + chunk);
   if (allocated == NULL) {
     owner->failed = true;
     return NULL;
   }
   allocated->next = owner->blocks;
   owner->blocks = allocated;
+  if (shared) {
+    owner->room = (char *)(allocated + 1) + size;
+    owner->room_left = chunk - size;
+  }
   return allocated + 1;
 }
 
@@ -173,6 +214,10 @@ static int32_t fold(int32_t code_point) {
 }
 
 static bool is_whitespace(int32_t code_point) {
+  /* The table's ASCII entries, without looking them up: most units are ASCII. */
+  if (code_point < 0x80) {
+    return code_point == 0x20 || (code_point >= 0x09 && code_point <= 0x0d);
+  }
   for (size_t index = 0; index < JNSL_WHITESPACE_COUNT; index++) {
     if (JNSL_WHITESPACE[index] == code_point) {
       return true;
@@ -249,21 +294,33 @@ static size_t utf8_sequence(const unsigned char *bytes, size_t byte_count, size_
 /*
  * A byte string as units. A byte that is not part of a well-formed UTF-8 sequence is U+FFFD. A combining mark
  * (U+0300-U+036F) composes with the unit before it when the two have a composed form, so "o" + U+0308 is the
- * one unit o-umlaut.
+ * one unit o-umlaut. Where each unit starts is kept only when asked for (`with_offsets`): matching does not need it.
  */
-static text decode(memory *owner, const char *string, size_t byte_count) {
+static text decode(memory *owner, const char *string, size_t byte_count, bool with_offsets) {
   const unsigned char *bytes = (const unsigned char *)string;
-  /* No text has more units than bytes. */
-  int32_t *raw = memory_allocate(owner, byte_count, sizeof(int32_t));
-  int32_t *folded = memory_allocate(owner, byte_count, sizeof(int32_t));
-  size_t *offsets = memory_allocate(owner, byte_count + 1, sizeof(size_t));
-  if (raw == NULL || folded == NULL || offsets == NULL) {
+  /* No text has more units than bytes. The units as written, then the units folded. */
+  int32_t *raw = memory_allocate(owner, byte_count, 2 * sizeof(int32_t));
+  size_t *offsets = with_offsets ? memory_allocate(owner, byte_count + 1, sizeof(size_t)) : NULL;
+  if (raw == NULL || (with_offsets && offsets == NULL)) {
     return EMPTY;
   }
+  int32_t *folded = raw + byte_count;
   size_t length = 0;
   size_t index = 0;
   while (index < byte_count) {
     const size_t start = index;
+    if (bytes[index] < 0x80) {
+      /* Most text: one byte, nothing to compose, and the fold is the other case. */
+      const int32_t ascii = bytes[index];
+      raw[length] = ascii;
+      folded[length] = ascii >= 0x41 && ascii <= 0x5a ? ascii + 0x20 : ascii;
+      if (offsets != NULL) {
+        offsets[length] = start;
+      }
+      length++;
+      index++;
+      continue;
+    }
     int32_t code_point = REPLACEMENT;
     const size_t sequence = utf8_sequence(bytes, byte_count, index, &code_point);
     index += sequence == 0 ? 1 : sequence;
@@ -271,16 +328,19 @@ static text decode(memory *owner, const char *string, size_t byte_count) {
       const int32_t composed = compose(raw[length - 1], code_point);
       if (composed >= 0) {
         raw[length - 1] = composed;
+        folded[length - 1] = fold(composed);
         continue;
       }
     }
     raw[length] = code_point;
-    offsets[length] = start;
+    folded[length] = fold(code_point);
+    if (offsets != NULL) {
+      offsets[length] = start;
+    }
     length++;
   }
-  offsets[length] = byte_count;
-  for (size_t unit = 0; unit < length; unit++) {
-    folded[unit] = fold(raw[unit]);
+  if (offsets != NULL) {
+    offsets[length] = byte_count;
   }
   text decoded = { raw, folded, offsets, length };
   return decoded;
@@ -337,6 +397,8 @@ typedef struct element {
   /* KIND_NOT_AFTER: what must not match anywhere from here on. */
   const struct element *excluded;
   size_t excluded_count;
+  /* KIND_NOT_AFTER: whether a search for what is excluded remembers where it failed (remembers_failures). */
+  bool excluded_remembers;
   /* The piece this element begins, or NONE. */
   size_t piece;
 } element;
@@ -400,6 +462,20 @@ typedef struct pattern {
   comparison comparison;
   /* A value matches when the elements do not (the literal notEquals). */
   bool inverted;
+  /*
+   * The elements with every written character standing only for itself, whatever its case: no accent
+   * alternatives, no optional or implied spacing. A match of these is a direct match.
+   */
+  const element *strict;
+  size_t strict_count;
+  /*
+   * ASCII text, folded, that every value the elements match must contain: the longest run of written characters
+   * that have no alternatives. A value without it is not searched further. Empty when there is none.
+   */
+  const char *required;
+  size_t required_length;
+  /* Whether a search remembers where it failed (remembers_failures). */
+  bool remembers;
 } pattern;
 
 /* A term matches when any of its patterns matches one of its columns, or, `negated`, when none does. */
@@ -450,6 +526,7 @@ static element element_of(element_kind kind) {
   created.own[1] = 0;
   created.excluded = NULL;
   created.excluded_count = 0;
+  created.excluded_remembers = false;
   created.piece = NONE;
   return created;
 }
@@ -487,12 +564,21 @@ static bool is_upper(int32_t code_point) {
 
 /*
  * Adds written text as elements: camel case counts as words ("orderVikt" is "order Vikt"), any whitespace is
- * optional whitespace, and every character finds its accent alternatives.
+ * optional whitespace, and every character finds its accent alternatives. `strict`: every character as it is
+ * written, only its case is free.
  */
-static void literal_elements(memory *owner, span written, element_list *elements) {
+static void literal_elements(memory *owner, span written, bool strict, element_list *elements) {
   bool spaced = false;
   for (size_t index = 0; index < written.length; index++) {
     const int32_t code_point = written.items[index];
+    if (strict) {
+      element itself = element_of(KIND_CHAR);
+      itself.own[0] = 1;
+      itself.own[1] = fold(code_point);
+      itself.alternative_count = 1;
+      push_element(owner, elements, itself);
+      continue;
+    }
     if (is_whitespace(code_point)) {
       if (!spaced) {
         push_element(owner, elements, element_of(KIND_SPACES));
@@ -518,21 +604,66 @@ typedef struct places {
 
 static const places NO_PLACES = { NULL, NULL };
 
-static bool matches_from(const element *elements, size_t count, const text *value, size_t position, places scratch);
+/* The most places a search remembers failures in: beyond it, it searches without remembering. */
+#define MOST_REMEMBERED ((size_t)1 << 22)
+
+/* As many elements that can cover more or less of a value make remembering failures worth it. */
+#define MOST_VARYING 6
+
+/*
+ * Whether a search for the elements remembers where it failed: when they have a wildcard, or enough elements that
+ * can cover more or less (optional whitespace, a character with alternatives of different lengths) for the same
+ * places to be reached in many ways.
+ */
+static bool remembers_failures(const element *elements, size_t count) {
+  size_t varying = 0;
+  for (size_t index = 0; index < count; index++) {
+    const element *current = &elements[index];
+    if (current->kind == KIND_LAZY || current->kind == KIND_GREEDY) {
+      return true;
+    }
+    bool varies = current->kind == KIND_SPACES;
+    if (current->kind == KIND_CHAR && current->alternatives != NULL) {
+      const int32_t *items = current->alternatives;
+      const int32_t first_length = items[0];
+      for (size_t alternative = 0; alternative < current->alternative_count; alternative++) {
+        if (items[0] != first_length) {
+          varies = true;
+        }
+        items += 1 + (size_t)items[0];
+      }
+    }
+    if (varies) {
+      varying++;
+      if (varying >= MOST_VARYING) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+static bool matches_from(const element *elements, size_t count, const text *value, size_t position, places scratch, unsigned char *failed);
 
 /*
  * The end of the match of the elements that starts at `start`, or NONE. `own` is the matcher's memory for these
- * elements, `for_excluded` that for the elements of their exclusions.
+ * elements, `for_excluded` that for the elements of their exclusions, and `excluded_failed` (or NULL) has, for each
+ * element that is an exclusion, where the search for what it excludes has failed. `failed` (or NULL) is where this search of
+ * the value has failed: a place per element and position. An element that could not be matched from a position
+ * cannot be matched from it later either, however the search got there, so it is not tried again. That changes no
+ * answer; without it, wildcards make a search try the same places over and over.
  *
  * The elements are matched one after another. Each remembers what it tries next: when a later element fails, the one
  * before it tries its next possibility (the next alternative; less whitespace; more, or less, of a wildcard), and
  * when it has none left, the one before that does. So the first complete possibility in that order is found.
  * There is no recursion: how long a query is does not limit what can be searched.
  */
-static size_t run(const element *elements, size_t count, const text *value, size_t start, places own, places for_excluded) {
+static size_t run(const element *elements, size_t count, const text *value, size_t start, places own, places for_excluded, unsigned char *const *excluded_failed, unsigned char *failed) {
   size_t *positions = own.positions;
   size_t *tried = own.tried;
+  const int32_t *folded = value->folded;
   const size_t length = value->length;
+  const size_t width = length + 1;
   size_t index = 0;
   bool entering = true;
   positions[0] = start;
@@ -543,7 +674,9 @@ static size_t run(const element *elements, size_t count, const text *value, size
     const element *current = &elements[index];
     const size_t position = positions[index];
     size_t end = NONE;
-    if (current->kind == KIND_CHAR) {
+    if (entering && failed != NULL && failed[index * width + position] != 0) {
+      /* Known to fail from here. */
+    } else if (current->kind == KIND_CHAR) {
       /* tried: the next alternative. */
       size_t alternative = entering ? 0 : tried[index];
       const int32_t *items = current->alternatives != NULL ? current->alternatives : current->own;
@@ -555,7 +688,7 @@ static size_t run(const element *elements, size_t count, const text *value, size
         size_t at = position;
         bool matched = true;
         for (size_t item = 1; item <= item_count; item++) {
-          if (at >= length || (items[item] == ANY_WHITESPACE ? !is_whitespace(value->folded[at]) : value->folded[at] != items[item])) {
+          if (at >= length || (items[item] == ANY_WHITESPACE ? !is_whitespace(folded[at]) : folded[at] != items[item])) {
             matched = false;
             break;
           }
@@ -572,7 +705,7 @@ static size_t run(const element *elements, size_t count, const text *value, size
       /* tried: one more than the end to try next, from the most whitespace down to none. */
       if (entering) {
         size_t most = position;
-        while (most < length && is_whitespace(value->folded[most])) {
+        while (most < length && is_whitespace(folded[most])) {
           most++;
         }
         tried[index] = most + 1;
@@ -602,7 +735,8 @@ static size_t run(const element *elements, size_t count, const text *value, size
     } else if (entering) {
       /* One possibility each, covering nothing. */
       if (current->kind == KIND_NOT_AFTER) {
-        end = matches_from(current->excluded, current->excluded_count, value, position, for_excluded) ? NONE : position;
+        unsigned char *remembered = excluded_failed != NULL ? excluded_failed[index] : NULL;
+        end = matches_from(current->excluded, current->excluded_count, value, position, for_excluded, remembered) ? NONE : position;
       } else if (current->kind == KIND_START) {
         end = position == 0 ? position : NONE;
       } else {
@@ -613,60 +747,191 @@ static size_t run(const element *elements, size_t count, const text *value, size
       index++;
       positions[index] = end;
       entering = true;
-    } else if (index == 0) {
-      return NONE;
     } else {
+      if (failed != NULL) {
+        failed[index * width + position] = 1;
+      }
+      if (index == 0) {
+        return NONE;
+      }
       index--;
       entering = false;
     }
   }
 }
 
-/* Whether the elements, which have no exclusions of their own, match at some position from `position` on. */
-static bool matches_from(const element *elements, size_t count, const text *value, size_t position, places scratch) {
+/*
+ * Whether the elements, which have no exclusions of their own, match at some position from `position` on. `failed`
+ * (or NULL) is where the search for them has failed in this value. (The reference begins it anew for every position
+ * asked about; what failed stays failed, so here it is kept for the whole search of the value.)
+ */
+static bool matches_from(const element *elements, size_t count, const text *value, size_t position, places scratch, unsigned char *failed) {
   for (size_t at = position; at <= value->length; at++) {
-    if (run(elements, count, value, at, scratch, NO_PLACES) != NONE) {
+    if (run(elements, count, value, at, scratch, NO_PLACES, NULL, failed) != NONE) {
       return true;
     }
   }
   return false;
 }
 
-/* The matcher's memory for a pattern: for its elements, and for those of its exclusions. */
+/* No written character has more alternatives than this; one that had would only make every start be tried. */
+#define MOST_FIRST_UNITS 8
+
+/*
+ * A search of one value for a list of elements, with the memory it needs, which is allocated when the first start
+ * is tried (so a value in which no match can begin costs nothing) and used for every start after it. The reference
+ * allocates in find; here one search serves every find of the same elements in the same value: what failed stays
+ * failed.
+ */
 typedef struct matcher {
-  places pattern;
+  memory *owner;
+  const element *elements;
+  size_t count;
+  size_t longest_exclusion;
+  bool remembers;
+  const text *value;
+  /* The units a match can begin with: a position with another unit need not be tried. */
+  int32_t first[MOST_FIRST_UNITS];
+  size_t first_count;
+  /* A match can begin with anything, or with nothing. */
+  bool begins_anywhere;
+  /* run's memory, once it is allocated (`ready`). */
+  bool ready;
+  places own;
   places excluded;
+  unsigned char *failed;
+  /* For each element that is an exclusion whose search remembers: where that search has failed. NULL without any. */
+  unsigned char **excluded_failed;
 } matcher;
 
 /*
- * The matcher's memory for the pattern, to use for every start that is tried in a value; false when memory has
- * run out. (The reference allocates it in find; here the caller does, so that finding again does not allocate again.)
+ * The units a match of the elements can begin with (firstUnits in the reference); `begins_anywhere` when it can
+ * begin with anything, or with nothing.
  */
-static bool new_matcher(memory *owner, const pattern *matched, matcher *created) {
-  const size_t count = matched->element_count + 1;
-  const size_t excluded_count = matched->longest_exclusion + 1;
-  size_t *all = memory_allocate(owner, 2 * count + 2 * excluded_count, sizeof(size_t));
+static void first_units(matcher *search) {
+  for (size_t index = 0; index < MOST_FIRST_UNITS; index++) {
+    search->first[index] = 0;
+  }
+  search->first_count = 0;
+  search->begins_anywhere = true;
+  if (search->count == 0 || search->elements[0].kind != KIND_CHAR || search->elements[0].alternative_count > MOST_FIRST_UNITS) {
+    return;
+  }
+  const element *beginning = &search->elements[0];
+  const int32_t *items = beginning->alternatives != NULL ? beginning->alternatives : beginning->own;
+  for (size_t alternative = 0; alternative < beginning->alternative_count; alternative++) {
+    if (items[0] == 0 || items[1] == ANY_WHITESPACE) {
+      return;
+    }
+    search->first[alternative] = items[1];
+    items += 1 + (size_t)items[0];
+  }
+  search->first_count = beginning->alternative_count;
+  search->begins_anywhere = false;
+}
+
+static matcher matcher_of(memory *owner, const element *elements, size_t count, size_t longest_exclusion, bool remembers, const text *value) {
+  matcher search;
+  search.owner = owner;
+  search.elements = elements;
+  search.count = count;
+  search.longest_exclusion = longest_exclusion;
+  search.remembers = remembers;
+  search.value = value;
+  search.ready = false;
+  search.own = NO_PLACES;
+  search.excluded = NO_PLACES;
+  search.failed = NULL;
+  search.excluded_failed = NULL;
+  first_units(&search);
+  return search;
+}
+
+/* Whether a match can begin at `start`, by its first units. */
+static bool can_begin(const matcher *search, size_t start) {
+  if (search->begins_anywhere) {
+    return true;
+  }
+  if (start >= search->value->length) {
+    return false;
+  }
+  const int32_t unit = search->value->folded[start];
+  for (size_t index = 0; index < search->first_count; index++) {
+    if (search->first[index] == unit) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/* Room to remember failures in for `count` elements in a value of `width` positions; NULL when that is too much, or memory has run out. */
+static unsigned char *new_failures(memory *owner, size_t count, size_t width) {
+  if (count == 0 || width > MOST_REMEMBERED / count) {
+    return NULL;
+  }
+  unsigned char *failed = memory_allocate(owner, count * width, sizeof(unsigned char));
+  if (failed != NULL) {
+    memset(failed, 0, count * width);
+  }
+  return failed;
+}
+
+/* Allocates the search's memory, if it is not there yet; false when memory has run out. */
+static bool prepare(matcher *search) {
+  if (search->ready) {
+    return true;
+  }
+  const size_t count = search->count + 1;
+  const size_t excluded_count = search->longest_exclusion + 1;
+  size_t *all = memory_allocate(search->owner, 2 * count + 2 * excluded_count, sizeof(size_t));
   if (all == NULL) {
     return false;
   }
-  created->pattern.positions = all;
-  created->pattern.tried = all + count;
-  created->excluded.positions = all + 2 * count;
-  created->excluded.tried = all + 2 * count + excluded_count;
+  search->own.positions = all;
+  search->own.tried = all + count;
+  search->excluded.positions = all + 2 * count;
+  search->excluded.tried = all + 2 * count + excluded_count;
+  /* Where the search has failed (failures in the reference): a place per element and position. */
+  const size_t width = search->value->length + 1;
+  if (search->remembers) {
+    search->failed = new_failures(search->owner, search->count, width);
+  }
+  for (size_t index = 0; index < search->count; index++) {
+    const element *current = &search->elements[index];
+    if (!current->excluded_remembers) {
+      continue;
+    }
+    if (search->excluded_failed == NULL) {
+      search->excluded_failed = memory_allocate(search->owner, search->count, sizeof(unsigned char *));
+      for (size_t each = 0; search->excluded_failed != NULL && each < search->count; each++) {
+        search->excluded_failed[each] = NULL;
+      }
+    }
+    if (search->excluded_failed != NULL) {
+      search->excluded_failed[index] = new_failures(search->owner, current->excluded_count, width);
+    }
+  }
+  if (search->owner->failed) {
+    return false;
+  }
+  search->ready = true;
   return true;
 }
 
 /*
- * The end of the pattern's match that starts at `start`, or NONE. `bounds` (or NULL) gets where each piece starts
- * and, last, where the match ends.
+ * The end of the match that starts at `start`, or NONE. `bounds` (or NULL) gets where each piece starts and, last,
+ * where the match ends.
  */
-static size_t match_at(const pattern *matched, const text *value, size_t start, const matcher *scratch, size_t *bounds) {
-  const size_t end = run(matched->elements, matched->element_count, value, start, scratch->pattern, scratch->excluded);
+static size_t match_at(matcher *search, size_t start, size_t *bounds) {
+  if (!prepare(search)) {
+    return NONE;
+  }
+  const size_t end = run(search->elements, search->count, search->value, start, search->own, search->excluded, search->excluded_failed, search->failed);
   if (end != NONE && bounds != NULL) {
     size_t piece = 0;
-    for (size_t index = 0; index < matched->element_count; index++) {
-      if (matched->elements[index].piece != NONE) {
-        bounds[piece] = scratch->pattern.positions[index];
+    for (size_t index = 0; index < search->count; index++) {
+      if (search->elements[index].piece != NONE) {
+        bounds[piece] = search->own.positions[index];
         piece++;
       }
     }
@@ -675,15 +940,91 @@ static size_t match_at(const pattern *matched, const text *value, size_t start, 
   return end;
 }
 
-/* Where the first match of the pattern at or after `from` starts, with its end; NONE without one. */
-static size_t find(const pattern *searched, const text *value, size_t from, const matcher *scratch, size_t *end) {
-  for (size_t start = from; start <= value->length; start++) {
-    *end = match_at(searched, value, start, scratch, NULL);
+/* Where the first match at or after `from` starts, with its end; NONE without one. */
+static size_t find(matcher *search, size_t from, size_t *end) {
+  for (size_t start = from; start <= search->value->length; start++) {
+    if (!can_begin(search, start)) {
+      continue;
+    }
+    *end = match_at(search, start, NULL);
     if (*end != NONE) {
       return start;
     }
+    if (search->owner->failed) {
+      break;
+    }
   }
   return NONE;
+}
+
+/*
+ * Whether the value has the text every match needs (the pattern's `required`): checked on the value's bytes,
+ * before it is decoded, so most values that cannot match cost one scan. An ASCII character is only ever its own
+ * unit or that of its other case, so the units a match needs are in the value as these bytes, next to each other.
+ */
+static bool has_required(const char *bytes, size_t length, const char *required, size_t required_length) {
+  if (required_length == 0) {
+    return true;
+  }
+  if (length < required_length) {
+    return false;
+  }
+  const char first = required[0];
+  const char other_case = first >= 'a' && first <= 'z' ? (char)(first - 0x20) : first;
+  const size_t last = length - required_length;
+  for (size_t start = 0; start <= last; start++) {
+    if (bytes[start] != first && bytes[start] != other_case) {
+      continue;
+    }
+    size_t same = 1;
+    while (same < required_length) {
+      const char byte = bytes[start + same];
+      const char folded = byte >= 'A' && byte <= 'Z' ? (char)(byte + 0x20) : byte;
+      if (folded != required[same]) {
+        break;
+      }
+      same++;
+    }
+    if (same == required_length) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/*
+ * The longest run of elements that are one ASCII character without alternatives, as text; `length` gets its
+ * length.
+ */
+static const char *required_text(memory *owner, const element *elements, size_t count, size_t *length) {
+  size_t longest_start = 0;
+  size_t longest = 0;
+  size_t current = 0;
+  for (size_t index = 0; index < count; index++) {
+    const element *written = &elements[index];
+    if (written->kind == KIND_CHAR && written->alternatives == NULL && written->alternative_count == 1 && written->own[1] >= 0 && written->own[1] < 0x80) {
+      current++;
+      if (current > longest) {
+        longest = current;
+        longest_start = index + 1 - current;
+      }
+    } else {
+      current = 0;
+    }
+  }
+  *length = 0;
+  if (longest == 0) {
+    return NULL;
+  }
+  char *required = memory_allocate(owner, longest, sizeof(char));
+  if (required == NULL) {
+    return NULL;
+  }
+  for (size_t index = 0; index < longest; index++) {
+    required[index] = (char)elements[longest_start + index].own[1];
+  }
+  *length = longest;
+  return required;
 }
 
 /* --------------------------------------------------------------------------------------------------------------------
@@ -1308,13 +1649,20 @@ static pattern pattern_of(search_type type, column_list columns) {
   created.comparison.operand.items = NULL;
   created.comparison.operand.length = 0;
   created.inverted = false;
+  created.strict = NULL;
+  created.strict_count = 0;
+  created.required = NULL;
+  created.required_length = 0;
+  created.remembers = false;
   return created;
 }
 
-/* A pattern as it is put together, piece by piece. */
+/* A pattern as it is put together, piece by piece:
+ * its elements as the search matches them, and as a direct match has them. */
 typedef struct pattern_builder {
   memory *owner;
   element_list elements;
+  element_list strict;
   flag_list wildcards;
   unit_list text;
 } pattern_builder;
@@ -1327,15 +1675,21 @@ static void add_piece(pattern_builder *builder, size_t first, bool wildcard) {
   }
 }
 
+/* Adds an element that is the same in the pattern and in its strict form. */
+static void push_same(pattern_builder *builder, element same) {
+  push_element(builder->owner, &builder->elements, same);
+  push_element(builder->owner, &builder->strict, same);
+}
+
 static void add_piece_of(pattern_builder *builder, element only, bool wildcard) {
   const size_t first = builder->elements.length;
-  push_element(builder->owner, &builder->elements, only);
+  push_same(builder, only);
   add_piece(builder, first, wildcard);
 }
 
 static void add_written(pattern_builder *builder, span written) {
   const size_t first = builder->elements.length;
-  literal_elements(builder->owner, written, &builder->elements);
+  literal_elements(builder->owner, written, false, &builder->elements);
   if (builder->elements.length == first) {
     /* A piece without text still counts: it matches nothing, at its place. */
     element nothing = element_of(KIND_CHAR);
@@ -1344,6 +1698,7 @@ static void add_written(pattern_builder *builder, span written) {
     push_element(builder->owner, &builder->elements, nothing);
   }
   add_piece(builder, first, false);
+  literal_elements(builder->owner, written, true, &builder->strict);
   for (size_t index = 0; index < written.length; index++) {
     push_unit(builder->owner, &builder->text, fold(written.items[index]));
   }
@@ -1360,7 +1715,7 @@ static size_t marker_from(span marked, size_t start) {
 
 /* A term's text (code points and markers) as a pattern in `columns`. */
 static pattern build_pattern(memory *owner, span marked, bool starts_with, bool ends_with, column_list columns) {
-  pattern_builder builder = { owner, { NULL, 0, 0 }, { NULL, 0, 0 }, { NULL, 0, 0 } };
+  pattern_builder builder = { owner, { NULL, 0, 0 }, { NULL, 0, 0 }, { NULL, 0, 0 }, { NULL, 0, 0 } };
   size_t longest_exclusion = 0;
   /* The text between the markers: what stands before the first marker, then one part after each marker. */
   const size_t first_marker = marker_from(marked, 0);
@@ -1369,8 +1724,8 @@ static pattern build_pattern(memory *owner, span marked, bool starts_with, bool 
   /* An exclusion with nothing before it holds at the end of any value, so it is read from the value's start. */
   if (starts_with) {
     const size_t first = builder.elements.length;
-    push_element(owner, &builder.elements, element_of(KIND_START));
-    push_element(owner, &builder.elements, element_of(KIND_SPACES));
+    push_same(&builder, element_of(KIND_START));
+    push_same(&builder, element_of(KIND_SPACES));
     add_piece(&builder, first, false);
   } else if (has_marker && marked.items[first_marker] == MARK_NOT_AFTER && first_marker == 0) {
     add_piece_of(&builder, element_of(KIND_START), false);
@@ -1385,10 +1740,11 @@ static pattern build_pattern(memory *owner, span marked, bool starts_with, bool 
       const span excluded = trim_units(part);
       if (excluded.length > 0) {
         element_list excluded_elements = { NULL, 0, 0 };
-        literal_elements(owner, excluded, &excluded_elements);
+        literal_elements(owner, excluded, false, &excluded_elements);
         element not_after = element_of(KIND_NOT_AFTER);
         not_after.excluded = excluded_elements.items;
         not_after.excluded_count = excluded_elements.length;
+        not_after.excluded_remembers = remembers_failures(excluded_elements.items, excluded_elements.length);
         add_piece_of(&builder, not_after, false);
         if (excluded_elements.length > longest_exclusion) {
           longest_exclusion = excluded_elements.length;
@@ -1402,8 +1758,8 @@ static pattern build_pattern(memory *owner, span marked, bool starts_with, bool 
   }
   if (ends_with) {
     const size_t first = builder.elements.length;
-    push_element(owner, &builder.elements, element_of(KIND_SPACES));
-    push_element(owner, &builder.elements, element_of(KIND_END));
+    push_same(&builder, element_of(KIND_SPACES));
+    push_same(&builder, element_of(KIND_END));
     add_piece(&builder, first, false);
   }
 
@@ -1415,6 +1771,10 @@ static pattern build_pattern(memory *owner, span marked, bool starts_with, bool 
   built.piece_count = builder.wildcards.length;
   built.text.items = builder.text.items;
   built.text.length = builder.text.length;
+  built.strict = builder.strict.items;
+  built.strict_count = builder.strict.length;
+  built.required = required_text(owner, built.elements, built.element_count, &built.required_length);
+  built.remembers = remembers_failures(built.elements, built.element_count);
   return built;
 }
 
@@ -1459,12 +1819,17 @@ typedef struct comparison_term {
 
 /* `name < value`, with or without a colon after the name, the name starting at `from`: the shortest name that fits. */
 static bool comparison_from(span body, size_t from, comparison_term *found) {
+  /* Where the whitespace at or after the name's end stops: found once per run of whitespace, not once per name. */
+  size_t after_space = 0;
   for (size_t name_end = from + 1; name_end <= body.length; name_end++) {
     const int32_t last = body.items[name_end - 1];
     if (last == 0x3c || last == 0x3e || last == 0x3a) {
       return false;
     }
-    size_t at = skip_whitespace(body, name_end);
+    if (name_end >= after_space) {
+      after_space = skip_whitespace(body, name_end);
+    }
+    size_t at = after_space;
     if (at < body.length && body.items[at] == 0x3a) {
       at = skip_whitespace(body, at + 1);
     }
@@ -1700,6 +2065,8 @@ struct jnsl_search_query {
   size_t column_count;
   /* Nothing but whitespace and "|". */
   bool blank;
+  /* See jnsl_search_options. */
+  double loose_weight;
 };
 
 static const parsed_column *parse_columns(memory *owner, const jnsl_search_column *columns, size_t column_count) {
@@ -1709,8 +2076,8 @@ static const parsed_column *parse_columns(memory *owner, const jnsl_search_colum
   }
   for (size_t index = 0; index < column_count; index++) {
     const jnsl_search_column *column = &columns[index];
-    const text key = decode(owner, column->key, column->key_length);
-    const text name = decode(owner, column->name, column->name == NULL ? 0 : column->name_length);
+    const text key = decode(owner, column->key, column->key_length, false);
+    const text name = decode(owner, column->name, column->name == NULL ? 0 : column->name_length, false);
     parsed[index].key = normalize_name(owner, raw_of(&key));
     parsed[index].name = normalize_name(owner, raw_of(&name));
     parsed[index].written_key = copy_items(owner, column->key, column->key_length, sizeof(char));
@@ -1722,7 +2089,7 @@ static const parsed_column *parse_columns(memory *owner, const jnsl_search_colum
 }
 
 /* A query for these columns, still without parts; NULL when memory has run out. */
-static jnsl_search_query *new_query(memory *owner, const jnsl_search_column *columns, size_t column_count) {
+static jnsl_search_query *new_query(memory *owner, const jnsl_search_column *columns, size_t column_count, const jnsl_search_options *options) {
   jnsl_search_query *query = memory_allocate(owner, 1, sizeof(jnsl_search_query));
   const parsed_column *parsed = parse_columns(owner, columns, column_count);
   if (query == NULL || parsed == NULL) {
@@ -1733,6 +2100,7 @@ static jnsl_search_query *new_query(memory *owner, const jnsl_search_column *col
   query->columns = parsed;
   query->column_count = column_count;
   query->blank = true;
+  query->loose_weight = options == NULL ? JNSL_SEARCH_LOOSE_WEIGHT : options->loose_weight;
   return query;
 }
 
@@ -1747,9 +2115,13 @@ static jnsl_search_query *finished_query(memory *owner, jnsl_search_query *query
 }
 
 jnsl_search_query *jnsl_search_compile(const char *query_text, size_t length, const jnsl_search_column *columns, size_t column_count) {
-  memory owner = { NULL, false };
-  jnsl_search_query *query = new_query(&owner, columns, column_count);
-  const text decoded = decode(&owner, query_text, length);
+  return jnsl_search_compile_with_options(query_text, length, columns, column_count, NULL);
+}
+
+jnsl_search_query *jnsl_search_compile_with_options(const char *query_text, size_t length, const jnsl_search_column *columns, size_t column_count, const jnsl_search_options *options) {
+  memory owner = NO_MEMORY;
+  jnsl_search_query *query = new_query(&owner, columns, column_count, options);
+  const text decoded = decode(&owner, query_text, length, false);
   const span units = raw_of(&decoded);
   const size_t range_count = split_parts(units, NULL, 0);
   range *ranges = memory_allocate(&owner, range_count, sizeof(range));
@@ -1804,13 +2176,17 @@ static search_type literal_search_type(jnsl_search_type type) {
 }
 
 jnsl_search_query *jnsl_search_compile_literal(const char *query_text, size_t length, const jnsl_search_column *columns, size_t column_count, jnsl_search_type type) {
+  return jnsl_search_compile_literal_with_options(query_text, length, columns, column_count, type, NULL);
+}
+
+jnsl_search_query *jnsl_search_compile_literal_with_options(const char *query_text, size_t length, const jnsl_search_column *columns, size_t column_count, jnsl_search_type type, const jnsl_search_options *options) {
   /* The five types are all there is: a number that is none of them is refused, as the other versions refuse it. */
   if ((int)type < (int)JNSL_SEARCH_CONTAINS || (int)type > (int)JNSL_SEARCH_ENDS_WITH) {
     return NULL;
   }
-  memory owner = { NULL, false };
-  jnsl_search_query *query = new_query(&owner, columns, column_count);
-  const text decoded = decode(&owner, query_text, length);
+  memory owner = NO_MEMORY;
+  jnsl_search_query *query = new_query(&owner, columns, column_count, options);
+  const text decoded = decode(&owner, query_text, length, false);
   const span units = raw_of(&decoded);
   const size_t range_count = split_parts(units, NULL, 0);
   range *ranges = memory_allocate(&owner, range_count, sizeof(range));
@@ -1826,12 +2202,16 @@ jnsl_search_query *jnsl_search_compile_literal(const char *query_text, size_t le
   for (size_t index = 0; index < range_count; index++) {
     const span written = slice(units, ranges[index].start, ranges[index].end);
     element_list elements = { NULL, 0, 0 };
+    element_list strict = { NULL, 0, 0 };
     if (from_start) {
       push_element(&owner, &elements, element_of(KIND_START));
+      push_element(&owner, &strict, element_of(KIND_START));
     }
-    literal_elements(&owner, written, &elements);
+    literal_elements(&owner, written, false, &elements);
+    literal_elements(&owner, written, true, &strict);
     if (to_end) {
       push_element(&owner, &elements, element_of(KIND_END));
+      push_element(&owner, &strict, element_of(KIND_END));
     }
     if (elements.length > 0) {
       elements.items[0].piece = 0;
@@ -1843,6 +2223,13 @@ jnsl_search_query *jnsl_search_compile_literal(const char *query_text, size_t le
     plain.piece_count = 1;
     plain.text = fold_all(&owner, written);
     plain.inverted = searched == TYPE_NOT_EQUALS;
+    plain.strict = strict.items;
+    plain.strict_count = strict.length;
+    /* A value without the text matches a notEquals pattern, so nothing can be required of it. */
+    if (!plain.inverted) {
+      plain.required = required_text(&owner, plain.elements, plain.element_count, &plain.required_length);
+    }
+    plain.remembers = remembers_failures(plain.elements, plain.element_count);
     terms[index].patterns[0] = plain;
     terms[index].pattern_count = 1;
     terms[index].negated = false;
@@ -1864,8 +2251,8 @@ void jnsl_search_query_free(jnsl_search_query *query) {
 }
 
 size_t jnsl_search_split_query(const char *query, size_t length, jnsl_search_range *parts, size_t capacity) {
-  memory owner = { NULL, false };
-  const text decoded = decode(&owner, query, length);
+  memory owner = NO_MEMORY;
+  const text decoded = decode(&owner, query, length, true);
   size_t count = 0;
   if (!owner.failed) {
     count = split_parts(raw_of(&decoded), parts, capacity);
@@ -1895,8 +2282,8 @@ typedef struct row {
   cell *cells;
 } row;
 
-static row row_of(const jnsl_search_value *values, size_t value_count) {
-  row created = { { NULL, false }, values, value_count, NULL };
+static row row_of(memory owner, const jnsl_search_value *values, size_t value_count) {
+  row created = { owner, values, value_count, NULL };
   created.cells = memory_allocate(&created.memory, value_count, sizeof(cell));
   for (size_t index = 0; created.cells != NULL && index < value_count; index++) {
     created.cells[index].decoded = false;
@@ -1915,7 +2302,7 @@ static const text *text_at(row *searched, size_t index) {
     found->decoded = true;
     found->missing = value->text == NULL;
     if (!found->missing) {
-      found->value = decode(&searched->memory, value->text, value->length);
+      found->value = decode(&searched->memory, value->text, value->length, false);
     }
   }
   return found->missing ? NULL : &found->value;
@@ -1933,20 +2320,29 @@ static bool searches_column(const pattern *searching, const jnsl_search_query *q
   return column >= query->column_count || !query->columns[column].named_only;
 }
 
-/* Whether the pattern matches the value. A missing value (NULL) is tested by a comparison only, as empty. */
-static bool test_pattern(memory *owner, const pattern *tested, const text *value) {
+/*
+ * Whether the pattern matches the row's value at `column`. A missing value is tested by a comparison only, as
+ * empty. A value without the text the pattern requires is not decoded.
+ */
+static bool test_pattern(const pattern *tested, row *searched, size_t column) {
   if (tested->compares) {
-    return holds(owner, &tested->comparison, value == NULL ? &EMPTY : value);
+    const text *value = text_at(searched, column);
+    return holds(&searched->memory, &tested->comparison, value == NULL ? &EMPTY : value);
   }
+  if (column >= searched->value_count) {
+    return false;
+  }
+  const jnsl_search_value *written = &searched->values[column];
+  if (written->text == NULL || !has_required(written->text, written->length, tested->required, tested->required_length)) {
+    return false;
+  }
+  const text *value = text_at(searched, column);
   if (value == NULL) {
     return false;
   }
-  matcher scratch;
-  if (!new_matcher(owner, tested, &scratch)) {
-    return false;
-  }
+  matcher search = matcher_of(&searched->memory, tested->elements, tested->element_count, tested->longest_exclusion, tested->remembers, value);
   size_t end = NONE;
-  return (find(tested, value, 0, &scratch, &end) != NONE) != tested->inverted;
+  return (find(&search, 0, &end) != NONE) != tested->inverted;
 }
 
 /*
@@ -1958,7 +2354,7 @@ static bool term_matches(const term *tested, const jnsl_search_query *query, row
   for (size_t index = 0; index < tested->pattern_count; index++) {
     const pattern *current = &tested->patterns[index];
     for (size_t column = 0; column < count; column++) {
-      if (searches_column(current, query, column) && test_pattern(&searched->memory, current, text_at(searched, column))) {
+      if (searches_column(current, query, column) && test_pattern(current, searched, column)) {
         return !tested->negated;
       }
     }
@@ -1970,7 +2366,8 @@ bool jnsl_search_matches(const jnsl_search_query *query, const jnsl_search_value
   if (query->part_count == 0) {
     return true;
   }
-  row searched = row_of(values, value_count);
+  block room[CALL_ROOM_BLOCKS];
+  row searched = row_of(memory_in(room, CALL_ROOM_BLOCKS), values, value_count);
   bool matched = false;
   for (size_t index = 0; index < query->part_count && !matched; index++) {
     const part *current = &query->parts[index];
@@ -1991,9 +2388,13 @@ typedef struct score {
   double similarity;
 } score;
 
-/* How alike the value and what the pattern found in it are: 1 for the value itself, less the less of it matched. */
-static double similarity_of(memory *owner, const pattern *matching, const text *value) {
-  if (matching->compares || matching->type == TYPE_EQUALS) {
+/*
+ * How alike the value and what the pattern found in it are: 1 for the value itself, less the less of it matched and
+ * the further in the match is. A match of exactly what was written (a direct match) counts in full; one found only
+ * through an optional accent or spacing is multiplied by `loose_weight`.
+ */
+static double similarity_of(memory *owner, const pattern *matching, const text *value, double loose_weight) {
+  if (matching->compares) {
     return 1.0;
   }
   const double length = (double)value->length;
@@ -2002,45 +2403,50 @@ static double similarity_of(memory *owner, const pattern *matching, const text *
     const double share = (double)matching->text.length / length;
     ratio = share < 1.0 ? share : 1.0;
   }
-  if (matching->type == TYPE_STARTS_WITH) {
-    return 0.95 + ratio * 0.05;
-  }
-  if (matching->type == TYPE_ENDS_WITH) {
-    return 0.85 + ratio * 0.15;
-  }
-  if (matching->type == TYPE_REGEX) {
-    return 0.5 + ratio * 0.5;
-  }
   if (matching->type == TYPE_NOT_EQUALS) {
     return ratio;
   }
-  if (same_units(folded_of(value), matching->text)) {
-    return 1.0;
+  matcher strict = matcher_of(owner, matching->strict, matching->strict_count, matching->longest_exclusion, matching->remembers, value);
+  size_t direct_end = NONE;
+  const size_t direct_start = find(&strict, 0, &direct_end);
+  double similarity = 1.0;
+  if (matching->type == TYPE_STARTS_WITH) {
+    similarity = 0.95 + ratio * 0.05;
+  } else if (matching->type == TYPE_ENDS_WITH) {
+    similarity = 0.85 + ratio * 0.15;
+  } else if (matching->type == TYPE_REGEX) {
+    similarity = 0.5 + ratio * 0.5;
+  } else if (matching->type == TYPE_CONTAINS && !same_units(folded_of(value), matching->text)) {
+    /*
+     * The direct match when there is one; else the first match that covers something. A match of nothing (every
+     * written character was optional) ranks lowest.
+     */
+    size_t start = direct_start;
+    size_t end = direct_end;
+    if (start == NONE || end == start) {
+      matcher loose = matcher_of(owner, matching->elements, matching->element_count, matching->longest_exclusion, matching->remembers, value);
+      start = find(&loose, 0, &end);
+      while (start != NONE && end == start) {
+        start = find(&loose, start + 1, &end);
+      }
+    }
+    if (start == NONE) {
+      similarity = 0.3;
+    } else {
+      const double matched = (double)(end - start) / length;
+      if (start == 0) {
+        similarity = 0.9 + matched * 0.1;
+      } else if (value->raw[start - 1] == 0x20) {
+        similarity = 0.8 + matched * 0.2;
+      } else {
+        const double base = 0.7 + matched * 0.3;
+        const double penalty = ((double)start / length) * 0.5;
+        const double lowered = base * (1.0 - penalty);
+        similarity = lowered > 0.3 ? lowered : 0.3;
+      }
+    }
   }
-  /* The first match that covers something; a match of nothing (every written character was optional) ranks lowest. */
-  matcher scratch;
-  if (!new_matcher(owner, matching, &scratch)) {
-    return 0.0;
-  }
-  size_t end = NONE;
-  size_t start = find(matching, value, 0, &scratch, &end);
-  while (start != NONE && end == start) {
-    start = find(matching, value, start + 1, &scratch, &end);
-  }
-  if (start == NONE) {
-    return 0.3;
-  }
-  const double matched = (double)(end - start) / length;
-  if (start == 0) {
-    return 0.9 + matched * 0.1;
-  }
-  if (value->raw[start - 1] == 0x20) {
-    return 0.8 + matched * 0.2;
-  }
-  const double base = 0.7 + matched * 0.3;
-  const double penalty = ((double)start / length) * 0.5;
-  const double lowered = base * (1.0 - penalty);
-  return lowered > 0.3 ? lowered : 0.3;
+  return direct_start != NONE ? similarity : similarity * loose_weight;
 }
 
 static bool score_term(const term *scored, const jnsl_search_query *query, row *searched, score *found) {
@@ -2059,10 +2465,10 @@ static bool score_term(const term *scored, const jnsl_search_query *query, row *
       if (!searches_column(current, query, column)) {
         continue;
       }
-      const text *value = text_at(searched, column);
-      if (test_pattern(&searched->memory, current, value)) {
+      if (test_pattern(current, searched, column)) {
+        const text *value = text_at(searched, column);
         found->column = column;
-        found->similarity = similarity_of(&searched->memory, current, value == NULL ? &EMPTY : value) * query->columns[column].weight;
+        found->similarity = similarity_of(&searched->memory, current, value == NULL ? &EMPTY : value, query->loose_weight) * query->columns[column].weight;
         return true;
       }
     }
@@ -2079,7 +2485,8 @@ bool jnsl_search_score(const jnsl_search_query *query, const jnsl_search_value *
     *similarity = 1.0;
     return true;
   }
-  row searched = row_of(values, value_count);
+  block room[CALL_ROOM_BLOCKS];
+  row searched = row_of(memory_in(room, CALL_ROOM_BLOCKS), values, value_count);
   bool has_best = false;
   score best = { 0, 0.0 };
   for (size_t index = 0; index < query->part_count; index++) {
@@ -2142,8 +2549,12 @@ static const element *copy_elements(memory *owner, const element *elements, size
   return copies;
 }
 
+/* A copy of what marking needs of a pattern: everything but its strict form, which only ranking reads. */
 static pattern copy_pattern(memory *owner, const pattern *copied) {
   pattern copy = *copied;
+  copy.strict = NULL;
+  copy.strict_count = 0;
+  copy.required = copy_items(owner, copied->required, copied->required_length, sizeof(char));
   copy.elements = copy_elements(owner, copied->elements, copied->element_count);
   copy.wildcards = copy_items(owner, copied->wildcards, copied->piece_count, sizeof(bool));
   copy.text = copy_units(owner, copied->text);
@@ -2195,7 +2606,7 @@ struct jnsl_search_highlight *jnsl_search_highlight(const jnsl_search_query *que
       capacity += query->parts[index].terms[marking].pattern_count;
     }
   }
-  memory owner = { NULL, false };
+  memory owner = NO_MEMORY;
   struct jnsl_search_highlight *marked = new_highlight(&owner, capacity);
   if (marked == NULL) {
     return finished_highlight(&owner, NULL);
@@ -2230,8 +2641,8 @@ struct jnsl_search_highlight *jnsl_search_highlight(const jnsl_search_query *que
 }
 
 struct jnsl_search_highlight *jnsl_search_literal_highlight(const char *query, size_t length) {
-  memory owner = { NULL, false };
-  const text decoded = decode(&owner, query, length);
+  memory owner = NO_MEMORY;
+  const text decoded = decode(&owner, query, length, false);
   const span units = raw_of(&decoded);
   const size_t range_count = split_parts(units, NULL, 0);
   range *ranges = memory_allocate(&owner, range_count, sizeof(range));
@@ -2246,16 +2657,19 @@ struct jnsl_search_highlight *jnsl_search_literal_highlight(const char *query, s
       continue;
     }
     element_list elements = { NULL, 0, 0 };
-    literal_elements(&owner, written, &elements);
+    literal_elements(&owner, written, false, &elements);
     if (elements.length > 0) {
       elements.items[0].piece = 0;
     }
+    /* Without the strict form the reference gives it: marking does not read it. */
     pattern plain = pattern_of(TYPE_CONTAINS, EVERY_COLUMN);
     plain.elements = elements.items;
     plain.element_count = elements.length;
     plain.wildcards = NOT_A_WILDCARD;
     plain.piece_count = 1;
     plain.text = fold_all(&owner, written);
+    plain.required = required_text(&owner, plain.elements, plain.element_count, &plain.required_length);
+    plain.remembers = remembers_failures(plain.elements, plain.element_count);
     marked->patterns[marked->pattern_count] = plain;
     marked->pattern_count++;
   }
@@ -2286,12 +2700,18 @@ static void add_mark(mark_list *found, size_t start, size_t end, bool wildcard) 
   found->count++;
 }
 
+/* A pattern of a highlight that the text can match, with its search of the text. */
+typedef struct marking {
+  const pattern *marked;
+  matcher search;
+} marking;
+
 /*
  * A comparison that holds marks the whole value; otherwise every match of the patterns, piece by piece, telling
- * what a wildcard covered from the written text. `matchers` has the matcher's memory for each pattern; `bounds`
- * has room for where every piece of any one of the patterns starts, and for where the match ends.
+ * what a wildcard covered from the written text. `bounds` has room for where every piece of any one of the patterns
+ * starts, and for where the match ends.
  */
-static void find_marks(memory *owner, const struct jnsl_search_highlight *marked, const text *value, const matcher *matchers, size_t *bounds, mark_list *found) {
+static void find_marks(memory *owner, const struct jnsl_search_highlight *marked, const text *value, marking *markings, size_t marking_count, size_t *bounds, mark_list *found) {
   if (!is_empty_text(value)) {
     for (size_t index = 0; index < marked->comparison_count; index++) {
       if (holds(owner, &marked->comparisons[index], value)) {
@@ -2303,16 +2723,17 @@ static void find_marks(memory *owner, const struct jnsl_search_highlight *marked
   }
   const size_t length = value->length;
   size_t from = 0;
-  while (from <= length && marked->pattern_count > 0) {
+  while (from <= length && marking_count > 0) {
     /* The leftmost match; at the same place, the first pattern's. */
     const pattern *matched = NULL;
     size_t end = NONE;
-    for (size_t start = from; start <= length && matched == NULL; start++) {
-      for (size_t index = 0; index < marked->pattern_count && matched == NULL; index++) {
-        const pattern *candidate = &marked->patterns[index];
-        end = match_at(candidate, value, start, &matchers[index], bounds);
-        if (end != NONE) {
-          matched = candidate;
+    for (size_t start = from; start <= length && matched == NULL && !owner->failed; start++) {
+      for (size_t index = 0; index < marking_count && matched == NULL; index++) {
+        if (can_begin(&markings[index].search, start)) {
+          end = match_at(&markings[index].search, start, bounds);
+          if (end != NONE) {
+            matched = markings[index].marked;
+          }
         }
       }
     }
@@ -2332,24 +2753,33 @@ size_t jnsl_search_marks(const struct jnsl_search_highlight *highlight, const ch
   if (highlight == NULL) {
     return 0;
   }
+  block room[CALL_ROOM_BLOCKS];
+  memory owner = memory_in(room, CALL_ROOM_BLOCKS);
+  /* Only the patterns whose required text the text has can match it; without any, the text is not even decoded. */
+  marking *markings = memory_allocate(&owner, highlight->pattern_count, sizeof(marking));
+  size_t marking_count = 0;
   size_t most_pieces = 0;
-  for (size_t index = 0; index < highlight->pattern_count; index++) {
-    if (highlight->patterns[index].piece_count > most_pieces) {
-      most_pieces = highlight->patterns[index].piece_count;
-    }
-  }
-  memory owner = { NULL, false };
-  const text value = decode(&owner, marked_text, length);
-  size_t *bounds = memory_allocate(&owner, most_pieces + 1, sizeof(size_t));
-  matcher *matchers = memory_allocate(&owner, highlight->pattern_count, sizeof(matcher));
-  for (size_t index = 0; matchers != NULL && index < highlight->pattern_count; index++) {
-    if (!new_matcher(&owner, &highlight->patterns[index], &matchers[index])) {
-      break;
+  for (size_t index = 0; markings != NULL && index < highlight->pattern_count; index++) {
+    const pattern *candidate = &highlight->patterns[index];
+    if (has_required(marked_text, length, candidate->required, candidate->required_length)) {
+      markings[marking_count].marked = candidate;
+      marking_count++;
+      if (candidate->piece_count > most_pieces) {
+        most_pieces = candidate->piece_count;
+      }
     }
   }
   mark_list found = { marks, capacity, 0 };
-  if (!owner.failed) {
-    find_marks(&owner, highlight, &value, matchers, bounds, &found);
+  if (!owner.failed && (marking_count > 0 || highlight->comparison_count > 0)) {
+    const text value = decode(&owner, marked_text, length, true);
+    size_t *bounds = memory_allocate(&owner, most_pieces + 1, sizeof(size_t));
+    for (size_t index = 0; index < marking_count; index++) {
+      const pattern *candidate = markings[index].marked;
+      markings[index].search = matcher_of(&owner, candidate->elements, candidate->element_count, candidate->longest_exclusion, candidate->remembers, &value);
+    }
+    if (!owner.failed) {
+      find_marks(&owner, highlight, &value, markings, marking_count, bounds, &found);
+    }
   }
   const bool answered = !owner.failed;
   memory_release(&owner);
@@ -2357,9 +2787,10 @@ size_t jnsl_search_marks(const struct jnsl_search_highlight *highlight, const ch
 }
 
 int jnsl_search_compare_text(const char *a, size_t a_length, const char *b, size_t b_length) {
-  memory owner = { NULL, false };
-  const text decoded_a = decode(&owner, a, a_length);
-  const text decoded_b = decode(&owner, b, b_length);
+  block room[CALL_ROOM_BLOCKS];
+  memory owner = memory_in(room, CALL_ROOM_BLOCKS);
+  const text decoded_a = decode(&owner, a, a_length, false);
+  const text decoded_b = decode(&owner, b, b_length, false);
   const int order = owner.failed ? 0 : compare_units(raw_of(&decoded_a), raw_of(&decoded_b));
   memory_release(&owner);
   return order;

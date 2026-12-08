@@ -144,10 +144,22 @@ check(!$excluded->matches(["a", "b", "x"]) && $excluded->score(["a", "b", "x"]) 
 $score = Query::compile("nord", $arrayColumns)->scoreValues($rows[0]);
 check($score !== null && $score->column === 1 && $score->similarity === (0.7 + (4 / 8) * 0.3) * (1 - (4 / 8) * 0.5), "a match inside a word, in the first matching column");
 check(Query::compile("express", $arrayColumns)->scoreValues($rows[1])?->similarity === 0.8 + (7 / 11) * 0.2, "a match after a space");
-check(Query::compile("goteborg", $arrayColumns)->scoreValues($rows[0])?->similarity === 0.5, "a whole value is 1, times the column's weight");
-check(Query::compile("go", $arrayColumns)->scoreValues($rows[0])?->similarity === (0.9 + (2 / 8) * 0.1) * 0.5, "a match at the start");
+check(Query::compile("göteborg", $arrayColumns)->scoreValues($rows[0])?->similarity === 0.5, "a whole value is 1, times the column's weight");
+check(Query::compile("gö", $arrayColumns)->scoreValues($rows[0])?->similarity === (0.9 + (2 / 8) * 0.1) * 0.5, "a match at the start");
 check(Query::compile("xyz", $arrayColumns)->scoreValues($rows[0]) === null, "a row that does not match has no score");
 check(Query::compile("t < 2026-12-05", $arrayColumns)->score([null, null, null, null, null])?->column === 4, "a comparison matches a missing value, as an empty one");
+
+// A direct match (exactly what was written, whatever the case) and the loose weight of the others.
+$one = [["key" => "a"]];
+check(Query::LOOSE_WEIGHT === 0.9 && Query::compile("a")->looseWeight === 0.9 && Query::compileLiteral("a", SearchType::CONTAINS)->looseWeight === 0.9, "the loose weight is 0.9 unless given");
+check(Query::compile("GOTEBORG", $one)->score(["Goteborg"])?->similarity === 1.0 && Query::compile("goteborg", $one)->score(["Göteborg"])?->similarity === 0.9, "a direct match outranks one found through an optional accent");
+check(Query::compile("postnord", $one)->score(["PostNord"])?->similarity === 1.0 && Query::compile("post nord", $one)->score(["PostNord"])?->similarity === 0.9, "a direct match outranks one found through optional spacing");
+check(Query::compile("go", $one)->score(["Göteborg"])?->similarity === (0.9 + (2 / 8) * 0.1) * 0.9, "the loose weight multiplies what the match is worth");
+check(Query::compile("goteborg", $one, looseWeight: 1.0)->score(["Göteborg"])?->similarity === 1.0 && Query::compile("goteborg", $one, 0.5)->score(["Göteborg"])?->similarity === 0.5, "the loose weight is an option of compiling a query");
+check(Query::compile("goteborg", $one, looseWeight: 0.5)->score(["Goteborg"])?->similarity === 1.0, "the loose weight leaves a direct match alone");
+check(Query::compile("goteborg", [["key" => "a", "weight" => 0.5]], looseWeight: 0.5)->score(["Göteborg"])?->similarity === 0.25, "the column's weight is multiplied in after the loose weight");
+check(Query::compileLiteral("goteborg", SearchType::STARTS_WITH, $one)->score(["Göteborg AB"])?->similarity === (0.95 + (8 / 11) * 0.05) * 0.9 && Query::compileLiteral("goteborg", SearchType::STARTS_WITH, $one, looseWeight: 1.0)->score(["Göteborg AB"])?->similarity === 0.95 + (8 / 11) * 0.05, "plain text has the loose weight too");
+check(Query::compile("goteborg", $one, looseWeight: 0.0)->matches(["Göteborg"]) && Query::compile("a < b", $one, looseWeight: 0.5)->score(["a"])?->similarity === 1.0, "the loose weight changes no match, and no comparison");
 
 // Plain text by a search type.
 $literal = fn (string $query, string $type): array => found(Query::compileLiteral($query, $type, $arrayColumns), $rows);

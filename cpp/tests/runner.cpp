@@ -138,7 +138,7 @@ std::string joined(const std::vector<std::string> &items) {
   return written.empty() ? "=" : written;
 }
 
-std::string answer(const std::vector<std::string> &fields, const std::vector<search::Column> &columns, const std::vector<std::vector<Text>> &rows) {
+std::string answer(const std::vector<std::string> &fields, const std::vector<search::Column> &columns, const std::vector<std::vector<Text>> &rows, const search::Options &options) {
   const std::string &kind = fields.at(0);
   // UTF-16 that is not Unicode cannot be a byte string.
   if (fields.at(1) == "u") {
@@ -147,8 +147,8 @@ std::string answer(const std::vector<std::string> &fields, const std::vector<sea
   const bool literal = kind == "LM" || kind == "LX";
   if (kind == "M" || kind == "LM" || kind == "X" || kind == "LX") {
     const search::Query query = literal
-      ? search::Query::literal(requiredText(fields.at(3)), searchTypeOf(fields.at(2)), columns)
-      : search::Query(requiredText(fields.at(2)), columns);
+      ? search::Query::literal(requiredText(fields.at(3)), searchTypeOf(fields.at(2)), columns, options)
+      : search::Query(requiredText(fields.at(2)), columns, options);
     std::vector<std::string> found;
     for (std::size_t index = 0; index < rows.size(); index++) {
       if (kind == "M" || kind == "LM") {
@@ -187,6 +187,8 @@ std::string answer(const std::vector<std::string> &fields, const std::vector<sea
 std::string answers(std::istream &cases) {
   std::vector<search::Column> columns;
   std::vector<std::vector<Text>> rows;
+  // How the group's queries rank: the defaults, or what a "W" line says.
+  search::Options options;
   std::string output;
   std::string line;
   while (std::getline(cases, line)) {
@@ -202,6 +204,9 @@ std::string answers(std::istream &cases) {
     if (kind == "G") {
       columns.clear();
       rows.clear();
+      options = search::Options();
+    } else if (kind == "W") {
+      options.looseWeight = doubleOf(fields.at(1));
     } else if (kind == "C") {
       columns.push_back({requiredText(fields.at(1)), textOf(fields.at(2)), fields.at(3) == "1", doubleOf(fields.at(4))});
     } else if (kind == "R") {
@@ -211,7 +216,7 @@ std::string answers(std::istream &cases) {
       }
       rows.push_back(row);
     } else {
-      output += answer(fields, columns, rows) + "\n";
+      output += answer(fields, columns, rows, options) + "\n";
     }
   }
   return output;

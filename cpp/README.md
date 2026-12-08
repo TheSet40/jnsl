@@ -59,8 +59,8 @@ Everything is in the namespace `jnsl::search`:
 
 | | |
 |---|---|
-| `Query(query, columns = {})` | a query in the search syntax |
-| `Query::literal(query, type, columns = {})` | a query as plain text: `SearchType::contains`, `equals`, `notEquals`, `startsWith`, `endsWith` |
+| `Query(query, columns = {}, options = {})` | a query in the search syntax |
+| `Query::literal(query, type, columns = {}, options = {})` | a query as plain text: `SearchType::contains`, `equals`, `notEquals`, `startsWith`, `endsWith` |
 | `query.matches(values)` | whether a row matches |
 | `query.score(values)` | the row's `Score` (`column`, `similarity`), or `std::nullopt` when it does not match |
 | `query.highlight(columnKey = std::nullopt)` | the `Highlight`: what the query marks, in any text or in a column's |
@@ -82,6 +82,10 @@ Everything is in the namespace `jnsl::search`:
 - **Views.** `splitQuery` returns views into its argument: keep that string alive. `marks()` gives positions, not views.
 - **Threads.** A `Query` and a `Highlight` are not changed by their `const` member functions, so several threads may
   use the same one at once.
+- **Ranking.** A match of exactly what was written, whatever its case (a direct match), ranks in full; one found
+  only through an optional accent or optional spacing (`goteborg` for Göteborg) is multiplied by the query's loose
+  weight: `Options::looseWeight`, 0.9 unless given. `Query(text, columns, Options{1.0})` ranks such matches as
+  direct ones.
 - **When the core runs out of memory**, compiling a query throws `std::bad_alloc`; the other functions answer as
   the core does then (no match, no score, nothing to mark, no parts).
 

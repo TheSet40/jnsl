@@ -13,7 +13,9 @@ created < 2026-12-05  compare a column: dates, versions, numbers, text
 ^dhl$                 exactly
 ```
 
-Accents, case and spacing are optional: `goteborg` finds Göteborg, `post nord` finds PostNord.
+Accents, case and spacing are optional: `goteborg` finds Göteborg, `post nord` finds PostNord. A value that has the
+text exactly as written (whatever its case) ranks above one found only through them: `goteborg` ranks Goteborg above
+Göteborg, and `göteborg` the other way around. Compile with a loose weight of 1 to rank them the same.
 
 ## The syntax
 
@@ -60,13 +62,14 @@ rows.filter((row) => matches([row.name, row.created]));          // values in th
 
 searchItemsWithScoring(items, "dhl", columns)                     // with the matched column and a similarity
   .sort((a, b) => b.similarity - a.similarity);
+searchItemsWithScoring(items, "dhl", columns, { looseWeight: 1 }); // rank accent and spacing matches as direct ones
 
 findMarks(text, matchHighlight("dhl*oslo", columns, "name"));     // [{ start, end, wildcard }] to mark in a column's text
 ```
 
 ## One answer everywhere
 
-The versions are held together by one suite of about 4 500 checks ([tests/](tests/README.md)): each version's runner
+The versions are held together by one suite of about 5 700 checks ([tests/](tests/README.md)): each version's runner
 answers every check through its public API, and any difference from the expected answer, down to the last bit of a
 similarity or the last byte of a mark, fails.
 
@@ -74,6 +77,8 @@ similarity or the last byte of a mark, fails.
 npm install
 node tests/run-all.mjs               every version (needs php, cmake and a C/C++ compiler, cargo, go)
 node tests/run-all.mjs --available   only the versions whose toolchain is installed
+node tests/every-letter.mjs           every version against the reference on 1.7 million accent and case variants
+node tests/bench.mjs                 how fast each version is (docs/performance.md)
 node tests/run-all.mjs js php        only these
 ```
 

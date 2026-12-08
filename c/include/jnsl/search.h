@@ -76,6 +76,28 @@ typedef struct jnsl_search_mark {
   bool wildcard;
 } jnsl_search_mark;
 
+/*
+ * How a query ranks. Begin with the defaults and change what you want:
+ *
+ *   jnsl_search_options options = JNSL_SEARCH_DEFAULT_OPTIONS;
+ *   options.loose_weight = 1.0;
+ *
+ * (A structure that is all zero bytes is not the defaults: its loose weight is 0.)
+ */
+typedef struct jnsl_search_options {
+  /*
+   * Multiplies the similarity of a match that is not direct: found only through an optional accent, optional
+   * spacing or another alternative of what was written. 1 ranks such matches as direct ones.
+   */
+  double loose_weight;
+} jnsl_search_options;
+
+/* The loose weight of a query that is compiled without options. */
+#define JNSL_SEARCH_LOOSE_WEIGHT 0.9
+
+/* The options of a query that is compiled without them, as an initializer. */
+#define JNSL_SEARCH_DEFAULT_OPTIONS { JNSL_SEARCH_LOOSE_WEIGHT }
+
 /* A compiled query. It keeps nothing of the query text or the columns it was compiled from. */
 typedef struct jnsl_search_query jnsl_search_query;
 
@@ -99,6 +121,10 @@ jnsl_search_query *jnsl_search_compile(const char *query, size_t length, const j
  */
 jnsl_search_query *jnsl_search_compile_literal(const char *query, size_t length, const jnsl_search_column *columns, size_t column_count, jnsl_search_type type);
 
+/* The same two with options; NULL `options` are the defaults. */
+jnsl_search_query *jnsl_search_compile_with_options(const char *query, size_t length, const jnsl_search_column *columns, size_t column_count, const jnsl_search_options *options);
+jnsl_search_query *jnsl_search_compile_literal_with_options(const char *query, size_t length, const jnsl_search_column *columns, size_t column_count, jnsl_search_type type, const jnsl_search_options *options);
+
 /* Frees a compiled query; NULL is allowed. */
 void jnsl_search_query_free(jnsl_search_query *query);
 
@@ -111,7 +137,8 @@ bool jnsl_search_matches(const jnsl_search_query *query, const jnsl_search_value
 
 /*
  * Whether a row matches, with `column` set to the index of the column that matched and `similarity` to how alike
- * the value and what was searched for are (1 for the value itself), times the column's weight: of the first
+ * the value and what was searched for are (1 for the value itself; a match that is not of exactly what was
+ * written, whatever its case, times the query's loose weight), times the column's weight: of the first
  * matching column, the weakest of a part's & terms, the best of the | parts. Only the values of the query's
  * columns rank (an excluded term still looks at every value, as matching does, so a row that has a score also
  * matches). A blank query scores nothing; one without any terms (e.g. "^") every row, as column 0.

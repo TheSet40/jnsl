@@ -20,6 +20,9 @@ final class Core
     private const FIRST_MARK = 0x300;
     private const LAST_MARK = 0x36f;
 
+    private const ASCII_UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    private const ASCII_LOWER = "abcdefghijklmnopqrstuvwxyz";
+
     /** @var array<int, int>|null */
     private static ?array $foldMap = null;
 
@@ -34,6 +37,15 @@ final class Core
 
     /** @var array<int, int[][]>|null */
     private static ?array $accentsMap = null;
+
+    /** @var array<int, int[][]> A character as the only alternative of itself, by its folded code point. */
+    private static array $strictAlternatives = [];
+
+    /** @var array<int, string>|null See plainLetters(). */
+    private static ?array $plainLetters = null;
+
+    /** @var array<string, string>|null See plainMap(). */
+    private static ?array $plainMap = null;
 
     /** @var array<int, int>|null */
     private static ?array $collationMap = null;
@@ -69,6 +81,10 @@ final class Core
 
     private static function isWhitespace(int $codePoint): bool
     {
+        // The table's ASCII entries, without looking them up: most units are ASCII.
+        if ($codePoint < 0x80) {
+            return $codePoint === 0x20 || ($codePoint >= 0x09 && $codePoint <= 0x0d);
+        }
         self::$whitespaceSet ??= array_fill_keys(Tables::WHITESPACE, true);
         return isset(self::$whitespaceSet[$codePoint]);
     }
@@ -120,46 +136,63 @@ final class Core
     /**
      * A string of bytes (UTF-8) as units. Every byte that is not part of a well-formed sequence is U+FFFD. A
      * combining mark (U+0300–U+036F) composes with the unit before it when the two have a composed form, so
-     * "o" + U+0308 is the one unit "ö".
+     * "o" + U+0308 is the one unit "ö". Only marks and the query's parts need to know where a unit is in the
+     * string: without `withOffsets` the text has none.
      */
-    public static function decode(string $text): Text
+    public static function decode(string $text, bool $withOffsets = true): Text
     {
-        $raw = [];
-        $offsets = [];
         $length = strlen($text);
-        $index = 0;
-        while ($index < $length) {
-            $start = $index;
-            $codePoint = self::sequenceAt($text, $index, $length);
+        if ($length === 0) {
+            return new Text([], [], [0]);
+        }
+        // The bytes as numbers (from 1 on), as they are and with ASCII letters in lower case: read natively, so that
+        // an ASCII byte, which is its own unit and folds to its other case, costs no arithmetic here.
+        $bytes = unpack("C*", $text);
+        $lower = unpack("C*", strtr($text, self::ASCII_UPPER, self::ASCII_LOWER));
+        if (max($bytes) < 0x80) {
+            // Most text is ASCII: every byte is a unit and nothing composes.
+            return new Text(array_values($bytes), array_values($lower), $withOffsets ? range(0, $length) : []);
+        }
+        $raw = [];
+        $folded = [];
+        $offsets = [];
+        // Where the next sequence can begin: the bytes before it belong to the sequence that was read last.
+        $next = 1;
+        foreach ($bytes as $place => $byte) {
+            if ($byte < 0x80) {
+                $raw[] = $byte;
+                $folded[] = $lower[$place];
+                if ($withOffsets) {
+                    $offsets[] = $place - 1;
+                }
+                continue;
+            }
+            if ($place < $next) {
+                continue;
+            }
+            $codePoint = self::sequenceAt($text, $place - 1, $length);
             if ($codePoint < 0) {
                 $codePoint = self::REPLACEMENT;
-                $index++;
             } else {
-                $index += $codePoint < 0x80 ? 1 : ($codePoint < 0x800 ? 2 : ($codePoint < 0x10000 ? 3 : 4));
+                $next = $place + ($codePoint < 0x800 ? 2 : ($codePoint < 0x10000 ? 3 : 4));
             }
-            if ($codePoint >= self::FIRST_MARK && $codePoint <= self::LAST_MARK && count($raw) > 0) {
-                $composed = self::compose($raw[count($raw) - 1], $codePoint);
+            $count = count($raw);
+            if ($codePoint >= self::FIRST_MARK && $codePoint <= self::LAST_MARK && $count > 0) {
+                $composed = self::compose($raw[$count - 1], $codePoint);
                 if ($composed >= 0) {
-                    $raw[count($raw) - 1] = $composed;
+                    $raw[$count - 1] = $composed;
+                    $folded[$count - 1] = self::fold($composed);
                     continue;
                 }
             }
             $raw[] = $codePoint;
-            $offsets[] = $start;
+            $folded[] = self::fold($codePoint);
+            if ($withOffsets) {
+                $offsets[] = $place - 1;
+            }
         }
-        $offsets[] = $length;
-        return self::fromUnits($raw, $offsets);
-    }
-
-    /**
-     * @param int[] $raw
-     * @param int[] $offsets
-     */
-    private static function fromUnits(array $raw, array $offsets): Text
-    {
-        $folded = [];
-        for ($index = 0; $index < count($raw); $index++) {
-            $folded[] = self::fold($raw[$index]);
+        if ($withOffsets) {
+            $offsets[] = $length;
         }
         return new Text($raw, $folded, $offsets);
     }
@@ -219,24 +252,34 @@ final class Core
      */
     private static function alternativesOf(int $folded): array
     {
-        if (self::$accentsMap === null) {
-            self::$accentsMap = [];
-            $index = 0;
-            while ($index < count(Tables::ACCENTS)) {
-                $key = Tables::ACCENTS[$index];
-                $count = Tables::ACCENTS[$index + 1];
-                $index += 2;
-                $alternatives = [];
-                for ($alternative = 0; $alternative < $count; $alternative++) {
-                    $length = Tables::ACCENTS[$index];
-                    $alternatives[] = array_slice(Tables::ACCENTS, $index + 1, $length);
-                    $index += 1 + $length;
-                }
-                self::$accentsMap[$key] ??= $alternatives;
-            }
-        }
+        // The table as a map, read once.
+        self::$accentsMap ??= self::accentsTable();
         // Remembered, so that the elements of one character share one list: a long query would mostly be lists.
         return self::$accentsMap[$folded] ??= [[$folded]];
+    }
+
+    /**
+     * The accents table: the alternatives by the folded code point of the written character.
+     *
+     * @return array<int, int[][]>
+     */
+    private static function accentsTable(): array
+    {
+        $accents = [];
+        $index = 0;
+        while ($index < count(Tables::ACCENTS)) {
+            $key = Tables::ACCENTS[$index];
+            $count = Tables::ACCENTS[$index + 1];
+            $index += 2;
+            $alternatives = [];
+            for ($alternative = 0; $alternative < $count; $alternative++) {
+                $length = Tables::ACCENTS[$index];
+                $alternatives[] = array_slice(Tables::ACCENTS, $index + 1, $length);
+                $index += 1 + $length;
+            }
+            $accents[$key] ??= $alternatives;
+        }
+        return $accents;
     }
 
     private static function isLowerOrDigit(int $codePoint): bool
@@ -251,17 +294,26 @@ final class Core
 
     /**
      * Written text as elements: camel case counts as words ("orderVikt" is "order Vikt"), any whitespace is optional
-     * whitespace, and every character finds its accent alternatives.
+     * whitespace, and every character finds its accent alternatives. `strict`: every character only as it is written.
      *
      * @param int[] $written
      * @return Element[]
      */
-    private static function literalElements(array $written): array
+    private static function literalElements(array $written, bool $strict): array
     {
         $elements = [];
         $spaced = false;
         for ($index = 0; $index < count($written); $index++) {
             $codePoint = $written[$index];
+            if ($strict) {
+                // Every character as it is written: only its case is free.
+                $char = new Element(self::KIND_CHAR);
+                $folded = self::fold($codePoint);
+                // Remembered, as in alternativesOf.
+                $char->alternatives = self::$strictAlternatives[$folded] ??= [[$folded]];
+                $elements[] = $char;
+                continue;
+            }
             if (self::isWhitespace($codePoint)) {
                 if (!$spaced) {
                     $elements[] = new Element(self::KIND_SPACES);
@@ -285,16 +337,30 @@ final class Core
      */
     private static function zeros(int $count): array
     {
-        $list = [];
-        for ($index = 0; $index < $count; $index++) {
-            $list[] = 0;
-        }
-        return $list;
+        return array_fill(0, $count, 0);
+    }
+
+    /** The most places a search remembers failures in: beyond it, it searches without remembering. */
+    private const MOST_REMEMBERED = 1 << 22;
+
+    /**
+     * Where a search of one value has failed: a place per element and position, as the bytes of a string. An element
+     * that could not be matched from a position cannot be matched from it later either, however the search got there,
+     * so it is not tried again. This changes no answer; without it, wildcards make a search try the same places over
+     * and over.
+     *
+     * @param Element[] $elements
+     */
+    private static function failures(array $elements, Text $text, bool $remembers): ?string
+    {
+        $places = count($elements) * (count($text->folded) + 1);
+        return $remembers && $places <= self::MOST_REMEMBERED ? str_repeat("\0", $places) : null;
     }
 
     /**
      * The end of the match of `elements` that starts at `start`, or -1. `positions` gets where each element begins and,
      * last, where the match ends; `tried` is the matcher's own memory. Both need a place per element and one more.
+     * `failed` is failures() for this value, or null.
      *
      * The elements are matched one after another. Each remembers what it tries next: when a later element fails, the one
      * before it tries its next possibility (the next alternative; less whitespace; more, or less, of a wildcard), and
@@ -305,10 +371,12 @@ final class Core
      * @param int[] $positions
      * @param int[] $tried
      */
-    private static function run(array $elements, Text $text, int $start, array &$positions, array &$tried): int
+    private static function run(array $elements, Text $text, int $start, array &$positions, array &$tried, ?string &$failed): int
     {
         $count = count($elements);
-        $length = count($text->folded);
+        $folded = $text->folded;
+        $length = count($folded);
+        $width = $length + 1;
         $index = 0;
         $entering = true;
         $positions[0] = $start;
@@ -317,17 +385,20 @@ final class Core
                 return $positions[$count];
             }
             $current = $elements[$index];
+            $kind = $current->kind;
             $position = $positions[$index];
             $end = -1;
-            if ($current->kind === self::KIND_CHAR) {
+            if ($entering && $failed !== null && $failed[$index * $width + $position] === "\1") {
+                // Known to fail from here.
+            } elseif ($kind === self::KIND_CHAR) {
                 // tried: the next alternative.
+                $alternatives = $current->alternatives;
                 $alternative = $entering ? 0 : $tried[$index];
-                while ($alternative < count($current->alternatives) && $end < 0) {
-                    $items = $current->alternatives[$alternative];
+                while ($alternative < count($alternatives) && $end < 0) {
                     $at = $position;
                     $matched = true;
-                    for ($item = 0; $item < count($items); $item++) {
-                        if ($at >= $length || ($items[$item] === self::ANY_WHITESPACE ? !self::isWhitespace($text->folded[$at]) : $text->folded[$at] !== $items[$item])) {
+                    foreach ($alternatives[$alternative] as $item) {
+                        if ($at >= $length || ($item === self::ANY_WHITESPACE ? !self::isWhitespace($folded[$at]) : $folded[$at] !== $item)) {
                             $matched = false;
                             break;
                         }
@@ -339,11 +410,11 @@ final class Core
                     $alternative++;
                 }
                 $tried[$index] = $alternative;
-            } elseif ($current->kind === self::KIND_SPACES) {
+            } elseif ($kind === self::KIND_SPACES) {
                 // tried: the end to try next, from the most whitespace down to none.
                 if ($entering) {
                     $most = $position;
-                    while ($most < $length && self::isWhitespace($text->folded[$most])) {
+                    while ($most < $length && self::isWhitespace($folded[$most])) {
                         $most++;
                     }
                     $tried[$index] = $most;
@@ -352,7 +423,7 @@ final class Core
                     $end = $tried[$index];
                     $tried[$index]--;
                 }
-            } elseif ($current->kind === self::KIND_LAZY) {
+            } elseif ($kind === self::KIND_LAZY) {
                 // tried: the end to try next, from nothing up to the rest of the value.
                 if ($entering) {
                     $tried[$index] = $position;
@@ -361,7 +432,7 @@ final class Core
                     $end = $tried[$index];
                     $tried[$index]++;
                 }
-            } elseif ($current->kind === self::KIND_GREEDY) {
+            } elseif ($kind === self::KIND_GREEDY) {
                 // tried: the end to try next, from the rest of the value down to nothing.
                 if ($entering) {
                     $tried[$index] = $length;
@@ -372,9 +443,9 @@ final class Core
                 }
             } elseif ($entering) {
                 // One possibility each, covering nothing.
-                if ($current->kind === self::KIND_NOT_AFTER) {
+                if ($kind === self::KIND_NOT_AFTER) {
                     $end = self::matchesFrom($current->excluded, $text, $position) ? -1 : $position;
-                } elseif ($current->kind === self::KIND_START) {
+                } elseif ($kind === self::KIND_START) {
                     $end = $position === 0 ? $position : -1;
                 } else {
                     $end = $position === $length ? $position : -1;
@@ -385,6 +456,9 @@ final class Core
                 $positions[$index] = $end;
                 $entering = true;
             } else {
+                if ($failed !== null) {
+                    $failed[$index * $width + $position] = "\1";
+                }
                 $index--;
                 $entering = false;
             }
@@ -401,8 +475,9 @@ final class Core
     {
         $positions = self::zeros(count($elements) + 1);
         $tried = self::zeros(count($elements) + 1);
+        $failed = self::failures($elements, $text, self::remembersFailures($elements));
         for ($at = $position; $at <= count($text->folded); $at++) {
-            if (self::run($elements, $text, $at, $positions, $tried) >= 0) {
+            if (self::run($elements, $text, $at, $positions, $tried, $failed) >= 0) {
                 return true;
             }
         }
@@ -411,15 +486,15 @@ final class Core
 
     /**
      * The pattern's match that starts at `start`: where each piece starts and, last, where the match ends; null without
-     * one. `positions` and `tried` are run's.
+     * one. `positions`, `tried` and `failed` are run's.
      *
      * @param int[] $positions
      * @param int[] $tried
      * @return int[]|null
      */
-    private static function matchAt(Pattern $pattern, Text $text, int $start, array &$positions, array &$tried): ?array
+    private static function matchAt(Pattern $pattern, Text $text, int $start, array &$positions, array &$tried, ?string &$failed): ?array
     {
-        $end = self::run($pattern->elements, $text, $start, $positions, $tried);
+        $end = self::run($pattern->elements, $text, $start, $positions, $tried, $failed);
         if ($end < 0) {
             return null;
         }
@@ -434,21 +509,290 @@ final class Core
     }
 
     /**
-     * The first match of the pattern at or after `from` (see matchAt); null without one.
+     * The units a match of the elements can begin with (as the keys of the list), or null when it can begin with
+     * anything (or with nothing): a position with another unit need not be tried.
      *
-     * @return int[]|null
+     * @param Element[] $elements
+     * @return array<int, true>|null
      */
-    private static function find(Pattern $pattern, Text $text, int $from): ?array
+    private static function firstUnits(array $elements): ?array
     {
-        $positions = self::zeros(count($pattern->elements) + 1);
-        $tried = self::zeros(count($pattern->elements) + 1);
-        for ($start = $from; $start <= count($text->folded); $start++) {
-            $bounds = self::matchAt($pattern, $text, $start, $positions, $tried);
-            if ($bounds !== null) {
-                return $bounds;
+        if (count($elements) === 0 || $elements[0]->kind !== self::KIND_CHAR) {
+            return null;
+        }
+        $units = [];
+        $alternatives = $elements[0]->alternatives;
+        for ($index = 0; $index < count($alternatives); $index++) {
+            if (count($alternatives[$index]) === 0 || $alternatives[$index][0] === self::ANY_WHITESPACE) {
+                return null;
+            }
+            $units[$alternatives[$index][0]] = true;
+        }
+        return $units;
+    }
+
+    /**
+     * Whether a match can begin at `start`, by firstUnits.
+     *
+     * @param array<int, true>|null $first
+     */
+    private static function canBegin(?array $first, Text $text, int $start): bool
+    {
+        if ($first === null) {
+            return true;
+        }
+        return $start < count($text->folded) && isset($first[$text->folded[$start]]);
+    }
+
+    /**
+     * The first match of the elements at or after `from`, as its start and end; null without one.
+     *
+     * @param Element[] $elements
+     * @return array{0: int, 1: int}|null
+     */
+    private static function find(array $elements, Text $text, int $from, bool $remembers): ?array
+    {
+        $first = self::firstUnits($elements);
+        $folded = $text->folded;
+        $length = count($folded);
+        $start = $from;
+        if ($first !== null) {
+            // canBegin, without a call per position.
+            while ($start < $length && !isset($first[$folded[$start]])) {
+                $start++;
+            }
+            if ($start >= $length) {
+                return null;
+            }
+        } elseif ($start > $length) {
+            return null;
+        }
+        $positions = self::zeros(count($elements) + 1);
+        $tried = self::zeros(count($elements) + 1);
+        $failed = self::failures($elements, $text, $remembers);
+        for (; $start <= $length; $start++) {
+            if ($first !== null && ($start === $length || !isset($first[$folded[$start]]))) {
+                continue;
+            }
+            $end = self::run($elements, $text, $start, $positions, $tried, $failed);
+            if ($end >= 0) {
+                return [$start, $end];
             }
         }
         return null;
+    }
+
+    /**
+     * Whether the value has the texts every match of the pattern needs (Pattern::$required and $requiredPlain):
+     * checked on the value as it is, before it is decoded, so most values that cannot match cost a few native scans.
+     *
+     * An ASCII character is only ever its own unit or that of its other case, so the units that a run of characters
+     * without alternatives matches are in the value as these bytes, next to each other. A run with letters that also
+     * find accented units (å, ä and æ for a) is in the value's plain form: there those units are written as the letter.
+     */
+    private static function hasRequired(Pattern $pattern, string $value): bool
+    {
+        if (count($pattern->requiredPlain) === 0) {
+            return true;
+        }
+        // strtr and not stripos(): before PHP 8.2 that one follows the locale.
+        $lower = strtr($value, self::ASCII_UPPER, self::ASCII_LOWER);
+        foreach ($pattern->required as $text) {
+            if (!str_contains($lower, $text)) {
+                return false;
+            }
+        }
+        // The plain form costs more to make, and only differs where the value has more than ASCII.
+        $plain = $lower;
+        foreach ($pattern->requiredPlain as $text) {
+            if (!str_contains($plain, $text)) {
+                if ($plain !== $lower || ltrim($value, "\x00..\x7f") === "") {
+                    return false;
+                }
+                $plain = strtr($value, self::plainMap());
+                if (!str_contains($plain, $text)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /**
+     * The units that the element of an ASCII character also finds, each as that character: å, ä and æ as "a".
+     *
+     * @return array<int, string>
+     */
+    private static function plainLetters(): array
+    {
+        if (self::$plainLetters === null) {
+            self::$plainLetters = [];
+            foreach (self::accentsTable() as $key => $alternatives) {
+                $units = [];
+                foreach ($alternatives as $alternative) {
+                    if (count($alternative) === 1 && $alternative[0] >= 0) {
+                        $units[] = $alternative[0];
+                    }
+                }
+                if ($key >= 0x80 || count($units) !== count($alternatives)) {
+                    continue;
+                }
+                foreach ($units as $unit) {
+                    if ($unit >= 0x80) {
+                        self::$plainLetters[$unit] ??= chr($key);
+                    }
+                }
+            }
+        }
+        return self::$plainLetters;
+    }
+
+    /**
+     * What a value's plain form (hasRequired) replaces: an upper case ASCII letter by its lower case, and every way the bytes of a value can give
+     * a unit of plainLetters (the unit, a code point that folds to it, or a base and the marks that compose to one
+     * of these) by its letter. A sequence too many only lets a value through that is then searched in vain.
+     *
+     * @return array<string, string>
+     */
+    private static function plainMap(): array
+    {
+        if (self::$plainMap === null) {
+            $map = [];
+            for ($index = 0; $index < strlen(self::ASCII_UPPER); $index++) {
+                $map[self::ASCII_UPPER[$index]] = self::ASCII_LOWER[$index];
+            }
+            $decompositions = [];
+            for ($index = 0; $index < count(Tables::COMPOSE); $index += 3) {
+                $decompositions[Tables::COMPOSE[$index + 2]][] = [Tables::COMPOSE[$index], Tables::COMPOSE[$index + 1]];
+            }
+            $letters = self::plainLetters();
+            foreach ($letters as $unit => $letter) {
+                foreach (self::writtenForms($unit, $decompositions) as $form) {
+                    $map[$form] = $letter;
+                }
+            }
+            for ($index = 0; $index < count(Tables::FOLD); $index += 2) {
+                if (isset($letters[Tables::FOLD[$index + 1]])) {
+                    foreach (self::writtenForms(Tables::FOLD[$index], $decompositions) as $form) {
+                        $map[$form] = $letters[Tables::FOLD[$index + 1]];
+                    }
+                }
+            }
+            self::$plainMap = $map;
+        }
+        return self::$plainMap;
+    }
+
+    /**
+     * The byte sequences that decode to the code point: itself, and each base it composes from, followed by the mark.
+     *
+     * @param array<int, array<int, array{0: int, 1: int}>> $decompositions By composed code point: base and mark.
+     * @return string[]
+     */
+    private static function writtenForms(int $codePoint, array $decompositions): array
+    {
+        $forms = [self::encode($codePoint)];
+        foreach ($decompositions[$codePoint] ?? [] as [$base, $mark]) {
+            foreach (self::writtenForms($base, $decompositions) as $form) {
+                $forms[] = $form . self::encode($mark);
+            }
+        }
+        return $forms;
+    }
+
+    /** The code point as UTF-8. */
+    private static function encode(int $codePoint): string
+    {
+        if ($codePoint < 0x80) {
+            return chr($codePoint);
+        }
+        if ($codePoint < 0x800) {
+            return chr(0xc0 | ($codePoint >> 6)) . chr(0x80 | ($codePoint & 0x3f));
+        }
+        if ($codePoint < 0x10000) {
+            return chr(0xe0 | ($codePoint >> 12)) . chr(0x80 | (($codePoint >> 6) & 0x3f)) . chr(0x80 | ($codePoint & 0x3f));
+        }
+        return chr(0xf0 | ($codePoint >> 18)) . chr(0x80 | (($codePoint >> 12) & 0x3f)) . chr(0x80 | (($codePoint >> 6) & 0x3f)) . chr(0x80 | ($codePoint & 0x3f));
+    }
+
+    /**
+     * The texts every value the elements match has, longest first: each run of elements that are one ASCII character
+     * without alternatives or, `plain`, one character whatever its accent (these are in the value's plain form).
+     * The reference requires only the longest run of characters without alternatives; here reading a value costs
+     * more, and most letters would end a run (a, e, i, o, u, s and c have alternatives).
+     *
+     * @param Element[] $elements
+     * @return string[]
+     */
+    private static function requiredTexts(array $elements, bool $plain): array
+    {
+        $letters = self::plainLetters();
+        $texts = [];
+        $current = "";
+        for ($index = 0; $index <= count($elements); $index++) {
+            $letter = null;
+            if ($index < count($elements) && $elements[$index]->kind === self::KIND_CHAR && ($plain || count($elements[$index]->alternatives) === 1)) {
+                foreach ($elements[$index]->alternatives as $place => $alternative) {
+                    $unit = count($alternative) === 1 ? $alternative[0] : -1;
+                    $found = $unit < 0 ? null : ($unit < 0x80 ? chr($unit) : ($letters[$unit] ?? null));
+                    if ($found === null || ($place > 0 && $found !== $letter)) {
+                        $letter = null;
+                        break;
+                    }
+                    $letter = $found;
+                }
+            }
+            if ($letter !== null) {
+                $current .= $letter;
+            } elseif ($current !== "") {
+                $texts[$current] = strlen($current);
+                $current = "";
+            }
+        }
+        arsort($texts);
+        return array_map(strval(...), array_keys($texts));
+    }
+
+    /** Elements that may cover different lengths from which a search remembers failures, even without a wildcard. */
+    private const MOST_VARYING = 6;
+
+    /**
+     * Whether a search of the elements remembers where it failed: with a wildcard, or with so many elements that
+     * can cover different lengths (optional whitespace, alternatives of different lengths) that it would otherwise
+     * try the same places over and over.
+     *
+     * @param Element[] $elements
+     */
+    private static function remembersFailures(array $elements): bool
+    {
+        $varying = 0;
+        for ($index = 0; $index < count($elements); $index++) {
+            $current = $elements[$index];
+            if ($current->kind === self::KIND_LAZY || $current->kind === self::KIND_GREEDY) {
+                return true;
+            }
+            $varies = $current->kind === self::KIND_SPACES;
+            if ($current->kind === self::KIND_CHAR) {
+                foreach ($current->alternatives as $alternative) {
+                    if (count($alternative) !== count($current->alternatives[0])) {
+                        $varies = true;
+                    }
+                }
+            }
+            if ($varies) {
+                $varying++;
+                if ($varying >= self::MOST_VARYING) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static function setRequired(Pattern $pattern): void
+    {
+        $pattern->required = self::requiredTexts($pattern->elements, false);
+        $pattern->requiredPlain = self::requiredTexts($pattern->elements, true);
     }
 
     // -----------------------------------------------------------------------------------------------------------------
@@ -1061,14 +1405,20 @@ final class Core
     }
 
     /**
+     * A piece: its elements as the search matches them, and as a direct match has them.
+     *
      * @param Element[] $elements
+     * @param Element[] $strict
      */
-    private static function addPiece(Pattern $pattern, array $elements, bool $wildcard): void
+    private static function addPiece(Pattern $pattern, array $elements, array $strict, bool $wildcard): void
     {
         $elements[0]->piece = count($pattern->wildcards);
         $pattern->wildcards[] = $wildcard;
         for ($index = 0; $index < count($elements); $index++) {
             $pattern->elements[] = $elements[$index];
+        }
+        for ($index = 0; $index < count($strict); $index++) {
+            $pattern->strict[] = $strict[$index];
         }
     }
 
@@ -1077,8 +1427,8 @@ final class Core
      */
     private static function addWritten(Pattern $pattern, array $written): void
     {
-        $elements = self::literalElements($written);
-        self::addPiece($pattern, count($elements) > 0 ? $elements : self::emptyPiece(), false);
+        $elements = self::literalElements($written, false);
+        self::addPiece($pattern, count($elements) > 0 ? $elements : self::emptyPiece(), self::literalElements($written, true), false);
         for ($index = 0; $index < count($written); $index++) {
             $pattern->text[] = self::fold($written[$index]);
         }
@@ -1108,9 +1458,9 @@ final class Core
 
         // An exclusion with nothing before it holds at the end of any value, so it is read from the value's start.
         if ($startsWith) {
-            self::addPiece($pattern, [new Element(self::KIND_START), new Element(self::KIND_SPACES)], false);
+            self::addPiece($pattern, [new Element(self::KIND_START), new Element(self::KIND_SPACES)], [new Element(self::KIND_START), new Element(self::KIND_SPACES)], false);
         } elseif (count($markers) > 0 && $markers[0] === self::MARK_NOT_AFTER && count($parts[0]) === 0) {
-            self::addPiece($pattern, [new Element(self::KIND_START)], false);
+            self::addPiece($pattern, [new Element(self::KIND_START)], [new Element(self::KIND_START)], false);
         }
         self::addWritten($pattern, $parts[0]);
         for ($index = 0; $index < count($markers); $index++) {
@@ -1119,18 +1469,23 @@ final class Core
                 $excluded = self::trimUnits($parts[$index + 1]);
                 if (count($excluded) > 0) {
                     $notAfter = new Element(self::KIND_NOT_AFTER);
-                    $notAfter->excluded = self::literalElements($excluded);
-                    self::addPiece($pattern, [$notAfter], false);
+                    $notAfter->excluded = self::literalElements($excluded, false);
+                    $strict = new Element(self::KIND_NOT_AFTER);
+                    $strict->excluded = $notAfter->excluded;
+                    self::addPiece($pattern, [$notAfter], [$strict], false);
                 }
             } else {
-                self::addPiece($pattern, [new Element($markers[$index] === self::MARK_GREEDY ? self::KIND_GREEDY : self::KIND_LAZY)], true);
+                $kind = $markers[$index] === self::MARK_GREEDY ? self::KIND_GREEDY : self::KIND_LAZY;
+                self::addPiece($pattern, [new Element($kind)], [new Element($kind)], true);
                 self::addWritten($pattern, $parts[$index + 1]);
             }
         }
         if ($endsWith) {
-            self::addPiece($pattern, [new Element(self::KIND_SPACES), new Element(self::KIND_END)], false);
+            self::addPiece($pattern, [new Element(self::KIND_SPACES), new Element(self::KIND_END)], [new Element(self::KIND_SPACES), new Element(self::KIND_END)], false);
         }
         $pattern->searchType = self::termSearchType(count($markers) > 0, $startsWith, $endsWith);
+        self::setRequired($pattern);
+        $pattern->remembers = self::remembersFailures($pattern->elements);
         return $pattern;
     }
 
@@ -1165,12 +1520,17 @@ final class Core
      */
     private static function comparisonFrom(array $body, int $from): ?ComparisonTerm
     {
+        // Where the whitespace at or after the name's end stops: found once per run of whitespace, not once per name.
+        $afterSpace = -1;
         for ($nameEnd = $from + 1; $nameEnd <= count($body); $nameEnd++) {
             $last = $body[$nameEnd - 1];
             if ($last === 0x3c || $last === 0x3e || $last === 0x3a) {
                 return null;
             }
-            $at = self::skipWhitespace($body, $nameEnd);
+            if ($nameEnd >= $afterSpace) {
+                $afterSpace = self::skipWhitespace($body, $nameEnd);
+            }
+            $at = $afterSpace;
             if ($at < count($body) && $body[$at] === 0x3a) {
                 $at = self::skipWhitespace($body, $at + 1);
             }
@@ -1431,9 +1791,9 @@ final class Core
      *
      * @param Column[] $columns
      */
-    public static function compile(string $query, array $columns): Query
+    public static function compile(string $query, array $columns, float $looseWeight): Query
     {
-        $units = self::decode($query)->raw;
+        $units = self::decode($query, false)->raw;
         $parsedColumns = self::parseColumns($columns);
         $ranges = self::splitParts($units);
         $parts = [];
@@ -1450,7 +1810,7 @@ final class Core
                 $parts[] = $terms;
             }
         }
-        return new Query($parts, $parsedColumns, self::columnKeys($columns), count($ranges) === 0);
+        return new Query($parts, $parsedColumns, self::columnKeys($columns), count($ranges) === 0, $looseWeight);
     }
 
     /**
@@ -1459,9 +1819,9 @@ final class Core
      *
      * @param Column[] $columns
      */
-    public static function compileLiteral(string $query, string $searchType, array $columns): Query
+    public static function compileLiteral(string $query, string $searchType, array $columns, float $looseWeight): Query
     {
-        $units = self::decode($query)->raw;
+        $units = self::decode($query, false)->raw;
         $ranges = self::splitParts($units);
         $parts = [];
         for ($index = 0; $index < count($ranges); $index++) {
@@ -1470,20 +1830,33 @@ final class Core
             $pattern->wildcards = [false];
             $pattern->text = self::foldAll($written);
             $pattern->inverted = $searchType === SearchType::NOT_EQUALS;
-            if ($searchType === SearchType::STARTS_WITH || $searchType === SearchType::EQUALS || $searchType === SearchType::NOT_EQUALS) {
+            $atStart = $searchType === SearchType::STARTS_WITH || $searchType === SearchType::EQUALS || $searchType === SearchType::NOT_EQUALS;
+            $atEnd = $searchType === SearchType::ENDS_WITH || $searchType === SearchType::EQUALS || $searchType === SearchType::NOT_EQUALS;
+            if ($atStart) {
                 $pattern->elements[] = new Element(self::KIND_START);
+                $pattern->strict[] = new Element(self::KIND_START);
             }
-            $elements = self::literalElements($written);
+            $elements = self::literalElements($written, false);
             for ($unit = 0; $unit < count($elements); $unit++) {
                 $pattern->elements[] = $elements[$unit];
             }
-            if ($searchType === SearchType::ENDS_WITH || $searchType === SearchType::EQUALS || $searchType === SearchType::NOT_EQUALS) {
+            $strict = self::literalElements($written, true);
+            for ($unit = 0; $unit < count($strict); $unit++) {
+                $pattern->strict[] = $strict[$unit];
+            }
+            if ($atEnd) {
                 $pattern->elements[] = new Element(self::KIND_END);
+                $pattern->strict[] = new Element(self::KIND_END);
             }
             $pattern->elements[0]->piece = 0;
+            // A value without the text matches a notEquals pattern, so nothing can be required of it.
+            if (!$pattern->inverted) {
+                self::setRequired($pattern);
+            }
+            $pattern->remembers = self::remembersFailures($pattern->elements);
             $parts[] = [new Term([$pattern], false)];
         }
-        return new Query($parts, self::parseColumns($columns), self::columnKeys($columns), count($ranges) === 0);
+        return new Query($parts, self::parseColumns($columns), self::columnKeys($columns), count($ranges) === 0, $looseWeight);
     }
 
     /**
@@ -1513,7 +1886,7 @@ final class Core
         }
         if (!array_key_exists($index, $row->texts)) {
             $value = $row->values[$index];
-            $row->texts[$index] = $value === null ? null : self::decode($value);
+            $row->texts[$index] = $value === null ? null : self::decode($value, false);
         }
         return $row->texts[$index];
     }
@@ -1536,16 +1909,25 @@ final class Core
         return self::$empty ??= new Text([], [], [0]);
     }
 
-    /** Whether the pattern matches the value. A missing value (null) is tested by a comparison only, as empty. */
-    private static function testPattern(Pattern $pattern, ?Text $text): bool
+    /**
+     * Whether the pattern matches the row's value at `column`. A missing value (null) is tested by a comparison only,
+     * as empty. A value without the text the pattern requires is not decoded.
+     */
+    private static function testPattern(Pattern $pattern, Row $row, int $column): bool
     {
         if ($pattern->comparison !== null) {
+            $text = self::textAt($row, $column);
             return self::holds($pattern->comparison, $text === null ? self::emptyText() : $text);
         }
-        if ($text === null) {
+        $value = $row->values[$column] ?? null;
+        if ($value === null) {
             return false;
         }
-        return (self::find($pattern, $text, 0) !== null) !== $pattern->inverted;
+        if (!self::hasRequired($pattern, $value)) {
+            return false;
+        }
+        $text = self::textAt($row, $column);
+        return $text !== null && (self::find($pattern->elements, $text, 0, $pattern->remembers) !== null) !== $pattern->inverted;
     }
 
     /**
@@ -1555,10 +1937,20 @@ final class Core
     private static function termMatches(Term $term, Query $query, Row $row): bool
     {
         $count = max(count($row->values), count($query->columns));
+        $named = count($query->columns);
         for ($index = 0; $index < count($term->patterns); $index++) {
             $pattern = $term->patterns[$index];
+            // The columns the pattern searches (searchesColumn), in order, without a call per column.
+            if ($pattern->columns !== null) {
+                foreach ($pattern->columns as $column) {
+                    if (self::testPattern($pattern, $row, $column)) {
+                        return !$term->negated;
+                    }
+                }
+                continue;
+            }
             for ($column = 0; $column < $count; $column++) {
-                if (self::searchesColumn($pattern, $query, $column) && self::testPattern($pattern, self::textAt($row, $column))) {
+                if (($column >= $named || !$query->columns[$column]->namedOnly) && self::testPattern($pattern, $row, $column)) {
                     return !$term->negated;
                 }
             }
@@ -1591,49 +1983,56 @@ final class Core
         return false;
     }
 
-    /** How alike the value and what the pattern found in it are: 1 for the value itself, less the less of it matched. */
-    private static function similarityOf(Pattern $pattern, Text $text): float
+    /**
+     * How alike the value and what the pattern found in it are: 1 for the value itself, less the less of it matched and
+     * the further in the match is. A match of exactly what was written (a direct match) counts in full; one found only
+     * through an optional accent or spacing is multiplied by `looseWeight`.
+     */
+    private static function similarityOf(Pattern $pattern, Text $text, float $looseWeight): float
     {
-        if ($pattern->comparison !== null || $pattern->searchType === SearchType::EQUALS) {
+        if ($pattern->comparison !== null) {
             return 1.0;
         }
         $length = count($text->raw);
         $ratio = $length === 0 ? 1.0 : min(1.0, (float) (count($pattern->text) / $length));
-        if ($pattern->searchType === SearchType::STARTS_WITH) {
-            return 0.95 + $ratio * 0.05;
-        }
-        if ($pattern->searchType === SearchType::ENDS_WITH) {
-            return 0.85 + $ratio * 0.15;
-        }
-        if ($pattern->searchType === SearchType::REGEX) {
-            return 0.5 + $ratio * 0.5;
-        }
         if ($pattern->searchType === SearchType::NOT_EQUALS) {
             return $ratio;
         }
-        if (self::sameUnits($text->folded, $pattern->text)) {
-            return 1.0;
+        $direct = self::find($pattern->strict, $text, 0, $pattern->remembers);
+        $similarity = 1.0;
+        if ($pattern->searchType === SearchType::STARTS_WITH) {
+            $similarity = 0.95 + $ratio * 0.05;
+        } elseif ($pattern->searchType === SearchType::ENDS_WITH) {
+            $similarity = 0.85 + $ratio * 0.15;
+        } elseif ($pattern->searchType === SearchType::REGEX) {
+            $similarity = 0.5 + $ratio * 0.5;
+        } elseif ($pattern->searchType === SearchType::CONTAINS && !self::sameUnits($text->folded, $pattern->text)) {
+            // The direct match when there is one; else the first match that covers something. A match of nothing (every
+            // written character was optional) ranks lowest.
+            $span = $direct;
+            if ($span === null || $span[1] === $span[0]) {
+                $span = self::find($pattern->elements, $text, 0, $pattern->remembers);
+                while ($span !== null && $span[1] === $span[0]) {
+                    $span = self::find($pattern->elements, $text, $span[0] + 1, $pattern->remembers);
+                }
+            }
+            if ($span === null) {
+                $similarity = 0.3;
+            } else {
+                $start = $span[0];
+                $matched = (float) (($span[1] - $start) / $length);
+                if ($start === 0) {
+                    $similarity = 0.9 + $matched * 0.1;
+                } elseif ($text->raw[$start - 1] === 0x20) {
+                    $similarity = 0.8 + $matched * 0.2;
+                } else {
+                    $base = 0.7 + $matched * 0.3;
+                    $penalty = (float) ($start / $length) * 0.5;
+                    $similarity = max(0.3, $base * (1 - $penalty));
+                }
+            }
         }
-        // The first match that covers something; a match of nothing (every written character was optional) ranks lowest.
-        $bounds = self::find($pattern, $text, 0);
-        while ($bounds !== null && $bounds[count($bounds) - 1] === $bounds[0]) {
-            $bounds = self::find($pattern, $text, $bounds[0] + 1);
-        }
-        if ($bounds === null) {
-            return 0.3;
-        }
-        $start = $bounds[0];
-        $end = $bounds[count($bounds) - 1];
-        $matched = (float) (($end - $start) / $length);
-        if ($start === 0) {
-            return 0.9 + $matched * 0.1;
-        }
-        if ($text->raw[$start - 1] === 0x20) {
-            return 0.8 + $matched * 0.2;
-        }
-        $base = 0.7 + $matched * 0.3;
-        $penalty = (float) ($start / $length) * 0.5;
-        return max(0.3, $base * (1 - $penalty));
+        return $direct !== null ? $similarity : $similarity * $looseWeight;
     }
 
     private static function scoreTerm(Term $term, Query $query, Row $row): ?Score
@@ -1648,9 +2047,9 @@ final class Core
                 if (!self::searchesColumn($pattern, $query, $column)) {
                     continue;
                 }
-                $text = self::textAt($row, $column);
-                if (self::testPattern($pattern, $text)) {
-                    return new Score($column, self::similarityOf($pattern, $text === null ? self::emptyText() : $text) * $query->columns[$column]->weight);
+                if (self::testPattern($pattern, $row, $column)) {
+                    $text = self::textAt($row, $column);
+                    return new Score($column, self::similarityOf($pattern, $text === null ? self::emptyText() : $text, $query->looseWeight) * $query->columns[$column]->weight);
                 }
             }
         }
@@ -1739,7 +2138,7 @@ final class Core
     /** Marks the "|" parts of two or more characters as plain text, as a search without the syntax finds them; null when there are none. */
     public static function literalHighlight(string $query): ?Highlight
     {
-        $units = self::decode($query)->raw;
+        $units = self::decode($query, false)->raw;
         $ranges = self::splitParts($units);
         $markedPatterns = [];
         for ($index = 0; $index < count($ranges); $index++) {
@@ -1748,10 +2147,13 @@ final class Core
                 continue;
             }
             $pattern = new Pattern(SearchType::CONTAINS, null);
-            $pattern->elements = self::literalElements($written);
+            $pattern->elements = self::literalElements($written, false);
+            $pattern->strict = self::literalElements($written, true);
             $pattern->wildcards = [false];
             $pattern->text = self::foldAll($written);
             $pattern->elements[0]->piece = 0;
+            self::setRequired($pattern);
+            $pattern->remembers = self::remembersFailures($pattern->elements);
             $markedPatterns[] = $pattern;
         }
         return count($markedPatterns) === 0 ? null : new Highlight($markedPatterns, []);
@@ -1765,8 +2167,18 @@ final class Core
      */
     public static function marks(Highlight $marked, string $value): array
     {
-        $text = self::decode($value);
         $found = [];
+        // Only the patterns whose required text the value has can match it.
+        $patterns = [];
+        for ($index = 0; $index < count($marked->patterns); $index++) {
+            if (self::hasRequired($marked->patterns[$index], $value)) {
+                $patterns[] = $marked->patterns[$index];
+            }
+        }
+        if (count($patterns) === 0 && count($marked->comparisons) === 0) {
+            return $found;
+        }
+        $text = self::decode($value);
         if (!self::isEmptyText($text)) {
             for ($index = 0; $index < count($marked->comparisons); $index++) {
                 if (self::holds($marked->comparisons[$index], $text)) {
@@ -1779,19 +2191,25 @@ final class Core
         $length = count($text->raw);
         $positions = [];
         $tried = [];
-        for ($index = 0; $index < count($marked->patterns); $index++) {
-            $positions[] = self::zeros(count($marked->patterns[$index]->elements) + 1);
-            $tried[] = self::zeros(count($marked->patterns[$index]->elements) + 1);
+        $failed = [];
+        $first = [];
+        for ($index = 0; $index < count($patterns); $index++) {
+            $first[] = self::firstUnits($patterns[$index]->elements);
+            $positions[] = self::zeros(count($patterns[$index]->elements) + 1);
+            $tried[] = self::zeros(count($patterns[$index]->elements) + 1);
+            $failed[] = self::failures($patterns[$index]->elements, $text, $patterns[$index]->remembers);
         }
         $from = 0;
-        while ($from <= $length && count($marked->patterns) > 0) {
+        while ($from <= $length && count($patterns) > 0) {
             // The leftmost match; at the same place, the first pattern's.
             $bounds = null;
-            $pattern = $marked->patterns[0];
+            $pattern = $patterns[0];
             for ($start = $from; $start <= $length && $bounds === null; $start++) {
-                for ($index = 0; $index < count($marked->patterns) && $bounds === null; $index++) {
-                    $pattern = $marked->patterns[$index];
-                    $bounds = self::matchAt($pattern, $text, $start, $positions[$index], $tried[$index]);
+                for ($index = 0; $index < count($patterns) && $bounds === null; $index++) {
+                    $pattern = $patterns[$index];
+                    if (self::canBegin($first[$index], $text, $start)) {
+                        $bounds = self::matchAt($pattern, $text, $start, $positions[$index], $tried[$index], $failed[$index]);
+                    }
                 }
             }
             if ($bounds === null) {

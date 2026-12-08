@@ -4,8 +4,11 @@
 // Hand-written cases say what the search should answer; these keep every language giving the same answer, whatever it is.
 import { writeFileSync } from "node:fs";
 
+// A third argument "wildcards" writes tests/cases/91-fuzz-wildcards.json instead: short texts of a few letters and
+// queries full of wildcards, exclusions and ends, where a matcher has the most ways to go wrong.
 const checks = Number(process.argv[2] ?? 2400);
 let state = Number(process.argv[3] ?? 20261208);
+const torture = process.argv[4] === "wildcards";
 const random = () => {
   // A linear congruential generator: integers only, so every platform draws the same numbers.
   state = (Math.imul(state, 1103515245) + 12345) & 0x7fffffff;
@@ -18,7 +21,23 @@ const syntax = ["*", "**", "%", "%%", "*!", "!", "^", "$", "&", "&&", "|", ":", 
 const columns = [{ key: "name", name: "Namn" }, { key: "number", name: "Nummer", weight: 0.5 }, { key: "time", name: "Tid" }, { key: "value", name: "Värde", weight: 2 }, { key: "hidden", name: "Dold", namedOnly: true }];
 const values = ["DHL Express", "dhl", "Oslo", "Göteborg", "Goteborg", "Go\u0308teborg", "Malmö", "Malmo", "malmoe", "Ålesund", "Aalesund", "", " ", "—", "-", "8", "18", "1.8", "1.8.7", "1.10.0", "v2.0.1", "2026-12-05 14:30", "2026-12-04T23:59:00Z", "2026-12", "12,5", "1 200", "-5", "0", "pall & lager", "Syd, ingen pall", "order vikt", "ordervikt", "Order Vikt 30", "[ordervikt] > '30'", "prio:8", "a|b", "5$ (netto)", "straße", "strasse", "STRASSE", "Ça va", "x", "y", "xy", "x y", "ab", "abc", "a b c", "é", "e", "ü", "ue", "Bring Export", "Bring Oslo", null, "name: x", "t < 5", "100%", "!x", "^x", "x$", "C:\\temp", "line\nbreak", "tab\there", "🚚 truck", "日本語", "ǅ", "İstanbul", "ΣΊΣΥΦΟΣ", "a\u00a0b", "x*y", "x&y", "nål", "naïve", "Ærø", "aeroe", "Tromsø", "ñandú"];
 
+function randomText(letters, most) {
+  let text = "";
+  for (let length = Math.floor(random() * most); length > 0; length--) {
+    text += pick(letters);
+  }
+  return text;
+}
+
 function randomQuery() {
+  if (torture) {
+    const pieces = ["*", "*", "**", "%", "*!", "^", "$", " ", "&", "|", "!", "a", "a", "b", "b", "ab", "ba", "aa", "o", "ö", "A", "x"];
+    let query = "";
+    for (let length = 1 + Math.floor(random() * 9); length > 0; length--) {
+      query += pick(pieces);
+    }
+    return query;
+  }
   const length = 1 + Math.floor(random() * 6);
   let query = "";
   for (let index = 0; index < length; index++) {
@@ -32,9 +51,9 @@ const perGroup = 60;
 for (let done = 0; done < checks; done += perGroup) {
   const rows = [];
   for (let row = 0; row < 12; row++) {
-    rows.push(columns.map(() => pick(values)));
+    rows.push(columns.map(() => torture ? randomText(["a", "a", "b", "b", "o", "ö", " ", "A", "B", "x"], 22) : pick(values)));
   }
-  const group = { name: `random queries ${groups.length + 1}`, columns, rows, checks: [] };
+  const group = { name: `${torture ? "random wildcards" : "random queries"} ${groups.length + 1}`, columns, rows, checks: [] };
   for (let index = 0; index < perGroup; index++) {
     const query = randomQuery();
     const kind = random();
@@ -43,21 +62,22 @@ for (let done = 0; done < checks; done += perGroup) {
     } else if (kind < 0.65) {
       group.checks.push({ query, scores: "?" });
     } else if (kind < 0.9) {
-      group.checks.push({ query, column: pick(["name", "value", "hidden", null]), text: pick(values) ?? "", marks: "?" });
+      group.checks.push({ query, column: pick(["name", "value", "hidden", null]), text: torture ? randomText(["a", "a", "b", "b", "o", "ö", " ", "A", "x"], 30) : pick(values) ?? "", marks: "?" });
     } else if (kind < 0.95) {
       group.checks.push({ query, type: pick(["contains", "equals", "notEquals", "startsWith", "endsWith"]), scores: "?" });
     } else {
-      group.checks.push({ compare: [pick(values) ?? "", pick(words)], order: "?" });
+      group.checks.push(torture ? { query, matches: "?" } : { compare: [pick(values) ?? "", pick(words)], order: "?" });
     }
   }
   groups.push(group);
 }
 
 const one = (value) => JSON.stringify(value);
-writeFileSync(new URL("../tests/cases/90-fuzz.json", import.meta.url), "[\n" + groups.map((group) => "  {\n" + [
+const file = torture ? "91-fuzz-wildcards.json" : "90-fuzz.json";
+writeFileSync(new URL(`../tests/cases/${file}`, import.meta.url), "[\n" + groups.map((group) => "  {\n" + [
   `    "name": ${one(group.name)}`,
   `    "columns": [${group.columns.map(one).join(", ")}]`,
   `    "rows": [\n${group.rows.map((row) => "      " + one(row)).join(",\n")}\n    ]`,
   `    "checks": [\n${group.checks.map((check) => "      " + one(check)).join(",\n")}\n    ]`,
 ].join(",\n") + "\n  }").join(",\n") + "\n]\n");
-console.log(`tests/cases/90-fuzz.json: ${groups.length * perGroup} checks to record`);
+console.log(`tests/cases/${file}: ${groups.length * perGroup} checks to record`);

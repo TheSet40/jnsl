@@ -1,10 +1,11 @@
 //! Parsing: a query as the terms that must match.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use super::comparison::{skip_whitespace, Comparison, Operator};
-use super::pattern::{element, literal_elements, Element, Kind, Pattern, PatternType, Term};
-use super::text::{decode, fold, is_whitespace, strip_accents, trim_units, trimmed_range, FIRST_MARK, LAST_MARK};
+use super::pattern::{Elements, Kind, Pattern, PatternType, Term};
+use super::text::{decode_text, fold, is_whitespace, strip_accents, trim_units, trimmed_range, FIRST_MARK, LAST_MARK};
 use super::Column;
 
 #[derive(Debug, Clone)]
@@ -70,36 +71,32 @@ fn term_search_type(has_marker: bool, starts_with: bool, ends_with: bool) -> Pat
     }
 }
 
-fn empty_piece() -> Vec<Element> {
-    // A piece without text still counts: it succeeds, covering nothing, at its place.
-    vec![element(Kind::Char(vec![Vec::new()]))]
-}
-
 impl Pattern {
-    fn add_piece(&mut self, mut elements: Vec<Element>, wildcard: bool) {
-        elements[0].piece = Some(self.wildcards.len());
-        self.wildcards.push(wildcard);
-        self.elements.append(&mut elements);
+    /// A piece of these elements, the same in a direct match.
+    fn add_piece(&mut self, kinds: impl IntoIterator<Item = Kind>, wildcard: bool) {
+        let first = self.elements.list.len();
+        for kind in kinds {
+            self.push_both(kind);
+        }
+        self.begin_piece(first, wildcard);
     }
 
+    /// A piece of written text: its elements as the search matches them, and as a direct match has them.
     fn add_written(&mut self, written: &[i32]) {
-        let elements = literal_elements(written);
-        self.add_piece(if elements.is_empty() { empty_piece() } else { elements }, false);
+        let first = self.elements.list.len();
+        self.elements.push_written(written, false);
+        if self.elements.list.len() == first {
+            self.elements.push_nothing();
+        }
+        self.strict.push_written(written, true);
+        self.begin_piece(first, false);
         self.text.extend(written.iter().map(|&unit| fold(unit)));
     }
 }
 
 /// A term's text (code points and markers) as a pattern in `columns`.
 fn build_pattern(text: &[i32], starts_with: bool, ends_with: bool, columns: Option<Vec<usize>>) -> Pattern {
-    let mut pattern = Pattern {
-        elements: Vec::new(),
-        wildcards: Vec::new(),
-        text: Vec::new(),
-        search_type: PatternType::Contains,
-        columns,
-        comparison: None,
-        inverted: false,
-    };
+    let mut pattern = Pattern::new(PatternType::Contains, columns);
 
     // The text between the markers: parts[0], then one part after each marker.
     let parts: Vec<&[i32]> = text.split(|&unit| unit < 0).collect();
@@ -107,9 +104,9 @@ fn build_pattern(text: &[i32], starts_with: bool, ends_with: bool, columns: Opti
 
     // An exclusion with nothing before it holds at the end of any value, so it is read from the value's start.
     if starts_with {
-        pattern.add_piece(vec![element(Kind::Start), element(Kind::Spaces)], false);
+        pattern.add_piece([Kind::Start, Kind::Spaces], false);
     } else if markers.first() == Some(&MARK_NOT_AFTER) && parts[0].is_empty() {
-        pattern.add_piece(vec![element(Kind::Start)], false);
+        pattern.add_piece([Kind::Start], false);
     }
     pattern.add_written(parts[0]);
     for (index, &marker) in markers.iter().enumerate() {
@@ -117,17 +114,21 @@ fn build_pattern(text: &[i32], starts_with: bool, ends_with: bool, columns: Opti
             // The text up to the next marker must not come after this point; it is not written text.
             let excluded = trim_units(parts[index + 1]);
             if !excluded.is_empty() {
-                pattern.add_piece(vec![element(Kind::NotAfter(literal_elements(excluded)))], false);
+                let mut elements = Elements::default();
+                elements.push_written(excluded, false);
+                elements.finish();
+                pattern.add_piece([Kind::NotAfter(elements)], false);
             }
         } else {
-            pattern.add_piece(vec![element(if marker == MARK_GREEDY { Kind::Greedy } else { Kind::Lazy })], true);
+            pattern.add_piece([if marker == MARK_GREEDY { Kind::Greedy } else { Kind::Lazy }], true);
             pattern.add_written(parts[index + 1]);
         }
     }
     if ends_with {
-        pattern.add_piece(vec![element(Kind::Spaces), element(Kind::End)], false);
+        pattern.add_piece([Kind::Spaces, Kind::End], false);
     }
     pattern.search_type = term_search_type(!markers.is_empty(), starts_with, ends_with);
+    pattern.finish();
     pattern
 }
 
@@ -157,12 +158,17 @@ struct ComparisonTerm<'a> {
 
 /// `name < value`, with or without a colon after the name, the name starting at `from`: the shortest name that fits.
 fn comparison_from(body: &[i32], from: usize) -> Option<ComparisonTerm<'_>> {
+    // Where the whitespace at or after the name's end stops: found once per run of whitespace, not once per name.
+    let mut after_space = 0;
     for name_end in from + 1..=body.len() {
         let last = body[name_end - 1];
         if last == 0x3c || last == 0x3e || last == 0x3a {
             return None;
         }
-        let mut at = skip_whitespace(body, name_end);
+        if name_end >= after_space {
+            after_space = skip_whitespace(body, name_end);
+        }
+        let mut at = after_space;
         if at < body.len() && body[at] == 0x3a {
             at = skip_whitespace(body, at + 1);
         }
@@ -262,28 +268,21 @@ pub(crate) fn parse_term(source: &[i32], columns: &[ParsedColumn]) -> Option<Ter
                 if operand.is_empty() {
                     return None;
                 }
-                let pattern = Pattern {
-                    elements: Vec::new(),
-                    wildcards: Vec::new(),
-                    text: Vec::new(),
-                    search_type: PatternType::Equals,
-                    columns: Some(named),
-                    comparison: Some(Comparison { operator: comparison.operator, operand: operand.to_vec() }),
-                    inverted: false,
-                };
-                return Some(Term { patterns: vec![pattern], negated });
+                let mut pattern = Pattern::new(PatternType::Equals, Some(named));
+                pattern.comparison = Some(Comparison { operator: comparison.operator, operand: operand.to_vec() });
+                return Some(Term { patterns: vec![Arc::new(pattern)], negated });
             }
         }
     }
 
     let anywhere = build_pattern(body, starts_with, ends_with, None);
     let Some(colon) = body.iter().position(|&unit| unit == 0x3a) else {
-        return Some(Term { patterns: vec![anywhere], negated });
+        return Some(Term { patterns: vec![Arc::new(anywhere)], negated });
     };
     let columns_only = body[0] == 0x5c;
     let named = named_columns(&body[usize::from(columns_only)..colon], columns);
     if named.is_empty() {
-        return Some(Term { patterns: vec![anywhere], negated });
+        return Some(Term { patterns: vec![Arc::new(anywhere)], negated });
     }
     let value = trim_marked(&body[colon + 1..]);
     let value_negated = value.first() == Some(&MARK_NOT_AFTER);
@@ -293,9 +292,16 @@ pub(crate) fn parse_term(source: &[i32], columns: &[ParsedColumn]) -> Option<Ter
     }
     let in_columns = build_pattern(excluded, starts_with, ends_with, Some(named));
     if value_negated {
-        return Some(Term { patterns: vec![in_columns], negated: !negated });
+        return Some(Term { patterns: vec![Arc::new(in_columns)], negated: !negated });
     }
-    Some(Term { patterns: if columns_only { vec![in_columns] } else { vec![in_columns, anywhere] }, negated })
+    Some(Term {
+        patterns: if columns_only {
+            vec![Arc::new(in_columns)]
+        } else {
+            vec![Arc::new(in_columns), Arc::new(anywhere)]
+        },
+        negated,
+    })
 }
 
 /// Without the whitespace around it; a marker is not whitespace.
@@ -349,8 +355,8 @@ pub(crate) fn parse_columns(columns: &[Column]) -> Vec<ParsedColumn> {
     columns
         .iter()
         .map(|column| ParsedColumn {
-            key: normalize_name(&decode(&column.key).raw),
-            name: normalize_name(&decode(column.name.as_deref().unwrap_or_default()).raw),
+            key: normalize_name(&decode_text(&column.key).raw),
+            name: normalize_name(&decode_text(column.name.as_deref().unwrap_or_default()).raw),
             named_only: column.named_only,
             weight: column.weight,
         })

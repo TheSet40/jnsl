@@ -27,6 +27,27 @@ final class Pattern
     public bool $inverted = false;
 
     /**
+     * @var Element[] The elements with every written character standing only for itself, whatever its case: no
+     * accent alternatives, no optional or implied spacing. A match of these is a direct match.
+     */
+    public array $strict = [];
+
+    /**
+     * @var string[] ASCII texts, folded, that every value the elements match must contain: the runs of written
+     * characters that have no alternatives, longest first. A value without one of them is not searched further.
+     */
+    public array $required = [];
+
+    /**
+     * @var string[] As `required`, for the value's plain form (Core::hasRequired): the runs of written characters
+     * whatever their accents. Empty when nothing is required.
+     */
+    public array $requiredPlain = [];
+
+    /** Whether a search remembers where it failed (Core::remembersFailures). */
+    public bool $remembers = false;
+
+    /**
      * @param int[]|null $columns
      */
     public function __construct(

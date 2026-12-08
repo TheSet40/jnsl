@@ -68,6 +68,7 @@ function segments(text, highlight, encoding) {
 
 let columns = [];
 let rows = [];
+let options;
 const output = [];
 for (const line of readFileSync(casesPath, "utf8").split("\n")) {
   const fields = line.trim().split(" ");
@@ -78,6 +79,11 @@ for (const line of readFileSync(casesPath, "utf8").split("\n")) {
   if (kind === "G") {
     columns = [];
     rows = [];
+    options = undefined;
+    continue;
+  }
+  if (kind === "W") {
+    options = { looseWeight: Buffer.from(fields[1], "hex").readDoubleBE(0) };
     continue;
   }
   if (kind === "C") {
@@ -102,7 +108,7 @@ for (const line of readFileSync(casesPath, "utf8").split("\n")) {
   }
   const literal = kind === "LM" || kind === "LX";
   if (kind === "M" || kind === "LM" || kind === "X" || kind === "LX") {
-    const query = literal ? search.compileLiteral(value(fields[3]), fields[2], columns) : search.compile(value(fields[2]), columns);
+    const query = literal ? search.compileLiteral(value(fields[3]), fields[2], columns, options) : search.compile(value(fields[2]), columns, options);
     if (kind === "M" || kind === "LM") {
       const found = rows.flatMap((row, index) => search.matches(query, row) ? [index] : []);
       output.push(`${kind} ${found.length === 0 ? "=" : found.join(",")}`);

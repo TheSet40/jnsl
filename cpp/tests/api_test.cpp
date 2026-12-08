@@ -171,6 +171,20 @@ void testScores() {
   const std::optional<search::Score> missing = search::Query("created < 2026", columns()).score({"DHL", "Oslo", std::nullopt});
   CHECK(missing.has_value() && missing->column == 2 && missing->similarity == 1.0);
 
+  // A match of exactly what was written, whatever its case, ranks in full; one found through an accent or spacing
+  // is multiplied by the loose weight, an option of compiling that is 0.9 unless given.
+  const std::vector<search::Column> one = {{"name"}};
+  CHECK(search::Options().looseWeight == 0.9);
+  CHECK(search::Query("goteborg", one).score({"Goteborg"})->similarity == 1.0);
+  CHECK(search::Query("goteborg", one).score({"G\xc3\xb6teborg"})->similarity == (0.9 + 1.0 * 0.1) * 0.9);
+  CHECK(search::Query("goteborg", one, search::Options()).score({"G\xc3\xb6teborg"})->similarity == (0.9 + 1.0 * 0.1) * 0.9);
+  CHECK(search::Query("goteborg", one, search::Options{1.0}).score({"G\xc3\xb6teborg"})->similarity == 0.9 + 1.0 * 0.1);
+  CHECK(search::Query("goteborg", one, search::Options{0.5}).score({"G\xc3\xb6teborg"})->similarity == (0.9 + 1.0 * 0.1) * 0.5);
+  CHECK(search::Query("goteborg", one, search::Options{0.5}).score({"Goteborg"})->similarity == 1.0);
+  CHECK(search::Query("goteborg", one, search::Options{0.5}).matches({"G\xc3\xb6teborg"}));
+  CHECK(search::Query::literal("goteborg", search::SearchType::equals, one, search::Options{0.5}).score({"G\xc3\xb6teborg"})->similarity == 0.5);
+  CHECK(search::Query::literal("goteborg", search::SearchType::equals, one).score({"G\xc3\xb6teborg"})->similarity == 0.9);
+
   // A row is read with its columns: fewer values are missing ones, and a row that has a score also matches.
   CHECK(search::Query("created < 2026", columns()).matches({"DHL"}));
   CHECK(search::Query("created < 2026", columns()).score({"DHL"}).has_value());

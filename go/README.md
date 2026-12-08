@@ -47,6 +47,7 @@ for _, mark := range query.Highlight(&key).Marks(name) {
 | | |
 |---|---|
 | `Compile(query, columns) *Query` | a query in the search syntax |
+| `CompileWith(query, columns, options) *Query`, `CompileLiteralWith(…, options)` | the same with `Options{LooseWeight}` |
 | `CompileLiteral(query, searchType, columns) *Query` | a query as plain text: `Contains`, `Equals`, `NotEquals`, `StartsWith`, `EndsWith` |
 | `(*Query).Matches(values []*string) bool` | whether a row matches; `MatchesStrings` for a row without missing values |
 | `(*Query).Score(values []*string) (Score, bool)` | the row's matched column and similarity; false when it does not match |
@@ -62,6 +63,11 @@ The syntax is in the package documentation (`go doc ./search`) and in section 1 
   per byte, so any string can be searched and marked.
 - **A column's weight** is a `*float64`: nil is the default, 1, and `search.Weight(0)` is the weight 0.
 - **A column's `Name`** is its header; an empty one is no header.
+- **A direct match ranks in full**: a value that has exactly what was written, whatever its case. A match found only
+  through an optional accent or spacing is multiplied by the loose weight, 0.9 unless
+  `search.Options{LooseWeight: search.Weight(1)}` says otherwise (a `*float64`, as 0 is a weight too).
+- **Searching rows does not allocate per row**: a value that lacks the text a term requires is rejected by a scan of
+  its bytes, and the memory for decoding the others is reused from row to row.
 - **A row is read with its columns**: one with fewer values than columns has missing values for the rest, and values
   beyond the columns are searched but not ranked.
 - **`CompileLiteral` panics** for a search type that is not one of the five constants.
@@ -96,11 +102,13 @@ gofmt -l .
 The shared suite, which every language of the library must pass:
 
 ```
-go run ./cmd/runner ../tests/compiled/cases.txt > /tmp/jnsl-go.txt
+go build -o build/runner ./cmd/runner
+./build/runner ../tests/compiled/cases.txt > /tmp/jnsl-go.txt
 node ../tests/compare.mjs /tmp/jnsl-go.txt u
 ```
 
-`node tests/run-all.mjs go`, from the repository's root, does both.
+`node tests/run-all.mjs go`, from the repository's root, does both; `node tests/bench.mjs go js` times the search
+on 20 000 rows next to the reference.
 
 The runner prints one answer per check; `u` tells `compare.mjs` that this runner skips the checks whose strings are
 UTF-16 that is not Unicode, which a Go string cannot hold.

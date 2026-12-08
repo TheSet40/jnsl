@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::time::{Duration, Instant};
 
-use jnsl::search::{compare_text, split_query, Column, Highlight, Mark, Query, Score, SearchType};
+use jnsl::search::{compare_text, split_query, Column, Highlight, Mark, Options, Query, Score, SearchType};
 
 fn columns() -> Vec<Column> {
     vec![Column::new("name").name("Namn"), Column::new("prio").name("Prioritet"), Column::new("t").name("Tid")]
@@ -118,6 +118,79 @@ fn ranking_names_the_column_and_weighs_it() {
     assert_eq!(query.score(&[Some("20"), Some("Beta"), Some("1037")]), None, "a named_only column is not searched");
     assert!(Query::compile("hidden:1037", &columns).matches(&[Some("20"), Some("Beta"), Some("1037")]));
     assert_eq!(query.score(&[] as &[Option<&str>]), None);
+}
+
+#[test]
+fn a_direct_match_ranks_before_a_looser_one() {
+    let columns = [Column::new("name")];
+    let similarity = |query: &Query, value: &str| query.score(&[Some(value)]).unwrap().similarity;
+
+    let query = Query::compile("goteborg", &columns);
+    assert_eq!(similarity(&query, "Goteborg"), 1.0, "exactly what was written, whatever the case");
+    assert_eq!(similarity(&query, "Goteborg AB"), 0.9 + (8.0 / 11.0) * 0.1);
+    assert_eq!(similarity(&query, "Göteborg"), 0.9, "found through an optional accent: times the loose weight");
+    let spaced = Query::compile("gote borg", &columns);
+    assert_eq!(similarity(&spaced, "Goteborg"), (0.9 + (8.0 / 8.0) * 0.1) * 0.9, "or through optional spacing");
+
+    assert_eq!(Options::default(), Options { loose_weight: 0.9 });
+    let by_default = Query::compile_with("goteborg", &columns, &Options::default());
+    assert_eq!(similarity(&by_default, "Göteborg"), similarity(&query, "Göteborg"));
+
+    let same = Query::compile_with("goteborg", &columns, &Options { loose_weight: 1.0 });
+    assert_eq!(similarity(&same, "Göteborg"), 1.0, "with 1 a looser match ranks as a direct one");
+    assert_eq!(similarity(&same, "Goteborg"), 1.0);
+    let half = Query::compile_with("goteborg", &columns, &Options { loose_weight: 0.5 });
+    assert_eq!(similarity(&half, "Göteborg"), 0.5);
+    assert_eq!(similarity(&half, "Goteborg"), 1.0, "a direct match is not weighed");
+    assert!(half.matches(&[Some("Göteborg")]), "the weight ranks rows, it does not find them");
+
+    let plain = Query::compile_literal("goteborg", SearchType::Equals, &columns);
+    assert_eq!(similarity(&plain, "GOTEBORG"), 1.0);
+    assert_eq!(similarity(&plain, "Göteborg"), 0.9);
+    let plain_half =
+        Query::compile_literal_with("goteborg", SearchType::Equals, &columns, &Options { loose_weight: 0.5 });
+    assert_eq!(similarity(&plain_half, "Göteborg"), 0.5);
+
+    let weighed = [Column::new("name").weight(0.5)];
+    assert_eq!(similarity(&Query::compile("goteborg", &weighed), "Göteborg"), 0.9 * 0.5, "then the column's weight");
+}
+
+#[test]
+fn what_a_value_must_contain_to_be_looked_at() {
+    let columns = [Column::new("name"), Column::new("prio"), Column::new("hidden").named_only(true)];
+    let texts = |query: &str, column: usize| {
+        let query = Query::compile(query, &columns);
+        query
+            .required_at(column)
+            .map(|texts| texts.into_iter().map(|text| String::from_utf8_lossy(text).into_owned()).collect::<Vec<_>>())
+    };
+    assert_eq!(texts("DHL & prio:8", 0), Some(vec!["dhl".to_string(), "pr".to_string()]));
+    assert_eq!(texts("DHL & prio:8", 1), Some(vec!["dhl".to_string(), "8".to_string(), "pr".to_string()]));
+    assert_eq!(texts("DHL & prio:8", 2), Some(vec![]), "a named_only column that no term names is not looked at");
+    assert_eq!(texts("DHL & prio:8", 7), Some(vec!["dhl".to_string(), "pr".to_string()]), "a value beyond the columns");
+    assert_eq!(texts("prio > 5", 1), None, "a comparison looks at every value, also a missing one");
+    assert_eq!(texts("prio > 5", 0), Some(vec![]));
+    assert_eq!(texts("å", 0), None, "nothing is required where every character has alternatives");
+    assert_eq!(texts("", 0), Some(vec![]));
+
+    // A value without any of the texts is searched as a missing one is.
+    let query = Query::compile("DHL & prio:8 | !express", &columns);
+    for row in [[Some("DHL Express"), Some("8")], [Some("UPS"), Some("18")], [Some("Bring"), Some("8")]] {
+        let handed: Vec<Option<&str>> = row
+            .iter()
+            .enumerate()
+            .map(|(column, value)| {
+                let required = query.required_at(column);
+                let lower = value.unwrap().to_lowercase();
+                let looked_at = required.is_none_or(|texts| {
+                    texts.iter().any(|text| lower.as_bytes().windows(text.len()).any(|part| part == *text))
+                });
+                value.filter(|_| looked_at)
+            })
+            .collect();
+        assert_eq!(query.matches(&handed), query.matches(&row));
+        assert_eq!(query.score(&handed), query.score(&row));
+    }
 }
 
 #[test]

@@ -139,6 +139,17 @@ A pattern **matches** a value when it matches at some position, tried from 0 upw
 A query may be of any length: an implementation must not need memory or call depth that a long query or value can
 exhaust (the reference keeps, per element, what it tries next, instead of recursing).
 
+An implementation may find these answers faster in any way that never changes one. The reference does three things,
+and the versions follow it: an element that could not be matched from a position is not tried from that position
+again within one search of a value (a pattern with a wildcard remembers these); a start position whose unit cannot
+begin the pattern is skipped; and a value that lacks the longest run of ASCII characters without alternatives that
+the pattern has (`dhl` in `dhl*oslo`), in either case, is not searched at all.
+
+**Direct matches.** A pattern also has its **strict** form: the same pieces, but written text becomes one element
+per unit that matches only `fold` of that unit (no accent alternatives, no implied spaces, whitespace as written).
+Exclusions and anchors are as in the pattern. A value has a **direct match** when the strict form matches it: it has
+exactly what was written, whatever the case.
+
 ## 6. Comparisons
 
 A list of characters `b` is `name operator operand` when, with an optional leading `\` skipped first (and, if that
@@ -202,22 +213,29 @@ similarity 1, or nothing when there are no columns.
 
 similarity(pattern, value), with `L` the value's length, `T` the pattern text's length, `ratio = 1 if L = 0 else min(1, T / L)`:
 
-| Pattern | Similarity |
-|---|---|
-| comparison, or search type `equals` | `1` |
-| `startsWith` | `0.95 + ratio × 0.05` |
-| `endsWith` | `0.85 + ratio × 0.15` |
-| `regex` | `0.5 + ratio × 0.5` |
-| `notEquals` (plain text only) | `ratio` |
-| `contains` | below |
+1. A comparison: `1`. A `notEquals` pattern (plain text only): `ratio`. Neither goes on to step 3.
+2. Otherwise, by search type:
 
-For `contains`: if the folded value equals the pattern's text, `1`. Otherwise take the first match that covers at
-least one unit (searching on from one position after each match that covers nothing); without one, `0.3`. With
-`start` and `end` of that match and `matched = (end − start) / L`:
+   | Search type | Similarity |
+   |---|---|
+   | `equals` | `1` |
+   | `startsWith` | `0.95 + ratio × 0.05` |
+   | `endsWith` | `0.85 + ratio × 0.15` |
+   | `regex` | `0.5 + ratio × 0.5` |
+   | `contains` | below |
 
-- `start = 0`: `0.9 + matched × 0.1`
-- the unit before `start` is U+0020: `0.8 + matched × 0.2`
-- else `max(0.3, (0.7 + matched × 0.3) × (1 − (start / L) × 0.5))`
+   For `contains`: if the folded value equals the pattern's text, `1`. Otherwise take the first direct match (the
+   first match of the strict form) if there is one and it covers at least one unit; else the first match of the
+   pattern that covers at least one unit (searching on from one position after each match that covers nothing);
+   without any, `0.3`. With `start` and `end` of that match and `matched = (end − start) / L`:
+
+   - `start = 0`: `0.9 + matched × 0.1`
+   - the unit before `start` is U+0020: `0.8 + matched × 0.2`
+   - else `max(0.3, (0.7 + matched × 0.3) × (1 − (start / L) × 0.5))`
+3. If the value has no direct match, multiply by the query's **loose weight**.
+
+The loose weight is an option of compiling a query: 0.9 unless given. With 1, a match found only through an optional
+accent or spacing ranks as one of exactly what was written. The column's weight is multiplied in after it.
 
 All arithmetic is IEEE 754 double precision, each operation rounded on its own, in the order written (no fused
 multiply-add): the results are compared bit for bit.

@@ -34,6 +34,9 @@ static void counted_release(void *block) {
 
 #define JNSL_SEARCH_ALLOCATE counted_allocate
 #define JNSL_SEARCH_RELEASE counted_release
+/* Nothing shares a chunk and no call has room of its own: everything the library needs is an allocation that can fail. */
+#define JNSL_SEARCH_CHUNK 1
+#define JNSL_SEARCH_CALL_ROOM 1
 #include "../src/search.c"
 
 static int checks = 0;
@@ -49,6 +52,7 @@ static const jnsl_search_column COLUMNS[] = {
 static const jnsl_search_value VALUES[] = { { "Bring", 5 }, { "9", 1 }, { "999,5", 5 } };
 
 static jnsl_search_query *query = NULL;
+static jnsl_search_query *loose_query = NULL;
 static struct jnsl_search_highlight *highlight = NULL;
 
 /* Each operation tells whether it gave its real answer; false is what it answers when memory has run out. */
@@ -73,6 +77,21 @@ static bool scores(void) {
   size_t column = 99;
   double similarity = -1.0;
   return jnsl_search_score(query, VALUES, 3, &column, &similarity) && column == 2 && similarity == 1.0;
+}
+
+/* A match that is not direct, of a pattern with a wildcard: every kind of memory a search has. */
+static bool scores_loosely(void) {
+  static const jnsl_search_value accented[] = { { "Br\xc3\xa5ng", 6 }, { "9", 1 }, { "x", 1 } };
+  size_t column = 99;
+  double similarity = -1.0;
+  return jnsl_search_score(loose_query, accented, 3, &column, &similarity) && column == 0 && similarity == (0.5 + (4.0 / 5.0) * 0.5) * 0.5;
+}
+
+static bool compiles_with_options(void) {
+  const jnsl_search_options options = { 0.5 };
+  jnsl_search_query *compiled = jnsl_search_compile_with_options("b*ang*!q w e r t y u", 20, COLUMNS, 3, &options);
+  jnsl_search_query_free(compiled);
+  return compiled != NULL;
 }
 
 static bool highlights(void) {
@@ -131,7 +150,9 @@ static void exhaust(const char *name, bool (*operation)(void)) {
 int main(void) {
   query = jnsl_search_compile(QUERY, sizeof(QUERY) - 1, COLUMNS, 3);
   highlight = query == NULL ? NULL : jnsl_search_highlight(query, "weight", 6);
-  if (highlight == NULL) {
+  const jnsl_search_options options = { 0.5 };
+  loose_query = jnsl_search_compile_with_options("b*ang*!q w e r t y u", 20, COLUMNS, 3, &options);
+  if (highlight == NULL || loose_query == NULL) {
     fprintf(stderr, "Out of memory\n");
     return 1;
   }
@@ -139,6 +160,8 @@ int main(void) {
   exhaust("compile_literal", compiles_literal);
   exhaust("matches", matches);
   exhaust("score", scores);
+  exhaust("score of a loose match", scores_loosely);
+  exhaust("compile_with_options", compiles_with_options);
   exhaust("highlight", highlights);
   exhaust("literal_highlight", highlights_literal);
   exhaust("marks of a comparison", marks_comparison);
@@ -147,6 +170,7 @@ int main(void) {
   exhaust("compare_text", compares);
   jnsl_search_highlight_free(highlight);
   jnsl_search_query_free(query);
+  jnsl_search_query_free(loose_query);
   checks++;
   if (blocks_in_use != 0) {
     failures++;

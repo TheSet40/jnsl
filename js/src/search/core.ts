@@ -49,6 +49,10 @@ export function fold(codePoint: number): number {
 }
 
 function isWhitespace(codePoint: number): boolean {
+  // The table's ASCII entries, without looking them up: most units are ASCII.
+  if (codePoint < 0x80) {
+    return codePoint === 0x20 || (codePoint >= 0x09 && codePoint <= 0x0d);
+  }
   for (let index = 0; index < WHITESPACE.length; index++) {
     if (WHITESPACE[index] === codePoint) {
       return true;
@@ -82,14 +86,25 @@ function compose(base: number, mark: number): number {
  * before it when the two have a composed form, so "o" + U+0308 is the one unit "ö".
  */
 export function decode(text: string): Text {
-  const raw: number[] = [];
-  const offsets: number[] = [];
+  const size = text.length;
+  const raw: number[] = new Array(size);
+  const folded: number[] = new Array(size);
+  const offsets: number[] = new Array(size + 1);
+  let count = 0;
   let index = 0;
-  while (index < text.length) {
+  while (index < size) {
     const start = index;
     let codePoint = text.charCodeAt(index);
     index++;
-    if (codePoint >= 0xd800 && codePoint <= 0xdbff && index < text.length) {
+    if (codePoint < 0x80) {
+      // Most text: no surrogate, nothing to compose, and the fold is the other case.
+      raw[count] = codePoint;
+      folded[count] = codePoint >= 0x41 && codePoint <= 0x5a ? codePoint + 0x20 : codePoint;
+      offsets[count] = start;
+      count++;
+      continue;
+    }
+    if (codePoint >= 0xd800 && codePoint <= 0xdbff && index < size) {
       const low = text.charCodeAt(index);
       if (low >= 0xdc00 && low <= 0xdfff) {
         codePoint = 0x10000 + ((codePoint - 0xd800) << 10) + (low - 0xdc00);
@@ -100,25 +115,24 @@ export function decode(text: string): Text {
     } else if (codePoint >= 0xd800 && codePoint <= 0xdfff) {
       codePoint = REPLACEMENT;
     }
-    if (codePoint >= FIRST_MARK && codePoint <= LAST_MARK && raw.length > 0) {
-      const composed = compose(raw[raw.length - 1], codePoint);
+    if (codePoint >= FIRST_MARK && codePoint <= LAST_MARK && count > 0) {
+      const composed = compose(raw[count - 1], codePoint);
       if (composed >= 0) {
-        raw[raw.length - 1] = composed;
+        raw[count - 1] = composed;
+        folded[count - 1] = fold(composed);
         continue;
       }
     }
-    raw.push(codePoint);
-    offsets.push(start);
+    raw[count] = codePoint;
+    folded[count] = fold(codePoint);
+    offsets[count] = start;
+    count++;
   }
-  offsets.push(text.length);
-  return fromUnits(raw, offsets);
-}
-
-function fromUnits(raw: number[], offsets: number[]): Text {
-  const folded: number[] = [];
-  for (let index = 0; index < raw.length; index++) {
-    folded.push(fold(raw[index]));
-  }
+  offsets[count] = size;
+  // Fewer units than positions (a pair of surrogates, a composed mark): the lists end where the units do.
+  raw.length = count;
+  folded.length = count;
+  offsets.length = count + 1;
   return { raw, folded, offsets };
 }
 
@@ -203,6 +217,18 @@ interface Pattern {
   comparison: Comparison | null;
   /** A value matches when the elements do not (the literal notEquals). */
   inverted: boolean;
+  /**
+   * The elements with every written character standing only for itself, whatever its case: no accent
+   * alternatives, no optional or implied spacing. A match of these is a direct match.
+   */
+  strict: Element[];
+  /**
+   * ASCII text, folded, that every value the elements match must contain: the longest run of written characters
+   * that have no alternatives. A value without it is not searched further. "" when there is none.
+   */
+  required: string;
+  /** Whether a search remembers where it failed: worth it when the pattern has a wildcard. */
+  remembers: boolean;
 }
 
 /** A term matches when any of its patterns matches one of its columns, or, `negated`, when none does. */
@@ -211,24 +237,28 @@ interface Term {
   negated: boolean;
 }
 
+let accents: Map<number, number[][]> | null = null;
+
 /** The alternatives a written character finds: itself, or what the accents table gives. */
 function alternativesOf(folded: number): number[][] {
-  let index = 0;
-  while (index < ACCENTS.length) {
-    const key = ACCENTS[index];
-    const count = ACCENTS[index + 1];
-    index += 2;
-    const alternatives: number[][] = [];
-    for (let alternative = 0; alternative < count; alternative++) {
-      const length = ACCENTS[index];
-      alternatives.push(ACCENTS.slice(index + 1, index + 1 + length));
-      index += 1 + length;
-    }
-    if (key === folded) {
-      return alternatives;
+  if (accents === null) {
+    // The table as a map, read once.
+    accents = new Map();
+    let index = 0;
+    while (index < ACCENTS.length) {
+      const key = ACCENTS[index];
+      const count = ACCENTS[index + 1];
+      index += 2;
+      const alternatives: number[][] = [];
+      for (let alternative = 0; alternative < count; alternative++) {
+        const length = ACCENTS[index];
+        alternatives.push(ACCENTS.slice(index + 1, index + 1 + length));
+        index += 1 + length;
+      }
+      accents.set(key, alternatives);
     }
   }
-  return [[folded]];
+  return accents.get(folded) ?? [[folded]];
 }
 
 function isLowerOrDigit(codePoint: number): boolean {
@@ -243,11 +273,18 @@ function isUpper(codePoint: number): boolean {
  * Written text as elements: camel case counts as words ("orderVikt" is "order Vikt"), any whitespace is optional
  * whitespace, and every character finds its accent alternatives.
  */
-function literalElements(written: number[]): Element[] {
+function literalElements(written: number[], strict: boolean): Element[] {
   const elements: Element[] = [];
   let spaced = false;
   for (let index = 0; index < written.length; index++) {
     const codePoint = written[index];
+    if (strict) {
+      // Every character as it is written: only its case is free.
+      const char = element(KIND_CHAR);
+      char.alternatives = [[fold(codePoint)]];
+      elements.push(char);
+      continue;
+    }
     if (isWhitespace(codePoint)) {
       if (!spaced) {
         elements.push(element(KIND_SPACES));
@@ -274,18 +311,33 @@ function zeros(count: number): number[] {
   return list;
 }
 
+/** The most places a search remembers failures in: beyond it, it searches without remembering. */
+const MOST_REMEMBERED = 1 << 22;
+
+/**
+ * Where a search of one value has failed: a place per element and position. An element that could not be matched
+ * from a position cannot be matched from it later either, however the search got there, so it is not tried again.
+ * This changes no answer; without it, wildcards make a search try the same places over and over.
+ */
+function failures(elements: Element[], text: Text, remembers: boolean): Uint8Array | null {
+  const places = elements.length * (text.folded.length + 1);
+  return remembers && places <= MOST_REMEMBERED ? new Uint8Array(places) : null;
+}
+
 /**
  * The end of the match of `elements` that starts at `start`, or -1. `positions` gets where each element begins and,
  * last, where the match ends; `tried` is the matcher's own memory. Both need a place per element and one more.
+ * `failed` is failures() for this value, or null.
  *
  * The elements are matched one after another. Each remembers what it tries next: when a later element fails, the one
  * before it tries its next possibility (the next alternative; less whitespace; more, or less, of a wildcard), and
  * when it has none left, the one before that does. So the first complete possibility in that order is found.
  * There is no recursion: how long a query is does not limit what can be searched.
  */
-function run(elements: Element[], text: Text, start: number, positions: number[], tried: number[]): number {
+function run(elements: Element[], text: Text, start: number, positions: number[], tried: number[], failed: Uint8Array | null): number {
   const count = elements.length;
   const length = text.folded.length;
+  const width = length + 1;
   let index = 0;
   let entering = true;
   positions[0] = start;
@@ -296,7 +348,9 @@ function run(elements: Element[], text: Text, start: number, positions: number[]
     const current = elements[index];
     const position = positions[index];
     let end = -1;
-    if (current.kind === KIND_CHAR) {
+    if (entering && failed !== null && failed[index * width + position] === 1) {
+      // Known to fail from here.
+    } else if (current.kind === KIND_CHAR) {
       // tried: the next alternative.
       let alternative = entering ? 0 : tried[index];
       while (alternative < current.alternatives.length && end < 0) {
@@ -362,6 +416,9 @@ function run(elements: Element[], text: Text, start: number, positions: number[]
       positions[index] = end;
       entering = true;
     } else {
+      if (failed !== null) {
+        failed[index * width + position] = 1;
+      }
       index--;
       entering = false;
     }
@@ -373,8 +430,9 @@ function run(elements: Element[], text: Text, start: number, positions: number[]
 function matchesFrom(elements: Element[], text: Text, position: number): boolean {
   const positions = zeros(elements.length + 1);
   const tried = zeros(elements.length + 1);
+  const failed = failures(elements, text, remembersFailures(elements));
   for (let at = position; at <= text.folded.length; at++) {
-    if (run(elements, text, at, positions, tried) >= 0) {
+    if (run(elements, text, at, positions, tried, failed) >= 0) {
       return true;
     }
   }
@@ -383,10 +441,10 @@ function matchesFrom(elements: Element[], text: Text, position: number): boolean
 
 /**
  * The pattern's match that starts at `start`: where each piece starts and, last, where the match ends; null without
- * one. `positions` and `tried` are run's.
+ * one. `positions`, `tried` and `failed` are run's.
  */
-function matchAt(pattern: Pattern, text: Text, start: number, positions: number[], tried: number[]): number[] | null {
-  const end = run(pattern.elements, text, start, positions, tried);
+function matchAt(pattern: Pattern, text: Text, start: number, positions: number[], tried: number[], failed: Uint8Array | null): number[] | null {
+  const end = run(pattern.elements, text, start, positions, tried, failed);
   if (end < 0) {
     return null;
   }
@@ -400,17 +458,117 @@ function matchAt(pattern: Pattern, text: Text, start: number, positions: number[
   return bounds;
 }
 
-/** The first match of the pattern at or after `from` (see matchAt); null without one. */
-function find(pattern: Pattern, text: Text, from: number): number[] | null {
-  const positions = zeros(pattern.elements.length + 1);
-  const tried = zeros(pattern.elements.length + 1);
-  for (let start = from; start <= text.folded.length; start++) {
-    const bounds = matchAt(pattern, text, start, positions, tried);
-    if (bounds !== null) {
-      return bounds;
+/**
+ * The units a match of the elements can begin with, or null when it can begin with anything (or with nothing):
+ * a position with another unit need not be tried.
+ */
+function firstUnits(elements: Element[]): number[] | null {
+  if (elements.length === 0 || elements[0].kind !== KIND_CHAR) {
+    return null;
+  }
+  const units: number[] = [];
+  const alternatives = elements[0].alternatives;
+  for (let index = 0; index < alternatives.length; index++) {
+    if (alternatives[index].length === 0 || alternatives[index][0] === ANY_WHITESPACE) {
+      return null;
+    }
+    units.push(alternatives[index][0]);
+  }
+  return units;
+}
+
+/** Whether a match can begin at `start`, by firstUnits. */
+function canBegin(first: number[] | null, text: Text, start: number): boolean {
+  if (first === null) {
+    return true;
+  }
+  if (start >= text.folded.length) {
+    return false;
+  }
+  const unit = text.folded[start];
+  for (let index = 0; index < first.length; index++) {
+    if (first[index] === unit) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** The first match of the elements at or after `from`, as its start and end; null without one. */
+function find(elements: Element[], text: Text, from: number, remembers: boolean): [number, number] | null {
+  const first = firstUnits(elements);
+  let start = from;
+  while (start <= text.folded.length && !canBegin(first, text, start)) {
+    start++;
+  }
+  if (start > text.folded.length) {
+    return null;
+  }
+  const positions = zeros(elements.length + 1);
+  const tried = zeros(elements.length + 1);
+  const failed = failures(elements, text, remembers);
+  for (; start <= text.folded.length; start++) {
+    if (!canBegin(first, text, start)) {
+      continue;
+    }
+    const end = run(elements, text, start, positions, tried, failed);
+    if (end >= 0) {
+      return [start, end];
     }
   }
   return null;
+}
+
+/**
+ * Whether the value has the text every match needs (Pattern.required): checked on the value as it is, before it is
+ * decoded, so most values that cannot match cost one scan. An ASCII character is only ever its own unit or that of
+ * its other case, so the units a match needs are in the value as these characters, next to each other.
+ */
+function hasRequired(value: string, required: string): boolean {
+  return required === "" || value.toLowerCase().includes(required);
+}
+
+/** Elements that may cover different lengths from which a search remembers failures, even without a wildcard. */
+const MOST_VARYING = 6;
+
+/**
+ * Whether a search for these elements should remember where it failed: with a wildcard, or with enough elements that
+ * may cover different lengths (optional spacing, `ö` as nothing, `o` or `oe`), whose ways through a value that almost
+ * matches multiply. Fewer such elements cannot take long, and remembering costs more than it saves.
+ */
+function remembersFailures(elements: Element[]): boolean {
+  let varying = 0;
+  for (let index = 0; index < elements.length; index++) {
+    const current = elements[index];
+    if (current.kind === KIND_LAZY || current.kind === KIND_GREEDY) {
+      return true;
+    }
+    if (current.kind === KIND_SPACES || (current.kind === KIND_CHAR && current.alternatives.some((alternative) => alternative.length !== current.alternatives[0].length))) {
+      varying++;
+      if (varying >= MOST_VARYING) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** The longest run of elements that are one ASCII character without alternatives, as text. */
+function requiredText(elements: Element[]): string {
+  let longest = "";
+  let current = "";
+  for (let index = 0; index < elements.length; index++) {
+    const alternatives = elements[index].alternatives;
+    if (elements[index].kind === KIND_CHAR && alternatives.length === 1 && alternatives[0].length === 1 && alternatives[0][0] >= 0 && alternatives[0][0] < 0x80) {
+      current += String.fromCharCode(alternatives[0][0]);
+      if (current.length > longest.length) {
+        longest = current;
+      }
+    } else {
+      current = "";
+    }
+  }
+  return longest;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -949,19 +1107,27 @@ function emptyPiece(): Element[] {
   return [nothing];
 }
 
+function newPattern(searchType: SearchType, columns: number[] | null): Pattern {
+  return { elements: [], wildcards: [], text: [], searchType, columns, comparison: null, inverted: false, strict: [], required: "", remembers: false };
+}
+
 /** A term's text (code points and markers) as a pattern in `columns`. */
 function buildPattern(text: number[], startsWith: boolean, endsWith: boolean, columns: number[] | null): Pattern {
-  const pattern: Pattern = { elements: [], wildcards: [], text: [], searchType: SearchType.contains, columns, comparison: null, inverted: false };
-  const addPiece = (elements: Element[], wildcard: boolean) => {
+  const pattern = newPattern(SearchType.contains, columns);
+  // A piece: its elements as the search matches them, and as a direct match has them.
+  const addPiece = (elements: Element[], strict: Element[], wildcard: boolean) => {
     elements[0].piece = pattern.wildcards.length;
     pattern.wildcards.push(wildcard);
     for (let index = 0; index < elements.length; index++) {
       pattern.elements.push(elements[index]);
     }
+    for (let index = 0; index < strict.length; index++) {
+      pattern.strict.push(strict[index]);
+    }
   };
   const addWritten = (written: number[]) => {
-    const elements = literalElements(written);
-    addPiece(elements.length > 0 ? elements : emptyPiece(), false);
+    const elements = literalElements(written, false);
+    addPiece(elements.length > 0 ? elements : emptyPiece(), literalElements(written, true), false);
     for (let index = 0; index < written.length; index++) {
       pattern.text.push(fold(written[index]));
     }
@@ -981,9 +1147,9 @@ function buildPattern(text: number[], startsWith: boolean, endsWith: boolean, co
 
   // An exclusion with nothing before it holds at the end of any value, so it is read from the value's start.
   if (startsWith) {
-    addPiece([element(KIND_START), element(KIND_SPACES)], false);
+    addPiece([element(KIND_START), element(KIND_SPACES)], [element(KIND_START), element(KIND_SPACES)], false);
   } else if (markers.length > 0 && markers[0] === MARK_NOT_AFTER && parts[0].length === 0) {
-    addPiece([element(KIND_START)], false);
+    addPiece([element(KIND_START)], [element(KIND_START)], false);
   }
   addWritten(parts[0]);
   for (let index = 0; index < markers.length; index++) {
@@ -992,18 +1158,23 @@ function buildPattern(text: number[], startsWith: boolean, endsWith: boolean, co
       const excluded = trimUnits(parts[index + 1]);
       if (excluded.length > 0) {
         const notAfter = element(KIND_NOT_AFTER);
-        notAfter.excluded = literalElements(excluded);
-        addPiece([notAfter], false);
+        notAfter.excluded = literalElements(excluded, false);
+        const strict = element(KIND_NOT_AFTER);
+        strict.excluded = notAfter.excluded;
+        addPiece([notAfter], [strict], false);
       }
     } else {
-      addPiece([element(markers[index] === MARK_GREEDY ? KIND_GREEDY : KIND_LAZY)], true);
+      const kind = markers[index] === MARK_GREEDY ? KIND_GREEDY : KIND_LAZY;
+      addPiece([element(kind)], [element(kind)], true);
       addWritten(parts[index + 1]);
     }
   }
   if (endsWith) {
-    addPiece([element(KIND_SPACES), element(KIND_END)], false);
+    addPiece([element(KIND_SPACES), element(KIND_END)], [element(KIND_SPACES), element(KIND_END)], false);
   }
   pattern.searchType = termSearchType(markers.length > 0, startsWith, endsWith);
+  pattern.required = requiredText(pattern.elements);
+  pattern.remembers = remembersFailures(pattern.elements);
   return pattern;
 }
 
@@ -1034,12 +1205,17 @@ interface ComparisonTerm {
 
 /** `name < value`, with or without a colon after the name, the name starting at `from`: the shortest name that fits. */
 function comparisonFrom(body: number[], from: number): ComparisonTerm | null {
+  // Where the whitespace at or after the name's end stops: found once per run of whitespace, not once per name.
+  let afterSpace = -1;
   for (let nameEnd = from + 1; nameEnd <= body.length; nameEnd++) {
     const last = body[nameEnd - 1];
     if (last === 0x3c || last === 0x3e || last === 0x3a) {
       return null;
     }
-    let at = skipWhitespace(body, nameEnd);
+    if (nameEnd >= afterSpace) {
+      afterSpace = skipWhitespace(body, nameEnd);
+    }
+    let at = afterSpace;
     if (at < body.length && body[at] === 0x3a) {
       at = skipWhitespace(body, at + 1);
     }
@@ -1147,7 +1323,8 @@ function parseTerm(source: number[], columns: ParsedColumn[]): Term | null {
         if (operand.length === 0) {
           return null;
         }
-        const pattern: Pattern = { elements: [], wildcards: [], text: [], searchType: SearchType.equals, columns: named, comparison: { operator: comparison.operator, operand }, inverted: false };
+        const pattern = newPattern(SearchType.equals, named);
+        pattern.comparison = { operator: comparison.operator, operand };
         return { patterns: [pattern], negated };
       }
     }
@@ -1243,7 +1420,20 @@ export interface Query {
   columnKeys: string[];
   /** Nothing but whitespace and "|". */
   blank: boolean;
+  /** See Options. */
+  looseWeight: number;
 }
+
+/** How a query ranks. */
+export interface Options {
+  /**
+   * Multiplies the similarity of a match that is not direct: found only through an optional accent, optional
+   * spacing or another alternative of what was written. 0.9 when not given; 1 ranks such matches as direct ones.
+   */
+  looseWeight?: number;
+}
+
+const LOOSE_WEIGHT = 0.9;
 
 function parseColumns(columns: readonly Column[]): ParsedColumn[] {
   const parsed: ParsedColumn[] = [];
@@ -1268,7 +1458,7 @@ function columnKeys(columns: readonly Column[]): string[] {
 }
 
 /** The query in the search syntax. `columns` describes a row's values in order. */
-export function compile(query: string, columns: readonly Column[]): Query {
+export function compile(query: string, columns: readonly Column[], options?: Options): Query {
   const units = decode(query).raw;
   const parsedColumns = parseColumns(columns);
   const ranges = splitParts(units);
@@ -1286,14 +1476,14 @@ export function compile(query: string, columns: readonly Column[]): Query {
       parts.push(terms);
     }
   }
-  return { parts, columns: parsedColumns, columnKeys: columnKeys(columns), blank: ranges.length === 0 };
+  return { parts, columns: parsedColumns, columnKeys: columnKeys(columns), blank: ranges.length === 0, looseWeight: options?.looseWeight ?? LOOSE_WEIGHT };
 }
 
 /**
  * The query as plain text: each "|" part is searched as it is written, by one search type (contains, equals,
  * notEquals, startsWith or endsWith) in the columns that are not `namedOnly`.
  */
-export function compileLiteral(query: string, searchType: LiteralSearchType, columns: readonly Column[]): Query {
+export function compileLiteral(query: string, searchType: LiteralSearchType, columns: readonly Column[], options?: Options): Query {
   if ((searchType as SearchType) === SearchType.regex || !Object.prototype.hasOwnProperty.call(SearchType, searchType)) {
     throw new RangeError(`Not a search type for plain text: ${String(searchType)}`);
   }
@@ -1302,21 +1492,35 @@ export function compileLiteral(query: string, searchType: LiteralSearchType, col
   const parts: Term[][] = [];
   for (let index = 0; index < ranges.length; index++) {
     const written = units.slice(ranges[index][0], ranges[index][1]);
-    const pattern: Pattern = { elements: [], wildcards: [false], text: foldAll(written), searchType, columns: null, comparison: null, inverted: searchType === SearchType.notEquals };
-    if (searchType === SearchType.startsWith || searchType === SearchType.equals || searchType === SearchType.notEquals) {
+    const pattern = newPattern(searchType, null);
+    pattern.wildcards = [false];
+    pattern.text = foldAll(written);
+    pattern.inverted = searchType === SearchType.notEquals;
+    const atStart = searchType === SearchType.startsWith || searchType === SearchType.equals || searchType === SearchType.notEquals;
+    const atEnd = searchType === SearchType.endsWith || searchType === SearchType.equals || searchType === SearchType.notEquals;
+    if (atStart) {
       pattern.elements.push(element(KIND_START));
+      pattern.strict.push(element(KIND_START));
     }
-    const elements = literalElements(written);
+    const elements = literalElements(written, false);
     for (let unit = 0; unit < elements.length; unit++) {
       pattern.elements.push(elements[unit]);
     }
-    if (searchType === SearchType.endsWith || searchType === SearchType.equals || searchType === SearchType.notEquals) {
+    const strict = literalElements(written, true);
+    for (let unit = 0; unit < strict.length; unit++) {
+      pattern.strict.push(strict[unit]);
+    }
+    if (atEnd) {
       pattern.elements.push(element(KIND_END));
+      pattern.strict.push(element(KIND_END));
     }
     pattern.elements[0].piece = 0;
+    // A value without the text matches a notEquals pattern, so nothing can be required of it.
+    pattern.required = pattern.inverted ? "" : requiredText(pattern.elements);
+    pattern.remembers = remembersFailures(pattern.elements);
     parts.push([{ patterns: [pattern], negated: false }]);
   }
-  return { parts, columns: parseColumns(columns), columnKeys: columnKeys(columns), blank: ranges.length === 0 };
+  return { parts, columns: parseColumns(columns), columnKeys: columnKeys(columns), blank: ranges.length === 0, looseWeight: options?.looseWeight ?? LOOSE_WEIGHT };
 }
 
 /** The query's "|" parts as text: trimmed, without empty ones. */
@@ -1366,15 +1570,21 @@ function searchesColumn(pattern: Pattern, query: Query, column: number): boolean
 
 const EMPTY: Text = { raw: [], folded: [], offsets: [0] };
 
-/** Whether the pattern matches the value. A missing value (null) is tested by a comparison only, as empty. */
-function testPattern(pattern: Pattern, text: Text | null): boolean {
+/**
+ * Whether the pattern matches the row's value at `column`. A missing value (null) is tested by a comparison only,
+ * as empty. A value without the text the pattern requires is not decoded.
+ */
+function testPattern(pattern: Pattern, row: Row, column: number): boolean {
   if (pattern.comparison !== null) {
+    const text = textAt(row, column);
     return holds(pattern.comparison, text === null ? EMPTY : text);
   }
-  if (text === null) {
+  const value = column < row.values.length ? row.values[column] : null;
+  if (value === null || value === undefined || !hasRequired(value, pattern.required)) {
     return false;
   }
-  return (find(pattern, text, 0) !== null) !== pattern.inverted;
+  const text = textAt(row, column);
+  return text !== null && (find(pattern.elements, text, 0, pattern.remembers) !== null) !== pattern.inverted;
 }
 
 /**
@@ -1386,7 +1596,7 @@ function termMatches(term: Term, query: Query, row: Row): boolean {
   for (let index = 0; index < term.patterns.length; index++) {
     const pattern = term.patterns[index];
     for (let column = 0; column < count; column++) {
-      if (searchesColumn(pattern, query, column) && testPattern(pattern, textAt(row, column))) {
+      if (searchesColumn(pattern, query, column) && testPattern(pattern, row, column)) {
         return !term.negated;
       }
     }
@@ -1422,48 +1632,55 @@ export interface Score {
   similarity: number;
 }
 
-/** How alike the value and what the pattern found in it are: 1 for the value itself, less the less of it matched. */
-function similarityOf(pattern: Pattern, text: Text): number {
-  if (pattern.comparison !== null || pattern.searchType === SearchType.equals) {
+/**
+ * How alike the value and what the pattern found in it are: 1 for the value itself, less the less of it matched and
+ * the further in the match is. A match of exactly what was written (a direct match) counts in full; one found only
+ * through an optional accent or spacing is multiplied by `looseWeight`.
+ */
+function similarityOf(pattern: Pattern, text: Text, looseWeight: number): number {
+  if (pattern.comparison !== null) {
     return 1;
   }
   const length = text.raw.length;
   const ratio = length === 0 ? 1 : Math.min(1, pattern.text.length / length);
-  if (pattern.searchType === SearchType.startsWith) {
-    return 0.95 + ratio * 0.05;
-  }
-  if (pattern.searchType === SearchType.endsWith) {
-    return 0.85 + ratio * 0.15;
-  }
-  if (pattern.searchType === SearchType.regex) {
-    return 0.5 + ratio * 0.5;
-  }
   if (pattern.searchType === SearchType.notEquals) {
     return ratio;
   }
-  if (sameUnits(text.folded, pattern.text)) {
-    return 1;
+  const direct = find(pattern.strict, text, 0, pattern.remembers);
+  let similarity = 1;
+  if (pattern.searchType === SearchType.startsWith) {
+    similarity = 0.95 + ratio * 0.05;
+  } else if (pattern.searchType === SearchType.endsWith) {
+    similarity = 0.85 + ratio * 0.15;
+  } else if (pattern.searchType === SearchType.regex) {
+    similarity = 0.5 + ratio * 0.5;
+  } else if (pattern.searchType === SearchType.contains && !sameUnits(text.folded, pattern.text)) {
+    // The direct match when there is one; else the first match that covers something. A match of nothing (every
+    // written character was optional) ranks lowest.
+    let span = direct;
+    if (span === null || span[1] === span[0]) {
+      span = find(pattern.elements, text, 0, pattern.remembers);
+      while (span !== null && span[1] === span[0]) {
+        span = find(pattern.elements, text, span[0] + 1, pattern.remembers);
+      }
+    }
+    if (span === null) {
+      similarity = 0.3;
+    } else {
+      const start = span[0];
+      const matched = (span[1] - start) / length;
+      if (start === 0) {
+        similarity = 0.9 + matched * 0.1;
+      } else if (text.raw[start - 1] === 0x20) {
+        similarity = 0.8 + matched * 0.2;
+      } else {
+        const base = 0.7 + matched * 0.3;
+        const penalty = (start / length) * 0.5;
+        similarity = Math.max(0.3, base * (1 - penalty));
+      }
+    }
   }
-  // The first match that covers something; a match of nothing (every written character was optional) ranks lowest.
-  let bounds = find(pattern, text, 0);
-  while (bounds !== null && bounds[bounds.length - 1] === bounds[0]) {
-    bounds = find(pattern, text, bounds[0] + 1);
-  }
-  if (bounds === null) {
-    return 0.3;
-  }
-  const start = bounds[0];
-  const end = bounds[bounds.length - 1];
-  const matched = (end - start) / length;
-  if (start === 0) {
-    return 0.9 + matched * 0.1;
-  }
-  if (text.raw[start - 1] === 0x20) {
-    return 0.8 + matched * 0.2;
-  }
-  const base = 0.7 + matched * 0.3;
-  const penalty = (start / length) * 0.5;
-  return Math.max(0.3, base * (1 - penalty));
+  return direct !== null ? similarity : similarity * looseWeight;
 }
 
 function scoreTerm(term: Term, query: Query, row: Row): Score | null {
@@ -1477,9 +1694,9 @@ function scoreTerm(term: Term, query: Query, row: Row): Score | null {
       if (!searchesColumn(pattern, query, column)) {
         continue;
       }
-      const text = textAt(row, column);
-      if (testPattern(pattern, text)) {
-        return { column, similarity: similarityOf(pattern, text === null ? EMPTY : text) * query.columns[column].weight };
+      if (testPattern(pattern, row, column)) {
+        const text = textAt(row, column);
+        return { column, similarity: similarityOf(pattern, text === null ? EMPTY : text, query.looseWeight) * query.columns[column].weight };
       }
     }
   }
@@ -1582,8 +1799,14 @@ export function literalHighlight(query: string): Highlight | null {
     if (written.length < MIN_MARKED_LENGTH) {
       continue;
     }
-    const pattern: Pattern = { elements: literalElements(written), wildcards: [false], text: foldAll(written), searchType: SearchType.contains, columns: null, comparison: null, inverted: false };
+    const pattern = newPattern(SearchType.contains, null);
+    pattern.elements = literalElements(written, false);
+    pattern.strict = literalElements(written, true);
+    pattern.wildcards = [false];
+    pattern.text = foldAll(written);
     pattern.elements[0].piece = 0;
+    pattern.required = requiredText(pattern.elements);
+    pattern.remembers = remembersFailures(pattern.elements);
     marked.patterns.push(pattern);
   }
   return marked.patterns.length === 0 ? null : marked;
@@ -1594,8 +1817,18 @@ export function literalHighlight(query: string): Highlight | null {
  * the patterns, piece by piece, telling what a wildcard covered from the written text.
  */
 export function marks(marked: Highlight, value: string): Mark[] {
-  const text = decode(value);
   const found: Mark[] = [];
+  // Only the patterns whose required text the value has can match it.
+  const patterns: Pattern[] = [];
+  for (let index = 0; index < marked.patterns.length; index++) {
+    if (hasRequired(value, marked.patterns[index].required)) {
+      patterns.push(marked.patterns[index]);
+    }
+  }
+  if (patterns.length === 0 && marked.comparisons.length === 0) {
+    return found;
+  }
+  const text = decode(value);
   if (!isEmptyText(text)) {
     for (let index = 0; index < marked.comparisons.length; index++) {
       if (holds(marked.comparisons[index], text)) {
@@ -1608,19 +1841,25 @@ export function marks(marked: Highlight, value: string): Mark[] {
   const length = text.raw.length;
   const positions: number[][] = [];
   const tried: number[][] = [];
-  for (let index = 0; index < marked.patterns.length; index++) {
-    positions.push(zeros(marked.patterns[index].elements.length + 1));
-    tried.push(zeros(marked.patterns[index].elements.length + 1));
+  const failed: (Uint8Array | null)[] = [];
+  const first: (number[] | null)[] = [];
+  for (let index = 0; index < patterns.length; index++) {
+    first.push(firstUnits(patterns[index].elements));
+    positions.push(zeros(patterns[index].elements.length + 1));
+    tried.push(zeros(patterns[index].elements.length + 1));
+    failed.push(failures(patterns[index].elements, text, patterns[index].remembers));
   }
   let from = 0;
-  while (from <= length && marked.patterns.length > 0) {
+  while (from <= length && patterns.length > 0) {
     // The leftmost match; at the same place, the first pattern's.
     let bounds: number[] | null = null;
-    let pattern = marked.patterns[0];
+    let pattern = patterns[0];
     for (let start = from; start <= length && bounds === null; start++) {
-      for (let index = 0; index < marked.patterns.length && bounds === null; index++) {
-        pattern = marked.patterns[index];
-        bounds = matchAt(pattern, text, start, positions[index], tried[index]);
+      for (let index = 0; index < patterns.length && bounds === null; index++) {
+        pattern = patterns[index];
+        if (canBegin(first[index], text, start)) {
+          bounds = matchAt(pattern, text, start, positions[index], tried[index], failed[index]);
+        }
       }
     }
     if (bounds === null) {

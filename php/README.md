@@ -41,6 +41,15 @@ $score->column;                                      // 0
 $score->similarity;                                  // 0.927…; null instead of a Score when the row does not match
 ```
 
+A match of exactly what was written (whatever the case) is a direct match and ranks in full. One found only through
+an optional accent or optional spacing is multiplied by the query's loose weight, 0.9 unless given, so `goteborg`
+ranks Goteborg before Göteborg. Both `compile()` and `compileLiteral()` take it as their last parameter:
+
+```php
+Query::compile("goteborg", $columns)->score([null, "Göteborg", null])->similarity;                    // 0.45: 1 × 0.9 × the column's 0.5
+Query::compile("goteborg", $columns, looseWeight: 1.0)->score([null, "Göteborg", null])->similarity;  // 0.5: ranked as a direct match
+```
+
 A search box with its own "contains / equals / …" choice searches plain text, without the syntax:
 
 ```php

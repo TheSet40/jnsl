@@ -39,3 +39,4 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: node tests/run-all.mjs
+      - run: node tests/every-letter.mjs

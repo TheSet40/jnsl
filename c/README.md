@@ -67,6 +67,7 @@ written: "Oslo"
 |---|---|
 | `jnsl_search_compile(query, length, columns, column_count)` | a query in the search syntax |
 | `jnsl_search_compile_literal(query, length, columns, column_count, type)` | a query as plain text: `JNSL_SEARCH_CONTAINS`, `_EQUALS`, `_NOT_EQUALS`, `_STARTS_WITH`, `_ENDS_WITH` |
+| `jnsl_search_compile_with_options(…, options)`, `jnsl_search_compile_literal_with_options(…, type, options)` | the same with `jnsl_search_options` (the loose weight); `NULL` options are the defaults |
 | `jnsl_search_matches(query, values, value_count)` | whether a row matches |
 | `jnsl_search_score(query, values, value_count, &column, &similarity)` | the row's matched column and similarity; false when it does not match |
 | `jnsl_search_highlight(query, column_key, key_length)` | what the query marks, in any text (a `NULL` key) or in a column's; `NULL` when nothing |
@@ -90,10 +91,26 @@ The header documents each of them, and the syntax.
   the function `jnsl_search_highlight`. A highlight owns copies of what it needs, so it may outlive its query.
 - **Nothing is shared or global.** A compiled query and a highlight are never changed by the functions that read
   them, so any number of threads may use the same one at once.
+- **Ranking.** A match of exactly what was written, whatever its case (a direct match), ranks in full; one found
+  only through an optional accent or optional spacing (`goteborg` for Göteborg, `post nord` for PostNord) is
+  multiplied by the query's loose weight, 0.9 unless given:
+
+  ```c
+  jnsl_search_options options = JNSL_SEARCH_DEFAULT_OPTIONS;
+  options.loose_weight = 1.0; /* rank such matches as direct ones */
+  jnsl_search_query *query = jnsl_search_compile_with_options(typed, strlen(typed), columns, 3, &options);
+  ```
+
+  Begin with `JNSL_SEARCH_DEFAULT_OPTIONS`: options that are all zero bytes have the loose weight 0.
 - **When memory runs out**, a function that returns a pointer returns `NULL`, one that returns a count 0 and one
   that returns a truth value false; nothing leaks.
-- **A query may be of any length.** Nothing recurses, and what a call needs beyond its arguments is on the heap, in
-  proportion to the query and the value, so a long query or value cannot overflow the stack.
+- **A query may be of any length.** Nothing recurses, and a call uses a fixed amount of stack (16 KB of room for
+  what it decodes, `JNSL_SEARCH_CALL_ROOM` when `search.c` is compiled; what does not fit is allocated), so a long
+  query or value cannot overflow the stack.
+- **Most calls allocate nothing.** A value is decoded only when a term needs it, and not at all when it lacks the
+  plain ASCII text every match of the term has (`dhl` in `dhl*oslo`), which is checked on its bytes; a pattern
+  with a wildcard remembers where it failed in a value, so nested wildcards do not try the same places again.
+  None of this changes an answer.
 - **Similarities are bit-identical** only when the compiler does not fuse a multiplication and an addition into one
   operation. `CMakeLists.txt` sees to that (`-ffp-contract=off`, `/fp:precise`) and `search.c` says so itself where
   a pragma exists for it (Clang, MSVC). If you compile `search.c` on your own with GCC, pass `-ffp-contract=off`:

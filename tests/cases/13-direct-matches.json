@@ -1,0 +1,153 @@
+[
+  {
+    "name": "a match of exactly what was written ranks in full, a looser one by the loose weight",
+    "columns": [{"key":"name"}],
+    "rows": [
+      ["Goteborg"],
+      ["Göteborg"],
+      ["Goteborg AB"],
+      ["Göteborg AB"],
+      ["Göteborg o"],
+      ["Goteborg ö"],
+      ["PostNord"],
+      ["Post Nord"],
+      ["DHL"],
+      ["Malmö"],
+      ["Malm"],
+      [null]
+    ],
+    "checks": [
+      {"name":"the value itself; the same with an optional accent; at the start of a longer value, direct and loose","query":"goteborg","scores":[[0,0,1],[1,0,0.9],[2,0,0.9727272727272728],[3,0,0.8754545454545455],[4,0,0.882],[5,0,0.98]]},
+      {"name":"an accent that is written is direct where the value has it","query":"göteborg","scores":[[0,0,0.9],[1,0,1],[2,0,0.8754545454545455],[3,0,0.9727272727272728],[4,0,0.98],[5,0,0.882]]},
+      {"name":"the direct match is the one that ranks, though a looser one comes first","query":"o","scores":[[0,0,0.6914062499999999],[1,0,0.5070312499999999],[2,0,0.6942148760330578],[3,0,0.5619834710743801],[4,0,0.5475],[5,0,0.6935],[6,0,0.6914062499999999],[7,0,0.6925925925925925],[9,0,0.4104]]},
+      {"name":"a written accent: direct at a word's start; elsewhere whatever stands for it, loosely","query":"ö","scores":[[0,0,0.6222656249999999],[1,0,0.6914062499999999],[2,0,0.624793388429752],[3,0,0.6942148760330578],[4,0,0.6935],[5,0,0.8200000000000001],[6,0,0.6222656249999999],[7,0,0.6233333333333333],[8,0,0.27],[9,0,0.45599999999999996],[10,0,0.27]]},
+      {"name":"spacing that is written but not there is loose","query":"post nord","scores":[[6,0,0.9],[7,0,1]]},
+      {"name":"camel case: as written is direct, with the implied space loose","query":"postNord","scores":[[6,0,1],[7,0,0.9]]},
+      {"name":"case is never loose","query":"dhl","scores":[[8,0,1]]},
+      {"name":"an optional letter that is not there","query":"malmö","scores":[[9,0,1],[10,0,0.9]]},
+      {"name":"starts with","query":"^goteborg","scores":[[0,0,1],[1,0,0.9],[2,0,0.9863636363636363],[3,0,0.8877272727272727],[4,0,0.891],[5,0,0.99]]},
+      {"name":"ends with","query":"borg$","scores":[[0,0,0.9249999999999999],[1,0,0.9249999999999999]]},
+      {"name":"exactly","query":"^goteborg$","scores":[[0,0,1],[1,0,0.9]]},
+      {"name":"with a wildcard","query":"go*borg","scores":[[0,0,0.875],[1,0,0.7875],[2,0,0.7727272727272727],[3,0,0.6954545454545454],[4,0,0.7200000000000001],[5,0,0.8]]},
+      {"name":"a comparison and an excluded term are not matches of text","query":"name >= goteborg & !zz","scores":[[0,0,1],[1,0,1],[2,0,1],[3,0,1],[4,0,1],[5,0,1],[6,0,1],[7,0,1],[9,0,1],[10,0,1]]},
+      {"name":"as plain text: contains","query":"goteborg","type":"contains","scores":[[0,0,1],[1,0,0.9],[2,0,0.9727272727272728],[3,0,0.8754545454545455],[4,0,0.882],[5,0,0.98]]},
+      {"name":"as plain text: equals","query":"goteborg","type":"equals","scores":[[0,0,1],[1,0,0.9]]},
+      {"name":"as plain text: starts with","query":"goteborg","type":"startsWith","scores":[[0,0,1],[1,0,0.9],[2,0,0.9863636363636363],[3,0,0.8877272727272727],[4,0,0.891],[5,0,0.99]]},
+      {"name":"as plain text: not equals has no match to be direct","query":"goteborg","type":"notEquals","scores":[[2,0,0.7272727272727273],[3,0,0.7272727272727273],[4,0,0.8],[5,0,0.8],[6,0,1],[7,0,0.8888888888888888],[8,0,1],[9,0,1],[10,0,1]]},
+      {"name":"the same rows match whatever ranks","query":"goteborg","matches":[0,1,2,3,4,5]}
+    ]
+  },
+  {
+    "name": "the loose weight 1",
+    "looseWeight": 1,
+    "columns": [{"key":"name"}],
+    "rows": [
+      ["Goteborg"],
+      ["Göteborg"],
+      ["Goteborg AB"],
+      ["Göteborg AB"],
+      ["Göteborg o"],
+      ["Goteborg ö"],
+      ["PostNord"],
+      ["Post Nord"],
+      ["DHL"],
+      ["Malmö"],
+      ["Malm"],
+      [null]
+    ],
+    "checks": [
+      {"query":"goteborg","scores":[[0,0,1],[1,0,1],[2,0,0.9727272727272728],[3,0,0.9727272727272728],[4,0,0.98],[5,0,0.98]]},
+      {"query":"^goteborg$","scores":[[0,0,1],[1,0,1]]},
+      {"query":"goteborg","type":"equals","scores":[[0,0,1],[1,0,1]]},
+      {"query":"ö","scores":[[0,0,0.6914062499999999],[1,0,0.6914062499999999],[2,0,0.6942148760330578],[3,0,0.6942148760330578],[4,0,0.6935],[5,0,0.8200000000000001],[6,0,0.6914062499999999],[7,0,0.6925925925925925],[8,0,0.3],[9,0,0.45599999999999996],[10,0,0.3]]}
+    ]
+  },
+  {
+    "name": "the loose weight 0.5",
+    "looseWeight": 0.5,
+    "columns": [{"key":"name"}],
+    "rows": [
+      ["Goteborg"],
+      ["Göteborg"],
+      ["Goteborg AB"],
+      ["Göteborg AB"],
+      ["Göteborg o"],
+      ["Goteborg ö"],
+      ["PostNord"],
+      ["Post Nord"],
+      ["DHL"],
+      ["Malmö"],
+      ["Malm"],
+      [null]
+    ],
+    "checks": [
+      {"query":"goteborg","scores":[[0,0,1],[1,0,0.5],[2,0,0.9727272727272728],[3,0,0.4863636363636364],[4,0,0.49],[5,0,0.98]]},
+      {"query":"^goteborg$","scores":[[0,0,1],[1,0,0.5]]},
+      {"query":"goteborg","type":"equals","scores":[[0,0,1],[1,0,0.5]]},
+      {"query":"ö","scores":[[0,0,0.34570312499999994],[1,0,0.6914062499999999],[2,0,0.3471074380165289],[3,0,0.6942148760330578],[4,0,0.6935],[5,0,0.8200000000000001],[6,0,0.34570312499999994],[7,0,0.34629629629629627],[8,0,0.15],[9,0,0.45599999999999996],[10,0,0.15]]}
+    ]
+  },
+  {
+    "name": "the loose weight 0",
+    "looseWeight": 0,
+    "columns": [{"key":"name"}],
+    "rows": [
+      ["Goteborg"],
+      ["Göteborg"],
+      ["Goteborg AB"],
+      ["Göteborg AB"],
+      ["Göteborg o"],
+      ["Goteborg ö"],
+      ["PostNord"],
+      ["Post Nord"],
+      ["DHL"],
+      ["Malmö"],
+      ["Malm"],
+      [null]
+    ],
+    "checks": [
+      {"query":"goteborg","scores":[[0,0,1],[1,0,0],[2,0,0.9727272727272728],[3,0,0],[4,0,0],[5,0,0.98]]},
+      {"query":"^goteborg$","scores":[[0,0,1],[1,0,0]]},
+      {"query":"goteborg","type":"equals","scores":[[0,0,1],[1,0,0]]},
+      {"query":"ö","scores":[[0,0,0],[1,0,0.6914062499999999],[2,0,0],[3,0,0.6942148760330578],[4,0,0.6935],[5,0,0.8200000000000001],[6,0,0],[7,0,0],[8,0,0],[9,0,0.45599999999999996],[10,0,0]]}
+    ]
+  },
+  {
+    "name": "the loose weight 2",
+    "looseWeight": 2,
+    "columns": [{"key":"name"}],
+    "rows": [
+      ["Goteborg"],
+      ["Göteborg"],
+      ["Goteborg AB"],
+      ["Göteborg AB"],
+      ["Göteborg o"],
+      ["Goteborg ö"],
+      ["PostNord"],
+      ["Post Nord"],
+      ["DHL"],
+      ["Malmö"],
+      ["Malm"],
+      [null]
+    ],
+    "checks": [
+      {"query":"goteborg","scores":[[0,0,1],[1,0,2],[2,0,0.9727272727272728],[3,0,1.9454545454545455],[4,0,1.96],[5,0,0.98]]},
+      {"query":"^goteborg$","scores":[[0,0,1],[1,0,2]]},
+      {"query":"goteborg","type":"equals","scores":[[0,0,1],[1,0,2]]},
+      {"query":"ö","scores":[[0,0,1.3828124999999998],[1,0,0.6914062499999999],[2,0,1.3884297520661155],[3,0,0.6942148760330578],[4,0,0.6935],[5,0,0.8200000000000001],[6,0,1.3828124999999998],[7,0,1.385185185185185],[8,0,0.6],[9,0,0.45599999999999996],[10,0,0.6]]}
+    ]
+  },
+  {
+    "name": "a column's weight and the loose weight both count",
+    "columns": [{"key":"name","weight":0.5}, {"key":"city","weight":3}],
+    "rows": [
+      ["Göteborg","x"],
+      ["Goteborg","x"],
+      ["x","Göteborg"],
+      ["x","Goteborg AB"]
+    ],
+    "checks": [
+      {"query":"goteborg","scores":[[0,0,0.45],[1,0,0.5],[2,1,2.7],[3,1,2.9181818181818184]]}
+    ]
+  }
+]

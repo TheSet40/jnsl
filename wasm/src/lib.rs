@@ -11,7 +11,7 @@
 
 use std::{ptr, slice};
 
-use jnsl::search::{compare_text, split_query, Column, Highlight, Query, SearchType};
+use jnsl::search::{compare_text, split_query, Column, Highlight, Options, Query, SearchType};
 
 const MISSING: u32 = u32::MAX;
 
@@ -57,8 +57,8 @@ impl<'a> Reader<'a> {
         (0..self.u32()).map(|_| self.text()).collect()
     }
 
-    /// A query, a count and then that many columns: key, header, whether it is named only, weight.
-    fn query_and_columns(&mut self) -> (&'a [u8], Vec<Column>) {
+    /// A query, a count and then that many columns (key, header, whether it is named only, weight), the loose weight.
+    fn query_and_columns(&mut self) -> (&'a [u8], Vec<Column>, Options) {
         let query = self.text().unwrap_or_default();
         let columns = (0..self.u32())
             .map(|_| {
@@ -69,7 +69,7 @@ impl<'a> Reader<'a> {
                 Column { key, name, named_only, weight }
             })
             .collect();
-        (query, columns)
+        (query, columns, Options { loose_weight: self.f64() })
     }
 }
 
@@ -108,8 +108,8 @@ pub unsafe extern "C" fn dealloc(pointer: *mut u8, length: usize) {
 #[no_mangle]
 pub unsafe extern "C" fn query_compile(input: *const u8, length: usize) -> *mut Query {
     // SAFETY: the caller's guarantee is that of `Reader::new`; the reader is dropped before this function returns.
-    let (query, columns) = unsafe { Reader::new(input, length) }.query_and_columns();
-    handle(Query::compile(query, &columns))
+    let (query, columns, options) = unsafe { Reader::new(input, length) }.query_and_columns();
+    handle(Query::compile_with(query, &columns, &options))
 }
 
 /// `search_type`: 0 contains, 1 equals, 2 not equals, 3 starts with, 4 ends with.
@@ -127,8 +127,8 @@ pub unsafe extern "C" fn query_compile_literal(input: *const u8, length: usize, 
         _ => panic!("not a search type for plain text"),
     };
     // SAFETY: the caller's guarantee is that of `Reader::new`; the reader is dropped before this function returns.
-    let (query, columns) = unsafe { Reader::new(input, length) }.query_and_columns();
-    handle(Query::compile_literal(query, search_type, &columns))
+    let (query, columns, options) = unsafe { Reader::new(input, length) }.query_and_columns();
+    handle(Query::compile_literal_with(query, search_type, &columns, &options))
 }
 
 /// # Safety
@@ -137,6 +137,34 @@ pub unsafe extern "C" fn query_compile_literal(input: *const u8, length: usize, 
 pub unsafe extern "C" fn query_is_blank(query: *const Query) -> u32 {
     // SAFETY: the address is that of a live box from `handle`, which nothing mutates.
     u32::from(unsafe { &*query }.is_blank())
+}
+
+/// What a value must contain for the query to look at it (`Query::required_at`), for each of the `columns` and
+/// then for the values beyond them: a buffer of its own length after these four bytes and then, per index, a count
+/// and that many texts, or `MISSING` alone when every value there is looked at. The wrapper frees it with `dealloc`.
+///
+/// # Safety
+/// `query` is a compiled query that has not been freed.
+#[no_mangle]
+pub unsafe extern "C" fn query_required(query: *const Query, columns: usize) -> *mut u8 {
+    // SAFETY: the address is that of a live box from `handle`, which nothing mutates.
+    let query = unsafe { &*query };
+    let mut bytes = vec![0; 4];
+    for column in 0..=columns {
+        match query.required_at(column) {
+            None => bytes.extend_from_slice(&MISSING.to_le_bytes()),
+            Some(texts) => {
+                bytes.extend_from_slice(&(texts.len() as u32).to_le_bytes());
+                for text in texts {
+                    bytes.extend_from_slice(&(text.len() as u32).to_le_bytes());
+                    bytes.extend_from_slice(text);
+                }
+            }
+        }
+    }
+    let length = (bytes.len() - 4) as u32;
+    bytes[..4].copy_from_slice(&length.to_le_bytes());
+    Box::into_raw(bytes.into_boxed_slice()).cast()
 }
 
 /// # Safety

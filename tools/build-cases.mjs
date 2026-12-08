@@ -154,7 +154,8 @@ async function record(group, check) {
   const search = await loadReference();
   const columns = group.columns ?? [];
   const rows = (group.rows ?? []).map((row) => row.map(jsValue));
-  const compile = () => check.type ? search.compileLiteral(jsValue(check.query), check.type, columns) : search.compile(jsValue(check.query), columns);
+  const options = group.looseWeight === undefined ? undefined : { looseWeight: group.looseWeight };
+  const compile = () => check.type ? search.compileLiteral(jsValue(check.query), check.type, columns, options) : search.compile(jsValue(check.query), columns, options);
   if (check.matches === "?") {
     const query = compile();
     check.matches = rows.flatMap((row, index) => search.matches(query, row) ? [index] : []);
@@ -251,6 +252,9 @@ for (const file of readdirSync(casesDir).filter((name) => name.endsWith(".json")
     }
     const groupEncoding = rowEncodings.size === 1 ? [...rowEncodings][0] : "a";
     cases.push("G");
+    if (group.looseWeight !== undefined) {
+      cases.push(`W ${bitsOf(group.looseWeight)}`);
+    }
     for (const column of group.columns ?? []) {
       cases.push(`C ${token(column.key)} ${token(column.name ?? null)} ${column.namedOnly ? 1 : 0} ${bitsOf(column.weight ?? 1)}`);
     }
@@ -289,6 +293,9 @@ function formatCases(groups) {
   const one = (value) => JSON.stringify(value);
   return "[\n" + groups.map((group) => {
     const lines = [`    "name": ${one(group.name)}`];
+    if (group.looseWeight !== undefined) {
+      lines.push(`    "looseWeight": ${one(group.looseWeight)}`);
+    }
     if (group.columns) {
       lines.push(`    "columns": [${group.columns.map(one).join(", ")}]`);
     }

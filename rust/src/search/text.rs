@@ -48,6 +48,10 @@ pub(crate) fn strip_accents(folded: i32) -> i32 {
 }
 
 pub(crate) fn is_whitespace(code_point: i32) -> bool {
+    // The table's ASCII entries, without looking them up: most units are ASCII.
+    if code_point < 0x80 {
+        return code_point == 0x20 || (0x09..=0x0d).contains(&code_point);
+    }
     WHITESPACE.contains(&code_point)
 }
 
@@ -96,27 +100,78 @@ fn sequence_at(bytes: &[u8], at: usize) -> Option<(i32, usize)> {
 /// Bytes (UTF-8) as units. Every byte that is not part of a well-formed sequence is U+FFFD. A combining mark
 /// (U+0300–U+036F) composes with the unit before it when the two have a composed form, so "o" + U+0308 is the one unit "ö".
 pub(crate) fn decode(bytes: &[u8]) -> Text {
-    let mut raw: Vec<i32> = Vec::new();
-    let mut offsets = Vec::new();
+    let mut text = Text { raw: Vec::new(), folded: Vec::new(), offsets: Vec::with_capacity(bytes.len() + 1) };
+    decode_onto(bytes, &mut text.raw, &mut text.folded, Some(&mut text.offsets));
+    text
+}
+
+/// As `decode`, without where the units are in the bytes: for text that is only searched.
+pub(crate) fn decode_text(bytes: &[u8]) -> Text {
+    let mut text = Text { raw: Vec::new(), folded: Vec::new(), offsets: Vec::new() };
+    decode_onto(bytes, &mut text.raw, &mut text.folded, None);
+    text
+}
+
+/// How many of the first bytes are ASCII, eight looked at together.
+fn ascii_run(bytes: &[u8]) -> usize {
+    let (words, rest) = bytes.as_chunks::<8>();
+    let whole =
+        words.iter().position(|word| u64::from_le_bytes(*word) & 0x8080_8080_8080_8080 != 0).unwrap_or(words.len());
+    let tail = if whole < words.len() { &words[whole][..] } else { rest };
+    whole * 8 + tail.iter().position(|&byte| byte >= 0x80).unwrap_or(tail.len())
+}
+
+/// Adds the units of the bytes to `raw` as written and to `folded` folded; `offsets` gets where each starts, and
+/// the end. What the lists already hold is other text: nothing of it composes with these units.
+pub(crate) fn decode_onto(
+    bytes: &[u8],
+    raw: &mut Vec<i32>,
+    folded: &mut Vec<i32>,
+    mut offsets: Option<&mut Vec<usize>>,
+) {
+    let first = raw.len();
+    raw.reserve(bytes.len());
+    folded.reserve(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
         let start = index;
-        let (code_point, length) = sequence_at(bytes, index).unwrap_or((REPLACEMENT, 1));
-        index += length;
-        if (FIRST_MARK..=LAST_MARK).contains(&code_point) {
-            if let Some(last) = raw.last_mut() {
-                if let Some(composed) = compose(*last, code_point) {
-                    *last = composed;
+        if bytes[index] < 0x80 {
+            // Most text, a run at a time: one byte each, nothing to compose, and the fold is the other case.
+            let run = ascii_run(&bytes[index..]);
+            let ascii = &bytes[index..index + run];
+            let units = raw.len();
+            raw.resize(units + run, 0);
+            folded.resize(units + run, 0);
+            for ((raw, folded), &byte) in raw[units..].iter_mut().zip(&mut folded[units..]).zip(ascii) {
+                *raw = i32::from(byte);
+                *folded = i32::from(byte.to_ascii_lowercase());
+            }
+            if let Some(offsets) = offsets.as_deref_mut() {
+                offsets.extend(index..index + run);
+            }
+            index += run;
+            continue;
+        } else {
+            let (code_point, length) = sequence_at(bytes, index).unwrap_or((REPLACEMENT, 1));
+            index += length;
+            if (FIRST_MARK..=LAST_MARK).contains(&code_point) && raw.len() > first {
+                let last = raw.len() - 1;
+                if let Some(composed) = compose(raw[last], code_point) {
+                    raw[last] = composed;
+                    folded[last] = fold(composed);
                     continue;
                 }
             }
+            raw.push(code_point);
+            folded.push(fold(code_point));
         }
-        raw.push(code_point);
-        offsets.push(start);
+        if let Some(offsets) = offsets.as_deref_mut() {
+            offsets.push(start);
+        }
     }
-    offsets.push(bytes.len());
-    let folded = fold_all(&raw);
-    Text { raw, folded, offsets }
+    if let Some(offsets) = offsets {
+        offsets.push(bytes.len());
+    }
 }
 
 pub(crate) fn fold_all(units: &[i32]) -> Vec<i32> {

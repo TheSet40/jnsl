@@ -12,12 +12,17 @@ spec/tables.json        the data every version uses (case folding, accents, whit
 tools/
   gen-tables.mjs        spec/tables.json -> each language's table file (and, with --unicode, tables.json itself)
   build-cases.mjs       tests/cases/*.json -> tests/compiled/ (and, with --record, fills in "?" expectations)
-  gen-fuzz.mjs          tests/cases/90-fuzz.json: random queries, to be recorded
+  gen-fuzz.mjs          tests/cases/90-fuzz.json and 91-fuzz-wildcards.json: random queries, to be recorded
+  gen-bench.mjs         the benchmark's workloads
 tests/
   cases/*.json          the shared cases (README.md describes them)
   compiled/             the cases as lines for the runners, and the expected answers (generated, committed)
   compare.mjs           a runner's answers against the expected ones
   run-all.mjs           builds and runs every version's runner, fails on any difference
+  versions.mjs          how to build, test and run each version (used by the scripts here)
+  every-letter.mjs      every version against the reference on 1.7 million accent and case variants
+  bench.mjs             how fast each version is, and that they all answer the same (docs/performance.md)
+docs/performance.md     benchmark figures for 2.0 and 2.1, and what made the difference
 js/                     TypeScript source (src/search), the reference implementation; the npm package is the repository root
 php/                    Jnsl\Search (src/Search); the composer package is the repository root
 c/                      the C core (include/jnsl/search.h, src/search.c)
@@ -106,7 +111,7 @@ module in a subdirectory, also `go/vX.Y.Z`. A new major version changes the Go m
 Versions before 2 were not a library: they are the search as it was in the applications it grew up in, kept here so
 the history is in one place (see `CHANGELOG.md`). 0.x was a set of search types over plain text and a regex mode;
 1.x was the syntax, on JavaScript regular expressions; 2.0 is the syntax without regular expressions, in seven
-languages.
+languages; 2.1 ranks direct matches first and is several times faster (`docs/performance.md`).
 
 ## 7. Caveats
 
@@ -115,10 +120,11 @@ compromise with a real cost, ⚪ hygiene.
 
 | Severity | Caveat | Where | Why it matters |
 |---|---|---|---|
-| 🟡 | **Matching can take exponential time.** The matcher backtracks like the regular expressions it replaced (without recursion, so it cannot overflow the stack, but it can be slow): a query with several wildcards against a long value that almost matches, or a long query against a long value that repeats; a term with thousands of spaces in a row also compiles slowly (`comparisonFrom` rescans them). Version 2.0 is about every language answering the same; remembering failed positions (which changes no answer) is planned for 2.1. | `run` in every core | A list filter runs on every keystroke; a pathological query on long values can stall it. |
-| 🟡 | **A value is decoded into arrays for every query and row.** Simple and identical everywhere; slower than the regular expressions were in JavaScript. Planned for 2.1. | `decode`, `textAt` | Large lists search slower than in 1.x. |
+| 🟡 | **Matching is bounded, not linear.** Since 2.1 a search remembers the (element, position) pairs that failed, so one search of a value takes at most elements × length steps (it does so when the pattern has a wildcard or at least 6 elements that may cover different lengths, such as optional spacing or `ö`; with fewer the ways through a value stay few); the memory for that is capped at 4 Mi pairs per search, beyond which (a very long query on a very long value) it backtracks without it, as 2.0 did. | `run`/`find` in every core | A long query on long values is still quadratic per value. |
+| 🟡 | **Shortcuts must never skip a value the matcher would find.** Each version checks the text a match needs before decoding a value (PHP also an accent-free form of it); a wrong shortcut changes answers in one language only. | `hasRequired` and its ports | `tests/every-letter.mjs` (in CI) checks every version on every BMP code point in place of every letter; the suite has a sample. |
+| 🟡 | **Direct matches rank by a factor, not first.** A loose match is the similarity × 0.9 (the loose weight), so a loose match on a short value can still outrank a direct match on a long one. | `similarityOf`, spec section 8 | Set the loose weight lower (or 0) where direct matches must always come first. |
 | 🟡 | **Accented letters in a query are optional.** `malmö` also finds `malm`, and a lone `ö` matches every value (ranked lowest). Kept from 1.x so existing searches find what they found. | `accents` in `spec/tables.json` | Surprising for a query that is only accented letters. |
-| 🟡 | **Alphabetical order is a small collation, not the Unicode one.** a–z, then å ä ö, other letters by code point; `ß` is not `ss`; symbols outside ASCII by code point. | spec section 7 | Text comparisons (`name < c`) and `compareText` differ from a browser's `Intl.Collator` outside Swedish and English text. |
+| 🟡 | **Alphabetical order is a small collation, not the Unicode one.** a–z, then å ä ö, other letters by code point; `ß` is not `ss` (1.x sorted it as `ss` through `Intl.Collator`, so `t >= ß…` can differ from 1.x); symbols outside ASCII by code point. | spec section 7 | Text comparisons (`name < c`) and `compareText` differ from a browser's `Intl.Collator` outside Swedish and English text. |
 | 🟡 | **Only combining marks U+0300–U+036F compose**, and only where a single composed code point exists. | `compose` table | Other decomposed text (Hangul jamo, marks of other scripts) is matched as it is stored. |
 | 🟡 | **`\|` cannot be escaped**, so a literal `\|` cannot be searched. | spec section 3 | Kept because callers split queries at `\|` before the search sees them. |
 | 🟡 | **The random cases are recorded, not reasoned.** `tests/cases/90-fuzz.json` holds whatever the reference answered. | `tools/gen-fuzz.mjs` | They catch a version that differs, not a reference that is wrong. |

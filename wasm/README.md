@@ -11,7 +11,7 @@ wasm/js/index.mjs    the wrapper: an ES module with JSDoc types
 wasm/build.mjs       builds wasm/pkg/jnsl_search.wasm (not committed)
 ```
 
-The module is 86 785 bytes (37 290 gzipped), of which about 35 000 are the tables of `spec/tables.json`.
+The module is 96 066 bytes (41 658 gzipped), of which about 35 000 are the tables of `spec/tables.json`.
 
 ## Build
 
@@ -36,6 +36,7 @@ const columns = [{ key: "name", name: "Namn" }, { key: "prio", name: "Prioritet"
 const matches = createMatcher("dhl & prio:8", columns);       // a predicate over a row's values, in the columns' order
 rows.filter((row) => matches([row.name, row.prio]));
 searchItemsWithScoring(items, "dhl", columns);                // with the matched column and a similarity
+searchItemsWithScoring(items, "dhl", columns, { looseWeight: 1 }); // a match through an optional accent ranks in full
 findMarks(text, matchHighlight("dhl*oslo", columns, "name")); // what to mark in a column's text: string indexes
 ```
 
@@ -71,10 +72,18 @@ Every call writes its strings into the module's memory as UTF-8 and turns the by
 string indexes, also for strings with a surrogate that has no pair (which is searched as U+FFFD, as in the
 JavaScript version). The memory grows to fit the largest text it has been given and stays that size.
 
+### Speed
+
+What a search in the module costs most is getting a row there: every value is encoded as UTF-8 and copied into the
+module's memory. So the wrapper asks the module once per query which values it can tell from missing ones (a value
+must contain one of a few ASCII texts, such as `dhl` for `dhl*oslo`), tests that on the strings themselves, and hands
+over only the values that pass; a row without any is answered without a call. The answers are the same.
+`node tests/bench.mjs wasm js` compares it with the JavaScript version.
+
 ### Differences from the JavaScript version
 
 - A compiled query and a highlight are opaque: of the JavaScript version's fields a query has only `blank` and
-  `columnKeys`.
+  `columnKeys` (its other fields are the wrapper's own).
 - Importing is asynchronous (top-level await), and the module file has to be reachable.
 
 ## Test

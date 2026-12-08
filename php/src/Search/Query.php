@@ -34,38 +34,46 @@ final class Query
      * @param ParsedColumn[] $columns
      * @param string[] $columnKeys
      * @param bool $blank Nothing but whitespace and "|".
+     * @param float $looseWeight See compile().
      */
     public function __construct(
         public readonly array $parts,
         public readonly array $columns,
         public readonly array $columnKeys,
         public readonly bool $blank,
+        public readonly float $looseWeight = self::LOOSE_WEIGHT,
     ) {
     }
+
+    /** The loose weight of a query that is compiled without one. */
+    public const LOOSE_WEIGHT = 0.9;
 
     /**
      * The query in the search syntax. `columns` describes a row's values in order and is only needed for column
      * terms, ranking and marks by column.
      *
+     * `looseWeight` multiplies the similarity (score()) of a match that is not direct: found only through an optional
+     * accent, optional spacing or another alternative of what was written. 1 ranks such matches as direct ones.
+     *
      * @param array<int, Column|array{key: string, name?: string|null, namedOnly?: bool, weight?: int|float}> $columns
      */
-    public static function compile(string $query, array $columns = []): Query
+    public static function compile(string $query, array $columns = [], float $looseWeight = self::LOOSE_WEIGHT): Query
     {
-        return Core::compile($query, self::columnsOf($columns));
+        return Core::compile($query, self::columnsOf($columns), $looseWeight);
     }
 
     /**
      * The query as plain text: each "|" part is searched as it is written, by one search type (SearchType::CONTAINS,
-     * EQUALS, NOT_EQUALS, STARTS_WITH or ENDS_WITH) in the columns that are not `namedOnly`.
+     * EQUALS, NOT_EQUALS, STARTS_WITH or ENDS_WITH) in the columns that are not `namedOnly`. `looseWeight`: see compile().
      *
      * @param array<int, Column|array{key: string, name?: string|null, namedOnly?: bool, weight?: int|float}> $columns
      */
-    public static function compileLiteral(string $query, string $searchType, array $columns = []): Query
+    public static function compileLiteral(string $query, string $searchType, array $columns = [], float $looseWeight = self::LOOSE_WEIGHT): Query
     {
         if (!in_array($searchType, SearchType::LITERAL, true)) {
             throw new InvalidArgumentException("Not a search type for plain text: " . $searchType);
         }
-        return Core::compileLiteral($query, $searchType, self::columnsOf($columns));
+        return Core::compileLiteral($query, $searchType, self::columnsOf($columns), $looseWeight);
     }
 
     /**

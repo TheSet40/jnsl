@@ -18,7 +18,7 @@
 import * as core from "./core.ts";
 
 export { SearchType } from "./core.ts";
-export type { Column, Highlight, LiteralSearchType, Mark, Query, Score } from "./core.ts";
+export type { Column, Highlight, LiteralSearchType, Mark, Options, Query, Score } from "./core.ts";
 export { compile, compileLiteral, highlight, marks, matches, score } from "./core.ts";
 
 export interface SearchColumn {
@@ -89,14 +89,16 @@ export function searchItems<T>(items: T[], query: string, columns: readonly Sear
 /**
  * Every item matching the query, with the similarity of the first matching column (the best "|" part's; the
  * weakest "&" term's). Results keep the order of `items`; sort by `similarity` to rank them. A blank query
- * matches nothing; one without any terms (e.g. "^") everything.
+ * matches nothing; one without any terms (e.g. "^") everything. A match of exactly what was written ranks in full;
+ * one found only through an optional accent or spacing is multiplied by `options.looseWeight` (0.9; 1 to rank it the same).
  */
 export function searchItemsWithScoring<T extends Record<string, unknown>>(
   items: readonly T[],
   query: string,
-  columns: readonly SearchColumnConfig<T>[]
+  columns: readonly SearchColumnConfig<T>[],
+  options?: core.Options
 ): ScoredSearchResult<T>[] {
-  const compiled = core.compile(query, columns);
+  const compiled = core.compile(query, columns, options);
   const results: ScoredSearchResult<T>[] = [];
   for (const item of items) {
     const scored = core.score(compiled, columns.map(({ key }) => toText(item[key])));

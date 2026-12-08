@@ -113,3 +113,12 @@ test("compareText sorts", () => {
   assert.deepEqual(sorted, [" ", "_", "9", "10", "A", "a9", "a10", "b", "z", "å", "Ä", "Ö"]);
   assert.equal(compareText("a", "A"), 0);
 });
+
+test("a direct match ranks before a looser one, by the loose weight", () => {
+  const items = [{ name: "Göteborg" }, { name: "Goteborg" }, { name: "Goteborg AB" }];
+  const ranked = (options) => searchItemsWithScoring(items, "goteborg", [{ key: "name" }], options).sort((a, b) => b.similarity - a.similarity).map(({ item, similarity }) => [item.name, similarity]);
+  assert.deepEqual(ranked(), [["Goteborg", 1], ["Goteborg AB", 0.9 + (8 / 11) * 0.1], ["Göteborg", 0.9]]);
+  assert.deepEqual(ranked({ looseWeight: 1 }).map(([name]) => name), ["Göteborg", "Goteborg", "Goteborg AB"], "with 1 they rank the same, in the list's order");
+  assert.deepEqual(ranked({ looseWeight: 0.5 })[2], ["Göteborg", 0.5]);
+  assert.deepEqual(ranked({}), ranked(), "no option is the default");
+});

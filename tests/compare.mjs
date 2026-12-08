@@ -8,7 +8,7 @@ const answers = lines(process.argv[2]);
 const skipped = new Set((process.argv[3] ?? "").split(""));
 const expected = lines(new URL("expected.txt", compiled));
 const names = lines(new URL("names.txt", compiled));
-const checks = lines(new URL("cases.txt", compiled)).filter((line) => !/^(G|C|R)( |$)/.test(line));
+const checks = lines(new URL("cases.txt", compiled)).filter((line) => !/^(G|W|C|R)( |$)/.test(line));
 
 let failures = 0;
 let skips = 0;

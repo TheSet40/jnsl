@@ -8,7 +8,7 @@ as every other language of the library ([spec/search.md](../spec/search.md)). No
 ```rust
 use std::cmp::Ordering;
 
-use jnsl::search::{compare_text, split_query, Column, Highlight, Query, SearchType};
+use jnsl::search::{compare_text, split_query, Column, Highlight, Options, Query, SearchType};
 
 // The columns describe a row's values, in order.
 let columns = [
@@ -31,6 +31,13 @@ assert!(Query::compile("note:fragile", &columns).matches(&rows[1]));
 let score = Query::compile("oslo", &columns).score(&rows[0]).unwrap();
 assert_eq!(score.column, 0);
 assert!(score.similarity > 0.8 && score.similarity < 0.9);
+
+// A match of exactly what was written (whatever the case) ranks in full; one found through an optional accent or
+// optional spacing is multiplied by the loose weight: 0.9 unless the options say otherwise.
+let similarity = |query: &Query| query.score(&rows[1]).unwrap().similarity;
+assert!(similarity(&Query::compile("göteborg", &columns)) > similarity(&Query::compile("goteborg", &columns)));
+let same = Options { loose_weight: 1.0 };
+assert_eq!(similarity(&Query::compile_with("goteborg", &columns, &same)), similarity(&Query::compile("göteborg", &columns)));
 
 // Mark what a query found in a column's text. Positions are byte offsets.
 let text = "DHL Express Oslo";
@@ -56,6 +63,17 @@ Text is bytes: UTF-8, where every byte that is not part of a well-formed sequenc
 never fails on text that is not UTF-8, and its marks still point at the right bytes). The matcher does not recurse:
 how long a query or a value is does not limit what can be searched. A compiled `Query` and a `Highlight` are
 `Send + Sync`.
+
+## Speed
+
+A search costs little for the values it cannot match: a value that lacks the longest run of plain ASCII
+characters of a term (`dhl` in `dhl*oslo`) is turned down by a scan of its bytes, without being decoded. The values
+that are decoded go into lists that a thread keeps from one row to the next, so searching rows does not allocate
+once the first rows are read. `Query::required_at` tells a caller for whom handing a value over is costly (the
+WebAssembly wrapper) which values the query can tell from missing ones at all.
+
+`node tests/bench.mjs rust` (from the repository's root, after `node tests/run-all.mjs rust`) times the workloads
+of `tools/gen-bench.mjs`.
 
 ## Build and test
 

@@ -640,3 +640,148 @@ func ExampleCompareText() {
 	// Output:
 	// [apa item 9 item 10 Zorn Åre]
 }
+
+func TestDirectMatchOutranksLooseOne(t *testing.T) {
+	columns := []search.Column{{Key: "name"}}
+	similarity := func(query *search.Query, value string) float64 {
+		t.Helper()
+		scored, matched := query.Score(row(value))
+		if !matched {
+			t.Fatalf("%q did not match", value)
+		}
+		return scored.Similarity
+	}
+	cases := []struct {
+		query  string
+		direct string
+		loose  string
+	}{
+		{"goteborg", "Goteborg", "Göteborg"},
+		{"post nord", "Post Nord", "PostNord"},
+		{"orderVikt", "ordervikt", "Order vikt"},
+		{"^goteborg", "Goteborg", "Göteborg"},
+		{"dhl*oslo", "dhl oslo", "dhl öslo"},
+	}
+	for _, check := range cases {
+		byDefault := search.Compile(check.query, columns)
+		direct := similarity(byDefault, check.direct)
+		loose := similarity(byDefault, check.loose)
+		if loose >= direct {
+			t.Errorf("%q: the loose match %q ranks %v, the direct match %q %v", check.query, check.loose, loose, check.direct, direct)
+		}
+
+		// The loose weight is all that tells the two apart here: with 1 they rank the same, with 0 the loose one is 0.
+		same := search.CompileWith(check.query, columns, search.Options{LooseWeight: search.Weight(1)})
+		if got := similarity(same, check.loose); got != direct {
+			t.Errorf("%q with loose weight 1: %q ranks %v, want %v", check.query, check.loose, got, direct)
+		}
+		if got := similarity(same, check.direct); got != direct {
+			t.Errorf("%q with loose weight 1: %q ranks %v, want %v", check.query, check.direct, got, direct)
+		}
+		none := search.CompileWith(check.query, columns, search.Options{LooseWeight: search.Weight(0)})
+		if got := similarity(none, check.loose); got != 0 {
+			t.Errorf("%q with loose weight 0: %q ranks %v, want 0", check.query, check.loose, got)
+		}
+		if got := similarity(none, check.direct); got != direct {
+			t.Errorf("%q with loose weight 0: %q ranks %v, want %v", check.query, check.direct, got, direct)
+		}
+	}
+}
+
+func TestLooseWeightDefaults(t *testing.T) {
+	columns := []search.Column{{Key: "name"}}
+	value := row("Göteborg")
+	want := search.Score{Column: 0, Similarity: 0.9}
+	for name, query := range map[string]*search.Query{
+		"Compile":                         search.Compile("goteborg", columns),
+		"CompileWith, no options":         search.CompileWith("goteborg", columns, search.Options{}),
+		"CompileLiteral":                  search.CompileLiteral("goteborg", search.Contains, columns),
+		"CompileLiteralWith, no options":  search.CompileLiteralWith("goteborg", search.Contains, columns, search.Options{}),
+		"CompileLiteralWith, weight 0.9":  search.CompileLiteralWith("goteborg", search.Contains, columns, search.Options{LooseWeight: search.Weight(0.9)}),
+		"the column's weight comes after": search.Compile("goteborg", []search.Column{{Key: "name", Weight: search.Weight(1)}}),
+	} {
+		if scored, matched := query.Score(value); !matched || scored != want {
+			t.Errorf("%s: %+v, %v; want %+v, true", name, scored, matched, want)
+		}
+	}
+	// A comparison and a NotEquals search know no direct match: the loose weight leaves them alone.
+	none := search.Options{LooseWeight: search.Weight(0)}
+	if scored, _ := search.CompileWith("name > a", columns, none).Score(value); scored.Similarity != 1 {
+		t.Errorf("a comparison ranks %v, want 1", scored.Similarity)
+	}
+	if scored, _ := search.CompileLiteralWith("x", search.NotEquals, columns, none).Score(value); scored.Similarity != 0.125 {
+		t.Errorf("notEquals ranks %v, want 0.125", scored.Similarity)
+	}
+}
+
+func TestValueWithoutRequiredTextIsSkippedSafely(t *testing.T) {
+	// What a query requires of a value is looked for in the value's bytes: in either case, and next to any bytes.
+	cases := []struct {
+		query string
+		value string
+		want  bool
+	}{
+		{"dhl", "DHL", true},
+		{"DHL", "dhl", true},
+		{"dhl", "\xffDhL\xff", true},
+		{"dhl", "åDHLå", true},
+		{"dhl", "dh l", false},
+		{"dhl", "", false},
+		{"dhl", "dh", false},
+		{"post nord", "POSTNORD", true},
+		{"a-1", "A-1", true},
+		{"a-1", "a_1", false},
+		{"dhl*oslo", "OSLO DHL", false},
+		{"dhl*oslo", "DHL OSLO", true},
+	}
+	for _, check := range cases {
+		query := search.Compile(check.query, nil)
+		if got := query.MatchesStrings([]string{check.value}); got != check.want {
+			t.Errorf("%q matches %q: %v, want %v", check.query, check.value, got, check.want)
+		}
+		if got := query.Highlight(nil).Marks(check.value) != nil; got != check.want {
+			t.Errorf("%q marks %q: %v, want %v", check.query, check.value, got, check.want)
+		}
+	}
+	// A NotEquals search matches the values without the text, so it requires nothing of them.
+	if !search.CompileLiteral("dhl", search.NotEquals, nil).MatchesStrings([]string{"ups"}) {
+		t.Error("ups is not dhl, but notEquals did not match it")
+	}
+}
+
+func TestNestedWildcardsAreNotSlow(t *testing.T) {
+	value := strings.Repeat("a", 2000)
+	started := time.Now()
+	if search.Compile("a*a*a*a*a*a*a*b", nil).MatchesStrings([]string{value + "c"}) {
+		t.Error("a value without b matched")
+	}
+	if !search.Compile("a*a*a*a*a*a*a*b", nil).MatchesStrings([]string{value + "b"}) {
+		t.Error("the value did not match")
+	}
+	if !search.Compile("a  * a", nil).MatchesStrings([]string{"a" + strings.Repeat(" ", 20000) + "a"}) {
+		t.Error("the value with a long run of spaces did not match")
+	}
+	search.Compile("a"+strings.Repeat(" ", 200000)+"b", nil)
+	if elapsed := time.Since(started); elapsed > 20*time.Second {
+		t.Errorf("took %v", elapsed)
+	}
+}
+
+func ExampleCompileWith() {
+	columns := []search.Column{{Key: "city"}}
+	rows := [][]string{{"Goteborg"}, {"Göteborg"}}
+
+	// By default, a match found only through an optional accent ranks at 0.9 of a match of what was written.
+	byDefault := search.Compile("goteborg", columns)
+	// With a loose weight of 1 the two rank alike.
+	alike := search.CompileWith("goteborg", columns, search.Options{LooseWeight: search.Weight(1)})
+
+	for _, values := range rows {
+		first, _ := byDefault.Score([]*string{&values[0]})
+		second, _ := alike.Score([]*string{&values[0]})
+		fmt.Printf("%s: %.2f by default, %.2f with loose weight 1\n", values[0], first.Similarity, second.Similarity)
+	}
+	// Output:
+	// Goteborg: 1.00 by default, 1.00 with loose weight 1
+	// Göteborg: 0.90 by default, 1.00 with loose weight 1
+}

@@ -491,6 +491,61 @@ static void test_ranking(void) {
   jnsl_search_query_free(named);
 }
 
+/* The similarity of the one value for the query, compiled with these options (NULL: the defaults); -1 without a score. */
+static double similarity_of(string query, string text, const jnsl_search_options *options) {
+  const jnsl_search_column columns[] = { column(TEXT("name"), NO_TEXT, false, 1.0) };
+  jnsl_search_query *compiled = jnsl_search_compile_with_options(query.bytes, query.length, columns, 1, options);
+  if (compiled == NULL) {
+    fprintf(stderr, "Out of memory\n");
+    exit(1);
+  }
+  const jnsl_search_value value = present(text);
+  size_t matched_column = 99;
+  double similarity = -1.0;
+  const bool scored = jnsl_search_score(compiled, &value, 1, &matched_column, &similarity);
+  jnsl_search_query_free(compiled);
+  return scored ? similarity : -1.0;
+}
+
+static void test_direct_matches(void) {
+  const jnsl_search_options defaults = JNSL_SEARCH_DEFAULT_OPTIONS;
+  const jnsl_search_options as_direct = { 1.0 };
+  const jnsl_search_options half = { 0.5 };
+  CHECK(defaults.loose_weight == 0.9 && JNSL_SEARCH_LOOSE_WEIGHT == 0.9);
+
+  /* A match of exactly what was written, whatever its case, ranks in full; one found through an accent or spacing less. */
+  CHECK(similarity_of(TEXT("goteborg"), TEXT("Goteborg"), NULL) == 1.0);
+  CHECK(similarity_of(TEXT("g\xc3\xb6teborg"), TEXT("G\xc3\x96TEBORG"), NULL) == 1.0);
+  CHECK(similarity_of(TEXT("goteborg"), TEXT("G\xc3\xb6teborg"), NULL) == (0.9 + 1.0 * 0.1) * 0.9);
+  CHECK(similarity_of(TEXT("post nord"), TEXT("PostNord"), NULL) == (0.9 + 1.0 * 0.1) * 0.9);
+  CHECK(similarity_of(TEXT("goteborg"), TEXT("Goteborg"), NULL) > similarity_of(TEXT("goteborg"), TEXT("G\xc3\xb6teborg"), NULL));
+  CHECK(similarity_of(TEXT("^gote"), TEXT("Goteborg"), NULL) == 0.95 + (4.0 / 8.0) * 0.05);
+  CHECK(similarity_of(TEXT("^gote"), TEXT("G\xc3\xb6teborg"), NULL) == (0.95 + (4.0 / 8.0) * 0.05) * 0.9);
+  CHECK(similarity_of(TEXT("g*borg"), TEXT("G\xc3\xb6teborg"), NULL) == 0.5 + (5.0 / 8.0) * 0.5);
+
+  /* The loose weight is an option of compiling; NULL options and the default options are the same. */
+  CHECK(similarity_of(TEXT("goteborg"), TEXT("G\xc3\xb6teborg"), &defaults) == (0.9 + 1.0 * 0.1) * 0.9);
+  CHECK(similarity_of(TEXT("goteborg"), TEXT("G\xc3\xb6teborg"), &as_direct) == 0.9 + 1.0 * 0.1);
+  CHECK(similarity_of(TEXT("goteborg"), TEXT("G\xc3\xb6teborg"), &half) == (0.9 + 1.0 * 0.1) * 0.5);
+  CHECK(similarity_of(TEXT("goteborg"), TEXT("Goteborg"), &half) == 1.0);
+
+  /* It does not change which rows are found, and plain text has it too. */
+  CHECK(finds(TEXT("goteborg"), TEXT("G\xc3\xb6teborg")));
+  const jnsl_search_column columns[] = { column(TEXT("name"), NO_TEXT, false, 1.0) };
+  const jnsl_search_value accented = present(TEXT("G\xc3\xb6teborg"));
+  size_t matched_column = 99;
+  double similarity = -1.0;
+  jnsl_search_query *plain = jnsl_search_compile_literal_with_options("goteborg", 8, columns, 1, JNSL_SEARCH_EQUALS, &half);
+  CHECK(plain != NULL);
+  CHECK(jnsl_search_score(plain, &accented, 1, &matched_column, &similarity));
+  CHECK(matched_column == 0 && similarity == 0.5);
+  jnsl_search_query_free(plain);
+  jnsl_search_query *plain_default = jnsl_search_compile_literal("goteborg", 8, columns, 1, JNSL_SEARCH_EQUALS);
+  CHECK(jnsl_search_score(plain_default, &accented, 1, &matched_column, &similarity));
+  CHECK(similarity == 0.9);
+  jnsl_search_query_free(plain_default);
+}
+
 static void test_empty_queries_and_columns(void) {
   const jnsl_search_value value = present(TEXT("DHL"));
   const jnsl_search_column columns[] = { column(TEXT("name"), NO_TEXT, false, 1.0) };
@@ -602,6 +657,7 @@ int main(void) {
   test_invalid_utf8();
   test_marks();
   test_ranking();
+  test_direct_matches();
   test_empty_queries_and_columns();
   test_long_queries();
   test_literal_types();

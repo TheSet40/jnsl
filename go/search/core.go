@@ -3,6 +3,7 @@ package search
 import (
 	"fmt"
 	"math"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -17,7 +18,8 @@ type decodedText struct {
 	raw []rune
 	// The units folded (case).
 	folded []rune
-	// Where each unit starts in the string, in bytes; one more entry for the end.
+	// Where each unit starts in the string, in bytes; one more entry for the end. Only there when decode was asked
+	// for it: matching and ranking do not need it.
 	offsets []int
 }
 
@@ -60,6 +62,10 @@ func fold(codePoint rune) rune {
 }
 
 func isWhitespace(codePoint rune) bool {
+	// The table's ASCII entries, without looking them up: most units are ASCII.
+	if codePoint < 0x80 {
+		return codePoint == ' ' || (codePoint >= 0x09 && codePoint <= 0x0d)
+	}
 	for index := 0; index < len(tableWhitespace); index++ {
 		if tableWhitespace[index] == codePoint {
 			return true
@@ -91,32 +97,66 @@ func compose(base rune, mark rune) rune {
 // decode reads a byte string as units. Every byte that is not part of a well-formed UTF-8 sequence is U+FFFD. A
 // combining mark (U+0300–U+036F) composes with the unit before it when the two have a composed form, so "o" + U+0308
 // is the one unit "ö".
-func decode(value string) *decodedText {
-	raw := make([]rune, 0, len(value))
-	offsets := make([]int, 0, len(value)+1)
-	index := 0
-	for index < len(value) {
-		start := index
-		// For a byte outside a well-formed sequence (overlong, surrogate, above U+10FFFF, truncated) this gives
-		// U+FFFD with a size of 1: the one unit per byte that the spec asks for.
-		codePoint, size := utf8.DecodeRuneInString(value[index:])
-		index += size
-		if codePoint >= firstMark && codePoint <= lastMark && len(raw) > 0 {
-			composed := compose(raw[len(raw)-1], codePoint)
-			if composed >= 0 {
-				raw[len(raw)-1] = composed
-				continue
-			}
-		}
-		raw = append(raw, codePoint)
-		offsets = append(offsets, start)
+//
+// There are never more units than bytes, so the units as written and folded share one allocation of that size;
+// the offsets are a second one, made only withOffsets.
+func decode(value string, withOffsets bool) decodedText {
+	var offsets []int
+	if withOffsets {
+		offsets = make([]int, len(value)+1)
 	}
-	offsets = append(offsets, len(value))
-	return fromUnits(raw, offsets)
+	return decodeInto(value, make([]rune, 2*len(value)), offsets)
 }
 
-func fromUnits(raw []rune, offsets []int) *decodedText {
-	return &decodedText{raw: raw, folded: foldAll(raw), offsets: offsets}
+// decodeInto is decode into lists the caller has: units for twice as many units as the value has bytes, and
+// offsets, unless nil, for one more than it has bytes.
+func decodeInto(value string, units []rune, offsets []int) decodedText {
+	size := len(value)
+	raw := units[:size]
+	folded := units[size : 2*size]
+	withOffsets := offsets != nil
+	count := 0
+	index := 0
+	for index < size {
+		start := index
+		codePoint := rune(value[index])
+		if codePoint < 0x80 {
+			// Most text: one byte, nothing to compose, and the fold is the other case.
+			index++
+			raw[count] = codePoint
+			if codePoint >= 'A' && codePoint <= 'Z' {
+				codePoint += 0x20
+			}
+			folded[count] = codePoint
+		} else {
+			// For a byte outside a well-formed sequence (overlong, surrogate, above U+10FFFF, truncated) this gives
+			// U+FFFD with a width of 1: the one unit per byte that the spec asks for.
+			decoded, width := utf8.DecodeRuneInString(value[index:])
+			codePoint = decoded
+			index += width
+			if codePoint >= firstMark && codePoint <= lastMark && count > 0 {
+				composed := compose(raw[count-1], codePoint)
+				if composed >= 0 {
+					raw[count-1] = composed
+					folded[count-1] = fold(composed)
+					continue
+				}
+			}
+			raw[count] = codePoint
+			folded[count] = fold(codePoint)
+		}
+		if withOffsets {
+			offsets[count] = start
+		}
+		count++
+	}
+	if withOffsets {
+		offsets[count] = size
+		offsets = offsets[:count+1]
+	}
+	// Fewer units than bytes (a sequence of several bytes, a composed mark): the lists end where the units do, and
+	// have no room to grow into each other.
+	return decodedText{raw: raw[:count:count], folded: folded[:count:count], offsets: offsets}
 }
 
 // trimmedRange returns [start, end) of the units without the whitespace around them.
@@ -161,8 +201,9 @@ type element struct {
 	kind int
 	// kindChar: the alternatives, tried in order; each is folded code points or anyWhitespace, and may be empty.
 	alternatives [][]rune
-	// kindNotAfter: what must not match anywhere from here on.
-	excluded []element
+	// kindNotAfter: what must not match anywhere from here on, and remembersFailures of it.
+	excluded          []element
+	excludedRemembers bool
 	// The piece this element begins, or -1.
 	piece int
 }
@@ -209,6 +250,29 @@ type termPattern struct {
 	comparison *valueComparison
 	// A value matches when the elements do not (the literal NotEquals).
 	inverted bool
+	// The elements with every written character standing only for itself, whatever its case: no accent
+	// alternatives, no optional or implied spacing. A match of these is a direct match.
+	strict []element
+	// ASCII text, folded, that every value the elements match must contain: the longest run of written characters
+	// that have no alternatives. A value without it is not searched further. "" when there is none.
+	required string
+	// Whether a search remembers where it failed: see remembersFailures.
+	remembers bool
+	// What find knows of the elements, and of the strict ones, before it tries a start.
+	plan       searchPlan
+	strictPlan searchPlan
+}
+
+// finish works out what a search needs of the pattern's elements, once they are all there.
+func (pattern *termPattern) finish() {
+	pattern.required = ""
+	if !pattern.inverted {
+		// A value without the text matches a NotEquals pattern, so nothing can be required of it.
+		pattern.required = requiredText(pattern.elements)
+	}
+	pattern.remembers = remembersFailures(pattern.elements)
+	pattern.plan = planOf(pattern.elements)
+	pattern.strictPlan = planOf(pattern.strict)
 }
 
 // queryTerm matches when any of its patterns matches one of its columns, or, negated, when none does.
@@ -217,8 +281,11 @@ type queryTerm struct {
 	negated  bool
 }
 
-// alternativesOf returns the alternatives a written character finds: itself, or what the accents table gives.
-func alternativesOf(folded rune) [][]rune {
+// The accents table as a map, read once: nothing writes to it afterwards.
+var accents = readAccents()
+
+func readAccents() map[rune][][]rune {
+	read := map[rune][][]rune{}
 	index := 0
 	for index < len(tableAccents) {
 		key := tableAccents[index]
@@ -230,9 +297,15 @@ func alternativesOf(folded rune) [][]rune {
 			alternatives = append(alternatives, tableAccents[index+1:index+1+length])
 			index += 1 + length
 		}
-		if key == folded {
-			return alternatives
-		}
+		read[key] = alternatives
+	}
+	return read
+}
+
+// alternativesOf returns the alternatives a written character finds: itself, or what the accents table gives.
+func alternativesOf(folded rune) [][]rune {
+	if alternatives, found := accents[folded]; found {
+		return alternatives
 	}
 	return [][]rune{{folded}}
 }
@@ -247,11 +320,19 @@ func isUpper(codePoint rune) bool {
 
 // literalElements gives written text as elements: camel case counts as words ("orderVikt" is "order Vikt"), any
 // whitespace is optional whitespace, and every character finds its accent alternatives.
-func literalElements(written []rune) []element {
-	elements := []element{}
+//
+// The strict elements have every character as it is written: only its case is free.
+func literalElements(written []rune, strict bool) []element {
+	elements := make([]element, 0, len(written))
 	spaced := false
 	for index := 0; index < len(written); index++ {
 		codePoint := written[index]
+		if strict {
+			char := newElement(kindChar)
+			char.alternatives = [][]rune{{fold(codePoint)}}
+			elements = append(elements, char)
+			continue
+		}
 		if isWhitespace(codePoint) {
 			if !spaced {
 				elements = append(elements, newElement(kindSpaces))
@@ -278,20 +359,88 @@ func itemMatches(item rune, unit rune) bool {
 	return unit == item
 }
 
-func zeros(count int) []int {
-	return make([]int, count)
+// The most places a search remembers failures in: beyond it, it searches without remembering.
+const mostRemembered = 1 << 22
+
+// failures returns where a search of one value has failed: a place per element and position. An element that could
+// not be matched from a position cannot be matched from it later either, however the search got there, so it is not
+// tried again. This changes no answer; without it, wildcards make a search try the same places over and over.
+//
+// nil when the search does not remember. The places are taken from reused, which grows to hold them, so that the
+// searches of one row share one allocation.
+func failures(elements []element, text *decodedText, remembers bool, reused *[]byte) []byte {
+	places := len(elements) * (len(text.folded) + 1)
+	if !remembers || places > mostRemembered {
+		return nil
+	}
+	if cap(*reused) < places {
+		*reused = make([]byte, places)
+		return *reused
+	}
+	failed := (*reused)[:places]
+	clear(failed)
+	return failed
+}
+
+// The elements a search matches without allocating its positions.
+const smallPattern = 31
+
+// searchMemory is run's positions and tried for one list of elements: on the stack for a short pattern.
+type searchMemory struct {
+	small [2 * (smallPattern + 1)]int
+}
+
+// failureMemory is the places failures takes, kept from one search to the next: those of the elements that are
+// searched, and those of an exclusion among them, which is searched while the first are in use.
+type failureMemory struct {
+	places   []byte
+	excluded []byte
+}
+
+// Elements that may cover different lengths from which a search remembers failures, even without a wildcard.
+const mostVarying = 6
+
+// remembersFailures tells whether a search of the elements remembers where it failed: when they have a wildcard,
+// or so many elements of varying length (optional whitespace, alternatives of different lengths) that the ways to
+// match them multiply.
+func remembersFailures(elements []element) bool {
+	varying := 0
+	for index := 0; index < len(elements); index++ {
+		current := &elements[index]
+		if current.kind == kindLazy || current.kind == kindGreedy {
+			return true
+		}
+		varies := current.kind == kindSpaces
+		if current.kind == kindChar {
+			for alternative := 1; alternative < len(current.alternatives); alternative++ {
+				if len(current.alternatives[alternative]) != len(current.alternatives[0]) {
+					varies = true
+				}
+			}
+		}
+		if varies {
+			varying++
+			if varying >= mostVarying {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // run returns the end of the match of elements that starts at start, or -1. positions gets where each element begins
 // and, last, where the match ends; tried is the matcher's own memory. Both need a place per element and one more.
+// failed is failures() for this value, or nil; reused is failures' for an exclusion.
 //
 // The elements are matched one after another. Each remembers what it tries next: when a later element fails, the one
 // before it tries its next possibility (the next alternative; less whitespace; more, or less, of a wildcard), and
 // when it has none left, the one before that does. So the first complete possibility in that order is found.
 // There is no recursion: how long a query is does not limit what can be searched.
-func run(elements []element, text *decodedText, start int, positions []int, tried []int) int {
+func run(elements []element, text *decodedText, start int, positions []int, tried []int, failed []byte, reused *failureMemory) int {
 	count := len(elements)
-	length := len(text.folded)
+	folded := text.folded
+	length := len(folded)
+	width := length + 1
 	index := 0
 	entering := true
 	positions[0] = start
@@ -302,8 +451,10 @@ func run(elements []element, text *decodedText, start int, positions []int, trie
 		current := &elements[index]
 		position := positions[index]
 		end := -1
-		switch current.kind {
-		case kindChar:
+		switch {
+		case entering && failed != nil && failed[index*width+position] == 1:
+			// Known to fail from here.
+		case current.kind == kindChar:
 			// tried: the next alternative.
 			alternative := 0
 			if !entering {
@@ -314,7 +465,7 @@ func run(elements []element, text *decodedText, start int, positions []int, trie
 				at := position
 				matched := true
 				for item := 0; item < len(items); item++ {
-					if at >= length || !itemMatches(items[item], text.folded[at]) {
+					if at >= length || !itemMatches(items[item], folded[at]) {
 						matched = false
 						break
 					}
@@ -326,11 +477,11 @@ func run(elements []element, text *decodedText, start int, positions []int, trie
 				alternative++
 			}
 			tried[index] = alternative
-		case kindSpaces:
+		case current.kind == kindSpaces:
 			// tried: the end to try next, from the most whitespace down to none.
 			if entering {
 				most := position
-				for most < length && isWhitespace(text.folded[most]) {
+				for most < length && isWhitespace(folded[most]) {
 					most++
 				}
 				tried[index] = most
@@ -339,7 +490,7 @@ func run(elements []element, text *decodedText, start int, positions []int, trie
 				end = tried[index]
 				tried[index]--
 			}
-		case kindLazy:
+		case current.kind == kindLazy:
 			// tried: the end to try next, from nothing up to the rest of the value.
 			if entering {
 				tried[index] = position
@@ -348,7 +499,7 @@ func run(elements []element, text *decodedText, start int, positions []int, trie
 				end = tried[index]
 				tried[index]++
 			}
-		case kindGreedy:
+		case current.kind == kindGreedy:
 			// tried: the end to try next, from the rest of the value down to nothing.
 			if entering {
 				tried[index] = length
@@ -362,7 +513,7 @@ func run(elements []element, text *decodedText, start int, positions []int, trie
 			if entering {
 				succeeds := position == length
 				if current.kind == kindNotAfter {
-					succeeds = !matchesFrom(current.excluded, text, position)
+					succeeds = !matchesFrom(current.excluded, current.excludedRemembers, text, position, &reused.excluded)
 				} else if current.kind == kindStart {
 					succeeds = position == 0
 				}
@@ -376,6 +527,9 @@ func run(elements []element, text *decodedText, start int, positions []int, trie
 			positions[index] = end
 			entering = true
 		} else {
+			if failed != nil {
+				failed[index*width+position] = 1
+			}
 			index--
 			entering = false
 		}
@@ -383,12 +537,24 @@ func run(elements []element, text *decodedText, start int, positions []int, trie
 	return -1
 }
 
+// lists returns run's positions and tried for count elements.
+func (memory *searchMemory) lists(count int) ([]int, []int) {
+	size := count + 1
+	if count > smallPattern {
+		both := make([]int, 2*size)
+		return both[:size], both[size:]
+	}
+	return memory.small[:size], memory.small[size : 2*size]
+}
+
 // matchesFrom tells whether the elements match at some position from position on.
-func matchesFrom(elements []element, text *decodedText, position int) bool {
-	positions := zeros(len(elements) + 1)
-	tried := zeros(len(elements) + 1)
+// remembers is remembersFailures of the elements; reused is failures'. The elements have no exclusion of their own.
+func matchesFrom(elements []element, remembers bool, text *decodedText, position int, reused *[]byte) bool {
+	var memory searchMemory
+	positions, tried := memory.lists(len(elements))
+	failed := failures(elements, text, remembers, reused)
 	for at := position; at <= len(text.folded); at++ {
-		if run(elements, text, at, positions, tried) >= 0 {
+		if run(elements, text, at, positions, tried, failed, nil) >= 0 {
 			return true
 		}
 	}
@@ -396,9 +562,9 @@ func matchesFrom(elements []element, text *decodedText, position int) bool {
 }
 
 // matchAt returns the pattern's match that starts at start: where each piece starts and, last, where the match ends;
-// nil without one. positions and tried are run's.
-func matchAt(pattern *termPattern, text *decodedText, start int, positions []int, tried []int) []int {
-	end := run(pattern.elements, text, start, positions, tried)
+// nil without one. positions, tried and failed are run's.
+func matchAt(pattern *termPattern, text *decodedText, start int, positions []int, tried []int, failed []byte, reused *failureMemory) []int {
+	end := run(pattern.elements, text, start, positions, tried, failed, reused)
 	if end < 0 {
 		return nil
 	}
@@ -411,17 +577,204 @@ func matchAt(pattern *termPattern, text *decodedText, start int, positions []int
 	return append(bounds, end)
 }
 
-// find returns the first match of the pattern at or after from (see matchAt); nil without one.
-func find(pattern *termPattern, text *decodedText, from int) []int {
-	positions := zeros(len(pattern.elements) + 1)
-	tried := zeros(len(pattern.elements) + 1)
-	for start := from; start <= len(text.folded); start++ {
-		bounds := matchAt(pattern, text, start, positions, tried)
-		if bounds != nil {
-			return bounds
+// firstUnits returns the units a match of the elements can begin with, or nil when it can begin with anything (or
+// with nothing): a position with another unit need not be tried.
+func firstUnits(elements []element) []rune {
+	if len(elements) == 0 || elements[0].kind != kindChar {
+		return nil
+	}
+	alternatives := elements[0].alternatives
+	units := make([]rune, 0, len(alternatives))
+	for index := 0; index < len(alternatives); index++ {
+		if len(alternatives[index]) == 0 || alternatives[index][0] == anyWhitespace {
+			return nil
+		}
+		units = append(units, alternatives[index][0])
+	}
+	return units
+}
+
+// canBegin tells whether a match can begin at start, by firstUnits.
+func canBegin(first []rune, text *decodedText, start int) bool {
+	if first == nil {
+		return true
+	}
+	if start >= len(text.folded) {
+		return false
+	}
+	unit := text.folded[start]
+	for index := 0; index < len(first); index++ {
+		if first[index] == unit {
+			return true
 		}
 	}
-	return nil
+	return false
+}
+
+// searchPlan is what find knows of a list of elements before it tries a start, worked out once per pattern. The
+// reference skips the starts that firstUnits rules out; this also skips those from which the text every match
+// needs (requiredRun) is out of reach, which rules out most starts of a pattern that begins with an optional or
+// accented character. Neither changes which match is the first.
+type searchPlan struct {
+	// firstUnits of the elements.
+	first []rune
+	// The units of requiredRun: every match has them, one after another. Empty when there is no such run.
+	anchor []rune
+	// How many units a match has before the anchor: at least, and at most (-1: any number).
+	leastBefore int
+	mostBefore  int
+}
+
+func planOf(elements []element) searchPlan {
+	plan := searchPlan{first: firstUnits(elements)}
+	start, length := requiredRun(elements)
+	for index := start; index < start+length; index++ {
+		plan.anchor = append(plan.anchor, elements[index].alternatives[0][0])
+	}
+	for index := 0; index < start; index++ {
+		switch elements[index].kind {
+		case kindChar:
+			alternatives := elements[index].alternatives
+			least := len(alternatives[0])
+			most := least
+			for alternative := 1; alternative < len(alternatives); alternative++ {
+				least = min(least, len(alternatives[alternative]))
+				most = max(most, len(alternatives[alternative]))
+			}
+			plan.leastBefore += least
+			if plan.mostBefore >= 0 {
+				plan.mostBefore += most
+			}
+		case kindSpaces, kindLazy, kindGreedy:
+			plan.mostBefore = -1
+		}
+	}
+	return plan
+}
+
+// anchorFrom returns the lowest position at or after from where the plan's anchor is in the text, or -1.
+func anchorFrom(plan *searchPlan, text *decodedText, from int) int {
+	anchor := plan.anchor
+	folded := text.folded
+	for at := from; at+len(anchor) <= len(folded); at++ {
+		if folded[at] != anchor[0] {
+			continue
+		}
+		index := 1
+		for index < len(anchor) && folded[at+index] == anchor[index] {
+			index++
+		}
+		if index == len(anchor) {
+			return at
+		}
+	}
+	return -1
+}
+
+// find returns the first match of the elements at or after from, as its start and end; false without one. plan is
+// planOf the elements; reused is failures'.
+func find(elements []element, plan *searchPlan, text *decodedText, from int, remembers bool, reused *failureMemory) (int, int, bool) {
+	length := len(text.folded)
+	var memory searchMemory
+	var positions, tried []int
+	var failed []byte
+	// Where the anchor is, at or after the lowest place it can have in a match from the current start.
+	anchored := -1
+	for start := from; start <= length; start++ {
+		if len(plan.anchor) > 0 {
+			if anchored < start+plan.leastBefore {
+				anchored = anchorFrom(plan, text, start+plan.leastBefore)
+				if anchored < 0 {
+					// No match from here on has the text it needs.
+					return 0, 0, false
+				}
+			}
+			if plan.mostBefore >= 0 && anchored > start+plan.mostBefore {
+				// The first start that reaches the anchor; the loop steps to it.
+				start = anchored - plan.mostBefore - 1
+				continue
+			}
+		}
+		if !canBegin(plan.first, text, start) {
+			continue
+		}
+		if positions == nil {
+			positions, tried = memory.lists(len(elements))
+			failed = failures(elements, text, remembers, &reused.places)
+		}
+		end := run(elements, text, start, positions, tried, failed, reused)
+		if end >= 0 {
+			return start, end, true
+		}
+	}
+	return 0, 0, false
+}
+
+// hasRequired tells whether the value has the text every match needs (termPattern.required): checked on the bytes of
+// the value, before it is decoded, so most values that cannot match cost one scan and no allocation. An ASCII
+// character is only ever its own unit or that of its other case, and no other byte of UTF-8 (or of what is not
+// UTF-8) is below 0x80, so the units a match needs are in the value as these bytes, next to each other.
+func hasRequired(value string, required string) bool {
+	if required == "" {
+		return true
+	}
+	// A letter is found in either case by setting the bit that tells them apart; any other character only as it is.
+	first := required[0]
+	bothCases := byte(0)
+	if first >= 'a' && first <= 'z' {
+		bothCases = 0x20
+	}
+	last := len(value) - len(required)
+	for start := 0; start <= last; start++ {
+		if value[start]|bothCases != first {
+			continue
+		}
+		index := 1
+		for index < len(required) && lowerByte(value[start+index]) == required[index] {
+			index++
+		}
+		if index == len(required) {
+			return true
+		}
+	}
+	return false
+}
+
+func lowerByte(character byte) byte {
+	if character >= 'A' && character <= 'Z' {
+		return character + 0x20
+	}
+	return character
+}
+
+// requiredRun returns the longest run (the first such) of elements that are one ASCII character without
+// alternatives: where it starts in the elements and how many it has.
+func requiredRun(elements []element) (int, int) {
+	longestStart := 0
+	longestLength := 0
+	currentStart := 0
+	for index := 0; index < len(elements); index++ {
+		alternatives := elements[index].alternatives
+		if elements[index].kind == kindChar && len(alternatives) == 1 && len(alternatives[0]) == 1 && alternatives[0][0] >= 0 && alternatives[0][0] < 0x80 {
+			if index+1-currentStart > longestLength {
+				longestStart = currentStart
+				longestLength = index + 1 - currentStart
+			}
+		} else {
+			currentStart = index + 1
+		}
+	}
+	return longestStart, longestLength
+}
+
+// requiredText returns requiredRun as text.
+func requiredText(elements []element) string {
+	start, length := requiredRun(elements)
+	text := make([]byte, 0, length)
+	for index := start; index < start+length; index++ {
+		text = append(text, byte(elements[index].alternatives[0][0]))
+	}
+	return string(text)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1073,17 +1426,29 @@ func emptyPiece() []element {
 // buildPattern gives a term's text (code points and markers) as a pattern in columns.
 func buildPattern(text []rune, startsWith bool, endsWith bool, columns []int) *termPattern {
 	pattern := &termPattern{columns: columns}
-	addPiece := func(elements []element, wildcard bool) {
+	// A piece: its elements as the search matches them, and as a direct match has them.
+	addPiece := func(elements []element, strict []element, wildcard bool) {
 		elements[0].piece = len(pattern.wildcards)
 		pattern.wildcards = append(pattern.wildcards, wildcard)
 		pattern.elements = append(pattern.elements, elements...)
+		pattern.strict = append(pattern.strict, strict...)
+	}
+	// A piece of elements that are the same in both.
+	addSame := func(wildcard bool, kinds ...int) {
+		elements := make([]element, 0, len(kinds))
+		strict := make([]element, 0, len(kinds))
+		for _, kind := range kinds {
+			elements = append(elements, newElement(kind))
+			strict = append(strict, newElement(kind))
+		}
+		addPiece(elements, strict, wildcard)
 	}
 	addWritten := func(written []rune) {
-		elements := literalElements(written)
+		elements := literalElements(written, false)
 		if len(elements) == 0 {
 			elements = emptyPiece()
 		}
-		addPiece(elements, false)
+		addPiece(elements, literalElements(written, true), false)
 		pattern.text = append(pattern.text, foldAll(written)...)
 	}
 
@@ -1101,9 +1466,9 @@ func buildPattern(text []rune, startsWith bool, endsWith bool, columns []int) *t
 
 	// An exclusion with nothing before it holds at the end of any value, so it is read from the value's start.
 	if startsWith {
-		addPiece([]element{newElement(kindStart), newElement(kindSpaces)}, false)
+		addSame(false, kindStart, kindSpaces)
 	} else if len(markers) > 0 && markers[0] == markNotAfter && len(parts[0]) == 0 {
-		addPiece([]element{newElement(kindStart)}, false)
+		addSame(false, kindStart)
 	}
 	addWritten(parts[0])
 	for index := 0; index < len(markers); index++ {
@@ -1112,22 +1477,25 @@ func buildPattern(text []rune, startsWith bool, endsWith bool, columns []int) *t
 			excluded := trimUnits(parts[index+1])
 			if len(excluded) > 0 {
 				notAfter := newElement(kindNotAfter)
-				notAfter.excluded = literalElements(excluded)
-				addPiece([]element{notAfter}, false)
+				notAfter.excluded = literalElements(excluded, false)
+				notAfter.excludedRemembers = remembersFailures(notAfter.excluded)
+				strict := notAfter
+				addPiece([]element{notAfter}, []element{strict}, false)
 			}
 		} else {
 			kind := kindLazy
 			if markers[index] == markGreedy {
 				kind = kindGreedy
 			}
-			addPiece([]element{newElement(kind)}, true)
+			addSame(true, kind)
 			addWritten(parts[index+1])
 		}
 	}
 	if endsWith {
-		addPiece([]element{newElement(kindSpaces), newElement(kindEnd)}, false)
+		addSame(false, kindSpaces, kindEnd)
 	}
 	pattern.searchType = termSearchType(len(markers) > 0, startsWith, endsWith)
+	pattern.finish()
 	return pattern
 }
 
@@ -1159,12 +1527,17 @@ type comparisonTerm struct {
 // comparisonFrom reads `name < value`, with or without a colon after the name, the name starting at from: the
 // shortest name that fits. nil when the text is not one.
 func comparisonFrom(body []rune, from int) *comparisonTerm {
+	// Where the whitespace at or after the name's end stops: found once per run of whitespace, not once per name.
+	afterSpace := -1
 	for nameEnd := from + 1; nameEnd <= len(body); nameEnd++ {
 		last := body[nameEnd-1]
 		if last == '<' || last == '>' || last == ':' {
 			return nil
 		}
-		at := skipWhitespace(body, nameEnd)
+		if nameEnd >= afterSpace {
+			afterSpace = skipWhitespace(body, nameEnd)
+		}
+		at := afterSpace
 		if at < len(body) && body[at] == ':' {
 			at = skipWhitespace(body, at+1)
 		}
@@ -1404,6 +1777,25 @@ type Query struct {
 	columnKeys []string
 	// Nothing but whitespace and "|".
 	blank bool
+	// See Options.
+	looseWeight float64
+}
+
+// Options is how a query ranks. The zero value is the defaults.
+type Options struct {
+	// LooseWeight multiplies the similarity of a match that is not direct: found only through an optional accent,
+	// optional spacing or another alternative of what was written. nil is the default, 0.9; 1 ranks such matches
+	// as direct ones. It is a pointer because 0 is a weight of its own: Options{LooseWeight: search.Weight(1)}.
+	LooseWeight *float64
+}
+
+const defaultLooseWeight = 0.9
+
+func looseWeightOf(options Options) float64 {
+	if options.LooseWeight == nil {
+		return defaultLooseWeight
+	}
+	return *options.LooseWeight
 }
 
 func parseColumns(columns []Column) []parsedColumn {
@@ -1415,8 +1807,8 @@ func parseColumns(columns []Column) []parsedColumn {
 			weight = *column.Weight
 		}
 		parsed = append(parsed, parsedColumn{
-			key:       normalizeName(decode(column.Key).raw),
-			name:      normalizeName(decode(column.Name).raw),
+			key:       normalizeName(decode(column.Key, false).raw),
+			name:      normalizeName(decode(column.Name, false).raw),
 			namedOnly: column.NamedOnly,
 			weight:    weight,
 		})
@@ -1432,12 +1824,18 @@ func columnKeys(columns []Column) []string {
 	return keys
 }
 
-// Compile compiles a query in the search syntax (see the package documentation). columns describes a row's values
-// in order; it may be nil, and is needed for column terms, NamedOnly columns, weights and Score.
+// Compile compiles a query in the search syntax (see the package documentation), with the default Options. columns
+// describes a row's values in order; it may be nil, and is needed for column terms, NamedOnly columns, weights and
+// Score.
 //
 // Compile once per search, not per row.
 func Compile(query string, columns []Column) *Query {
-	units := decode(query).raw
+	return CompileWith(query, columns, Options{})
+}
+
+// CompileWith is Compile with Options.
+func CompileWith(query string, columns []Column, options Options) *Query {
+	units := decode(query, false).raw
 	parsedColumns := parseColumns(columns)
 	ranges := splitParts(units)
 	parts := [][]*queryTerm{}
@@ -1454,39 +1852,51 @@ func Compile(query string, columns []Column) *Query {
 			parts = append(parts, terms)
 		}
 	}
-	return &Query{parts: parts, columns: parsedColumns, columnKeys: columnKeys(columns), blank: len(ranges) == 0}
+	return &Query{parts: parts, columns: parsedColumns, columnKeys: columnKeys(columns), blank: len(ranges) == 0, looseWeight: looseWeightOf(options)}
 }
 
 // CompileLiteral compiles a query as plain text, for a search box with its own "contains / equals / …" choice: each
-// "|" part is searched as it is written, by one search type, in the columns that are not NamedOnly.
+// "|" part is searched as it is written, by one search type, in the columns that are not NamedOnly. It has the
+// default Options.
 //
 // It panics when searchType is not one of the five constants.
 func CompileLiteral(query string, searchType SearchType, columns []Column) *Query {
+	return CompileLiteralWith(query, searchType, columns, Options{})
+}
+
+// CompileLiteralWith is CompileLiteral with Options.
+func CompileLiteralWith(query string, searchType SearchType, columns []Column, options Options) *Query {
 	if searchType < Contains || searchType > EndsWith {
 		panic(fmt.Sprintf("search: not a search type for plain text: %d", int(searchType)))
 	}
-	units := decode(query).raw
+	units := decode(query, false).raw
 	ranges := splitParts(units)
 	parts := [][]*queryTerm{}
 	for index := 0; index < len(ranges); index++ {
 		written := units[ranges[index][0]:ranges[index][1]]
 		pattern := &termPattern{wildcards: []bool{false}, text: foldAll(written), searchType: searchType, inverted: searchType == NotEquals}
-		if searchType == StartsWith || searchType == Equals || searchType == NotEquals {
+		atStart := searchType == StartsWith || searchType == Equals || searchType == NotEquals
+		atEnd := searchType == EndsWith || searchType == Equals || searchType == NotEquals
+		if atStart {
 			pattern.elements = append(pattern.elements, newElement(kindStart))
+			pattern.strict = append(pattern.strict, newElement(kindStart))
 		}
-		pattern.elements = append(pattern.elements, literalElements(written)...)
-		if searchType == EndsWith || searchType == Equals || searchType == NotEquals {
+		pattern.elements = append(pattern.elements, literalElements(written, false)...)
+		pattern.strict = append(pattern.strict, literalElements(written, true)...)
+		if atEnd {
 			pattern.elements = append(pattern.elements, newElement(kindEnd))
+			pattern.strict = append(pattern.strict, newElement(kindEnd))
 		}
 		pattern.elements[0].piece = 0
+		pattern.finish()
 		parts = append(parts, []*queryTerm{{patterns: []*termPattern{pattern}}})
 	}
-	return &Query{parts: parts, columns: parseColumns(columns), columnKeys: columnKeys(columns), blank: len(ranges) == 0}
+	return &Query{parts: parts, columns: parseColumns(columns), columnKeys: columnKeys(columns), blank: len(ranges) == 0, looseWeight: looseWeightOf(options)}
 }
 
 // SplitQuery returns the query's "|" parts as text: trimmed, without empty ones.
 func SplitQuery(query string) []string {
-	text := decode(query)
+	text := decode(query, true)
 	ranges := splitParts(text.raw)
 	parts := make([]string, 0, len(ranges))
 	for index := 0; index < len(ranges); index++ {
@@ -1498,28 +1908,110 @@ func SplitQuery(query string) []string {
 // ---------------------------------------------------------------------------------------------------------------------
 // Matching and ranking a row.
 
-// searchedRow is a row's values, each decoded once and only when a term needs it.
+// searchedRow is a row's values, each decoded once and only when a term needs it. It lives on the stack of Matches
+// or Score, and takes memory only when the first value has to be decoded: a row whose values all lack what the
+// query requires allocates nothing.
 type searchedRow struct {
+	// The values: either with missing ones (nil), or all present.
 	values  []*string
-	texts   []*decodedText
-	decoded []bool
+	present []string
+	count   int
+	// nil until a value is decoded.
+	memory *rowMemory
+	// failures' places, shared by the searches of this row.
+	failed failureMemory
 }
 
-func newRow(values []*string) *searchedRow {
-	return &searchedRow{values: values, texts: make([]*decodedText, len(values)), decoded: make([]bool, len(values))}
+type rowText struct {
+	text    decodedText
+	decoded bool
+}
+
+// rowMemory is what searching one row needs, kept for the next row to use: with it, searching rows does not
+// allocate per row. A Query holds none of it, so a Query stays safe for concurrent use; the pool is.
+type rowMemory struct {
+	texts []rowText
+	// The units of the row's decoded values are taken from the front of free; units is all of it.
+	units  []rune
+	free   []rune
+	failed failureMemory
+}
+
+var rowMemories = sync.Pool{New: func() any { return &rowMemory{} }}
+
+// Memory beyond this is not kept for the next row: one very long value should not stay allocated.
+const mostKeptUnits = 1 << 20
+
+func takeMemory(row *searchedRow) *rowMemory {
+	memory := rowMemories.Get().(*rowMemory)
+	if cap(memory.texts) < row.count {
+		memory.texts = make([]rowText, row.count)
+	} else {
+		memory.texts = memory.texts[:row.count]
+		clear(memory.texts)
+	}
+	memory.free = memory.units
+	row.failed = memory.failed
+	row.memory = memory
+	return memory
+}
+
+// releaseMemory gives the row's memory, if it took any, to the next row. The row's texts are gone with it.
+func releaseMemory(row *searchedRow) {
+	memory := row.memory
+	if memory == nil {
+		return
+	}
+	row.memory = nil
+	memory.failed = row.failed
+	if cap(memory.units) > mostKeptUnits || cap(memory.failed.places) > mostRemembered || cap(memory.failed.excluded) > mostRemembered {
+		return
+	}
+	rowMemories.Put(memory)
+}
+
+// unitsFor returns room for the units of a value of size bytes, as decodeInto wants it.
+func unitsFor(memory *rowMemory, size int) []rune {
+	needed := 2 * size
+	if len(memory.free) < needed {
+		// The texts decoded so far keep the units they have; the larger list is what the next row starts with.
+		memory.units = make([]rune, max(needed, 2*len(memory.units), 1024))
+		memory.free = memory.units
+	}
+	units := memory.free[:needed]
+	memory.free = memory.free[needed:]
+	return units
+}
+
+// valueAt returns the row's value at index; false when it is missing or beyond the row.
+func valueAt(row *searchedRow, index int) (string, bool) {
+	if index >= row.count {
+		return "", false
+	}
+	if row.values == nil {
+		return row.present[index], true
+	}
+	if row.values[index] == nil {
+		return "", false
+	}
+	return *row.values[index], true
 }
 
 func textAt(row *searchedRow, index int) *decodedText {
-	if index >= len(row.values) {
+	value, present := valueAt(row, index)
+	if !present {
 		return nil
 	}
-	if !row.decoded[index] {
-		row.decoded[index] = true
-		if value := row.values[index]; value != nil {
-			row.texts[index] = decode(*value)
-		}
+	memory := row.memory
+	if memory == nil {
+		memory = takeMemory(row)
 	}
-	return row.texts[index]
+	text := &memory.texts[index]
+	if !text.decoded {
+		text.decoded = true
+		text.text = decodeInto(value, unitsFor(memory, len(value)), nil)
+	}
+	return &text.text
 }
 
 func searchesColumn(pattern *termPattern, query *Query, column int) bool {
@@ -1534,31 +2026,34 @@ func searchesColumn(pattern *termPattern, query *Query, column int) bool {
 	return column >= len(query.columns) || !query.columns[column].namedOnly
 }
 
-var emptyText = &decodedText{offsets: []int{0}}
+var emptyText = &decodedText{}
 
-// testPattern tells whether the pattern matches the value. A missing value (nil) is tested by a comparison only, as
-// empty.
-func testPattern(pattern *termPattern, text *decodedText) bool {
+// testPattern tells whether the pattern matches the row's value at column. A missing value is tested by a
+// comparison only, as empty. A value without the text the pattern requires is not decoded.
+func testPattern(pattern *termPattern, row *searchedRow, column int) bool {
 	if pattern.comparison != nil {
+		text := textAt(row, column)
 		if text == nil {
 			text = emptyText
 		}
 		return holds(pattern.comparison, text)
 	}
-	if text == nil {
+	value, present := valueAt(row, column)
+	if !present || !hasRequired(value, pattern.required) {
 		return false
 	}
-	return (find(pattern, text, 0) != nil) != pattern.inverted
+	_, _, found := find(pattern.elements, &pattern.plan, textAt(row, column), 0, pattern.remembers, &row.failed)
+	return found != pattern.inverted
 }
 
 // termMatches tells whether the term matches the row. A row is read with its columns: one that has fewer values than
 // there are columns has missing values for the rest.
 func termMatches(term *queryTerm, query *Query, row *searchedRow) bool {
-	count := max(len(row.values), len(query.columns))
+	count := max(row.count, len(query.columns))
 	for index := 0; index < len(term.patterns); index++ {
 		pattern := term.patterns[index]
 		for column := 0; column < count; column++ {
-			if searchesColumn(pattern, query, column) && testPattern(pattern, textAt(row, column)) {
+			if searchesColumn(pattern, query, column) && testPattern(pattern, row, column) {
 				return !term.negated
 			}
 		}
@@ -1566,14 +2061,7 @@ func termMatches(term *queryTerm, query *Query, row *searchedRow) bool {
 	return term.negated
 }
 
-// Matches tells whether a row matches: any "|" part whose terms all match. Values are tested one by one, so a term
-// never spans two values; a nil value is a missing one, which matches no text, and so is a column without a value.
-// A query without terms (an empty one, for instance) matches everything.
-func (query *Query) Matches(values []*string) bool {
-	if len(query.parts) == 0 {
-		return true
-	}
-	row := newRow(values)
+func rowMatches(query *Query, row *searchedRow) bool {
 	for part := 0; part < len(query.parts); part++ {
 		terms := query.parts[part]
 		all := true
@@ -1587,13 +2075,32 @@ func (query *Query) Matches(values []*string) bool {
 	return false
 }
 
+// Matches tells whether a row matches: any "|" part whose terms all match. Values are tested one by one, so a term
+// never spans two values; a nil value is a missing one, which matches no text, and so is a column without a value.
+// A query without terms (an empty one, for instance) matches everything.
+func (query *Query) Matches(values []*string) bool {
+	if len(query.parts) == 0 {
+		return true
+	}
+	// A row without values still needs the list to tell it from MatchesStrings' rows.
+	if values == nil {
+		values = []*string{}
+	}
+	row := searchedRow{values: values, count: len(values)}
+	matches := rowMatches(query, &row)
+	releaseMemory(&row)
+	return matches
+}
+
 // MatchesStrings is Matches for a row without missing values.
 func (query *Query) MatchesStrings(values []string) bool {
-	present := make([]*string, len(values))
-	for index := range values {
-		present[index] = &values[index]
+	if len(query.parts) == 0 {
+		return true
 	}
-	return query.Matches(present)
+	row := searchedRow{present: values, count: len(values)}
+	matches := rowMatches(query, &row)
+	releaseMemory(&row)
+	return matches
 }
 
 // Score is a row's match: the column that matched and how alike its value and the query are.
@@ -1605,14 +2112,15 @@ type Score struct {
 }
 
 // similarityOf tells how alike the value and what the pattern found in it are: 1 for the value itself, less the less
-// of it matched.
+// of it matched and the further in the match is. A match of exactly what was written (a direct match) counts in
+// full; one found only through an optional accent or spacing is multiplied by looseWeight. reused is failures'.
 //
 // Every product that feeds an addition or a subtraction is written float64(x * y). The Go specification lets a
 // compiler fuse x*y + z into one operation that is rounded once (it does so on arm64, ppc64 and s390x), which
 // changes the last bit of the result; an explicit conversion rounds the product on its own, as the search's
 // specification demands of every operation.
-func similarityOf(pattern *termPattern, text *decodedText) float64 {
-	if pattern.comparison != nil || pattern.searchType == Equals {
+func similarityOf(pattern *termPattern, text *decodedText, looseWeight float64, reused *failureMemory) float64 {
+	if pattern.comparison != nil {
 		return 1
 	}
 	length := len(text.raw)
@@ -1620,39 +2128,50 @@ func similarityOf(pattern *termPattern, text *decodedText) float64 {
 	if length != 0 {
 		ratio = math.Min(1, float64(len(pattern.text))/float64(length))
 	}
-	switch pattern.searchType {
-	case StartsWith:
-		return 0.95 + float64(ratio*0.05)
-	case EndsWith:
-		return 0.85 + float64(ratio*0.15)
-	case searchTypeRegex:
-		return 0.5 + float64(ratio*0.5)
-	case NotEquals:
+	if pattern.searchType == NotEquals {
 		return ratio
 	}
-	if sameUnits(text.folded, pattern.text) {
-		return 1
+	directStart, directEnd, direct := find(pattern.strict, &pattern.strictPlan, text, 0, pattern.remembers, reused)
+	similarity := 1.0
+	switch pattern.searchType {
+	case StartsWith:
+		similarity = 0.95 + float64(ratio*0.05)
+	case EndsWith:
+		similarity = 0.85 + float64(ratio*0.15)
+	case searchTypeRegex:
+		similarity = 0.5 + float64(ratio*0.5)
+	case Contains:
+		if sameUnits(text.folded, pattern.text) {
+			break
+		}
+		// The direct match when there is one; else the first match that covers something. A match of nothing
+		// (every written character was optional) ranks lowest.
+		start, end, found := directStart, directEnd, direct
+		if !found || end == start {
+			start, end, found = find(pattern.elements, &pattern.plan, text, 0, pattern.remembers, reused)
+			for found && end == start {
+				start, end, found = find(pattern.elements, &pattern.plan, text, start+1, pattern.remembers, reused)
+			}
+		}
+		if !found {
+			similarity = 0.3
+			break
+		}
+		matched := float64(end-start) / float64(length)
+		if start == 0 {
+			similarity = 0.9 + float64(matched*0.1)
+		} else if text.raw[start-1] == ' ' {
+			similarity = 0.8 + float64(matched*0.2)
+		} else {
+			base := 0.7 + float64(matched*0.3)
+			penalty := float64((float64(start) / float64(length)) * 0.5)
+			similarity = math.Max(0.3, base*(1-penalty))
+		}
 	}
-	// The first match that covers something; a match of nothing (every written character was optional) ranks lowest.
-	bounds := find(pattern, text, 0)
-	for bounds != nil && bounds[len(bounds)-1] == bounds[0] {
-		bounds = find(pattern, text, bounds[0]+1)
+	if direct {
+		return similarity
 	}
-	if bounds == nil {
-		return 0.3
-	}
-	start := bounds[0]
-	end := bounds[len(bounds)-1]
-	matched := float64(end-start) / float64(length)
-	if start == 0 {
-		return 0.9 + float64(matched*0.1)
-	}
-	if text.raw[start-1] == ' ' {
-		return 0.8 + float64(matched*0.2)
-	}
-	base := 0.7 + float64(matched*0.3)
-	penalty := float64((float64(start) / float64(length)) * 0.5)
-	return math.Max(0.3, base*(1-penalty))
+	return similarity * looseWeight
 }
 
 func scoreTerm(term *queryTerm, query *Query, row *searchedRow) (Score, bool) {
@@ -1669,12 +2188,13 @@ func scoreTerm(term *queryTerm, query *Query, row *searchedRow) (Score, bool) {
 			if !searchesColumn(pattern, query, column) {
 				continue
 			}
-			text := textAt(row, column)
-			if testPattern(pattern, text) {
+			if testPattern(pattern, row, column) {
+				text := textAt(row, column)
 				if text == nil {
 					text = emptyText
 				}
-				return Score{Column: column, Similarity: similarityOf(pattern, text) * query.columns[column].weight}, true
+				similarity := similarityOf(pattern, text, query.looseWeight, &row.failed)
+				return Score{Column: column, Similarity: similarity * query.columns[column].weight}, true
 			}
 		}
 	}
@@ -1693,7 +2213,10 @@ func (query *Query) Score(values []*string) (Score, bool) {
 		}
 		return Score{Column: 0, Similarity: 1}, true
 	}
-	row := newRow(values)
+	if values == nil {
+		values = []*string{}
+	}
+	row := searchedRow{values: values, count: len(values)}
 	best := Score{}
 	hasBest := false
 	for part := 0; part < len(query.parts); part++ {
@@ -1701,7 +2224,7 @@ func (query *Query) Score(values []*string) (Score, bool) {
 		weakest := Score{}
 		hasWeakest := false
 		for term := 0; term < len(terms); term++ {
-			scored, matched := scoreTerm(terms[term], query, row)
+			scored, matched := scoreTerm(terms[term], query, &row)
 			if !matched {
 				hasWeakest = false
 				break
@@ -1716,6 +2239,7 @@ func (query *Query) Score(values []*string) (Score, bool) {
 			hasBest = true
 		}
 	}
+	releaseMemory(&row)
 	return best, hasBest
 }
 
@@ -1784,7 +2308,7 @@ func (query *Query) Highlight(columnKey *string) *Highlight {
 // LiteralHighlight marks the "|" parts of two or more characters as plain text, as a search without the syntax finds
 // them; nil when there are none.
 func LiteralHighlight(query string) *Highlight {
-	units := decode(query).raw
+	units := decode(query, false).raw
 	ranges := splitParts(units)
 	marked := &Highlight{}
 	for index := 0; index < len(ranges); index++ {
@@ -1792,14 +2316,23 @@ func LiteralHighlight(query string) *Highlight {
 		if len(written) < minMarkedLength {
 			continue
 		}
-		pattern := &termPattern{elements: literalElements(written), wildcards: []bool{false}, text: foldAll(written), searchType: Contains}
+		pattern := &termPattern{elements: literalElements(written, false), strict: literalElements(written, true), wildcards: []bool{false}, text: foldAll(written), searchType: Contains}
 		pattern.elements[0].piece = 0
+		pattern.finish()
 		marked.patterns = append(marked.patterns, pattern)
 	}
 	if len(marked.patterns) == 0 {
 		return nil
 	}
 	return marked
+}
+
+// markSearch is one pattern's search of the text that is being marked.
+type markSearch struct {
+	pattern   *termPattern
+	positions []int
+	tried     []int
+	failed    []byte
 }
 
 // Marks returns the marked pieces of a text, in order. A comparison that holds marks the whole value; otherwise
@@ -1809,32 +2342,51 @@ func (marked *Highlight) Marks(value string) []Mark {
 	if marked == nil {
 		return nil
 	}
-	text := decode(value)
+	// Only the patterns whose required text the value has can match it.
+	var searches []markSearch
+	for index := 0; index < len(marked.patterns); index++ {
+		if hasRequired(value, marked.patterns[index].required) {
+			if searches == nil {
+				searches = make([]markSearch, 0, len(marked.patterns)-index)
+			}
+			searches = append(searches, markSearch{pattern: marked.patterns[index]})
+		}
+	}
+	if len(searches) == 0 && len(marked.comparisons) == 0 {
+		return nil
+	}
+	text := decode(value, true)
 	var found []Mark
-	if !isEmptyText(text) {
+	if !isEmptyText(&text) {
 		for index := 0; index < len(marked.comparisons); index++ {
-			if holds(marked.comparisons[index], text) {
+			if holds(marked.comparisons[index], &text) {
 				start, end := trimmedRange(text.raw, 0, len(text.raw))
 				return append(found, Mark{Start: text.offsets[start], End: text.offsets[end]})
 			}
 		}
 	}
 	length := len(text.raw)
-	positions := make([][]int, 0, len(marked.patterns))
-	tried := make([][]int, 0, len(marked.patterns))
-	for index := 0; index < len(marked.patterns); index++ {
-		positions = append(positions, zeros(len(marked.patterns[index].elements)+1))
-		tried = append(tried, zeros(len(marked.patterns[index].elements)+1))
+	var reused failureMemory
+	for index := range searches {
+		search := &searches[index]
+		both := make([]int, 2*(len(search.pattern.elements)+1))
+		search.positions = both[:len(both)/2]
+		search.tried = both[len(both)/2:]
+		var places []byte
+		search.failed = failures(search.pattern.elements, &text, search.pattern.remembers, &places)
 	}
 	from := 0
-	for from <= length && len(marked.patterns) > 0 {
+	for from <= length && len(searches) > 0 {
 		// The leftmost match; at the same place, the first pattern's.
 		var bounds []int
-		pattern := marked.patterns[0]
+		pattern := searches[0].pattern
 		for start := from; start <= length && bounds == nil; start++ {
-			for index := 0; index < len(marked.patterns) && bounds == nil; index++ {
-				pattern = marked.patterns[index]
-				bounds = matchAt(pattern, text, start, positions[index], tried[index])
+			for index := 0; index < len(searches) && bounds == nil; index++ {
+				search := &searches[index]
+				pattern = search.pattern
+				if canBegin(pattern.plan.first, &text, start) {
+					bounds = matchAt(pattern, &text, start, search.positions, search.tried, search.failed, &reused)
+				}
 			}
 		}
 		if bounds == nil {
@@ -1859,5 +2411,5 @@ func (marked *Highlight) Marks(value string) []Mark {
 // punctuation and symbols first, then numbers by value, then letters a–z å ä ö whatever their case and accents, then
 // other letters; text that begins another comes first.
 func CompareText(a string, b string) int {
-	return compareUnits(decode(a).raw, decode(b).raw)
+	return compareUnits(decode(a, false).raw, decode(b, false).raw)
 }

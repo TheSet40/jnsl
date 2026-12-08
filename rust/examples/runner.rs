@@ -3,7 +3,7 @@
 
 use std::fmt::Write;
 
-use jnsl::search::{compare_text, split_query, Column, Highlight, Query, SearchType};
+use jnsl::search::{compare_text, split_query, Column, Highlight, Options, Query, SearchType};
 
 /// A token as bytes: "N" is missing, "S<hex>" bytes that should be UTF-8.
 fn value(token: &str) -> Option<Vec<u8>> {
@@ -75,6 +75,7 @@ fn main() {
     let cases = std::fs::read_to_string(&cases_path).unwrap_or_else(|error| panic!("{cases_path}: {error}"));
     let mut columns: Vec<Column> = Vec::new();
     let mut rows: Vec<Vec<Option<Vec<u8>>>> = Vec::new();
+    let mut options = Options::default();
     let mut output = String::new();
     for line in cases.lines() {
         let fields: Vec<&str> = line.trim().split(' ').collect();
@@ -84,6 +85,12 @@ fn main() {
             "G" => {
                 columns.clear();
                 rows.clear();
+                options = Options::default();
+                continue;
+            }
+            "W" => {
+                options.loose_weight =
+                    f64::from_bits(u64::from_str_radix(fields[1], 16).expect("a weight as 16 hex digits"));
                 continue;
             }
             "C" => {
@@ -110,9 +117,9 @@ fn main() {
         let answer = match kind {
             "M" | "LM" | "X" | "LX" => {
                 let query = if kind.starts_with('L') {
-                    Query::compile_literal(text(fields[3]), search_type(fields[2]), &columns)
+                    Query::compile_literal_with(text(fields[3]), search_type(fields[2]), &columns, &options)
                 } else {
-                    Query::compile(text(fields[2]), &columns)
+                    Query::compile_with(text(fields[2]), &columns, &options)
                 };
                 let found = rows.iter().enumerate().filter_map(|(index, row)| {
                     if kind.ends_with('M') {

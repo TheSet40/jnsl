@@ -38,15 +38,16 @@ mod pattern;
 mod tables;
 mod text;
 
-use std::cell::OnceCell;
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::ops::Range;
+use std::sync::Arc;
 
 use collation::compare_units;
 use comparison::{holds, Comparison};
 use parse::{parse_columns, parse_term, split_parts, split_terms, ParsedColumn};
-use pattern::{element, find, literal_elements, match_at, Kind, Pattern, PatternType, Term};
-use text::{decode, fold_all, is_empty_text, trim_units, trimmed_range, Text};
+use pattern::{can_begin, find, has_required, match_at, Kind, Pattern, PatternType, Scratch, Term};
+use text::{decode, decode_onto, decode_text, fold_all, is_empty_text, trim_units, trimmed_range};
 
 /// What a row's value at one index is, for a query.
 #[derive(Debug, Clone, PartialEq)]
@@ -110,6 +111,20 @@ pub struct Mark {
     pub wildcard: bool,
 }
 
+/// How a query ranks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Options {
+    /// Multiplies the similarity of a match that is not direct: found only through an optional accent, optional
+    /// spacing or another alternative of what was written. 0.9 by default; 1 ranks such matches as direct ones.
+    pub loose_weight: f64,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options { loose_weight: 0.9 }
+    }
+}
+
 /// A compiled query: the "|" parts, each as the terms that must all match.
 #[derive(Debug, Clone)]
 pub struct Query {
@@ -117,82 +132,175 @@ pub struct Query {
     columns: Vec<ParsedColumn>,
     column_keys: Vec<Vec<u8>>,
     blank: bool,
+    loose_weight: f64,
+}
+
+/// One value of a row, once a term has asked for it.
+#[derive(Clone, Copy)]
+enum Read {
+    NotYet,
+    Missing,
+    /// Where its units are in the memory's lists.
+    Units(usize, usize),
+}
+
+/// What reading and searching a row needs: lists that are filled per row and kept from one row to the next, so
+/// that a search allocates when its first row is read and not again.
+#[derive(Default)]
+struct Memory {
+    /// The units of the row's values that were decoded, as written and folded (case).
+    raw: Vec<i32>,
+    folded: Vec<i32>,
+    read: Vec<Read>,
+    scratch: Scratch,
+}
+
+/// The most units a thread keeps lists for between rows: a row with more gives its memory back.
+const MOST_KEPT: usize = 1 << 16;
+
+thread_local! {
+    /// The memory of this thread's last row, for its next one.
+    static MEMORY: Cell<Memory> = Cell::default();
 }
 
 /// A row's values, each decoded once and only when a term needs it.
 struct Row<'a, V> {
     values: &'a [Option<V>],
-    texts: Vec<OnceCell<Option<Text>>>,
+    /// The thread's, from when the first value is decoded: most rows are turned down before that.
+    memory: Memory,
+    has_memory: bool,
 }
 
 impl<'a, V: AsRef<[u8]>> Row<'a, V> {
     fn new(values: &'a [Option<V>]) -> Self {
-        Row { values, texts: values.iter().map(|_| OnceCell::new()).collect() }
+        Row { values, memory: Memory::default(), has_memory: false }
     }
 
-    fn text_at(&self, index: usize) -> Option<&Text> {
-        let text = self.texts.get(index)?;
-        text.get_or_init(|| self.values[index].as_ref().map(|value| decode(value.as_ref()))).as_ref()
+    fn value_at(&self, index: usize) -> Option<&'a [u8]> {
+        let values = self.values;
+        values.get(index)?.as_ref().map(AsRef::as_ref)
+    }
+
+    /// Where the value's units are in the memory's lists; `None` for a missing value.
+    fn units_at(&mut self, index: usize) -> Option<Range<usize>> {
+        if index >= self.values.len() {
+            return None;
+        }
+        if !self.has_memory {
+            self.memory = MEMORY.take();
+            self.memory.raw.clear();
+            self.memory.folded.clear();
+            self.memory.read.clear();
+            self.memory.read.resize(self.values.len(), Read::NotYet);
+            self.has_memory = true;
+        }
+        if let Read::NotYet = self.memory.read[index] {
+            self.memory.read[index] = match self.value_at(index) {
+                None => Read::Missing,
+                Some(value) => {
+                    let start = self.memory.raw.len();
+                    decode_onto(value, &mut self.memory.raw, &mut self.memory.folded, None);
+                    Read::Units(start, self.memory.raw.len())
+                }
+            };
+        }
+        match self.memory.read[index] {
+            Read::Units(start, end) => Some(start..end),
+            _ => None,
+        }
     }
 }
 
-/// Whether the pattern matches the value. A missing value is tested by a comparison only, as empty.
-fn test_pattern(pattern: &Pattern, text: Option<&Text>) -> bool {
-    if let Some(comparison) = &pattern.comparison {
-        return holds(comparison, text.map_or(&[], |text| &text.raw));
+impl<V> Drop for Row<'_, V> {
+    fn drop(&mut self) {
+        if self.has_memory && self.memory.raw.capacity() <= MOST_KEPT {
+            MEMORY.set(std::mem::take(&mut self.memory));
+        }
     }
-    let Some(text) = text else {
+}
+
+/// Whether the pattern matches the row's value at `column`. A missing value is tested by a comparison only, as
+/// empty. A value without the text the pattern requires is not decoded.
+fn test_pattern<V: AsRef<[u8]>>(pattern: &Pattern, row: &mut Row<V>, column: usize) -> bool {
+    if let Some(comparison) = &pattern.comparison {
+        let units = row.units_at(column);
+        return holds(comparison, units.map_or(&[], |units| &row.memory.raw[units]));
+    }
+    if !row.value_at(column).is_some_and(|value| has_required(value, &pattern.required)) {
+        return false;
+    }
+    let Some(units) = row.units_at(column) else {
         return false;
     };
-    find(pattern, text, 0).is_some() != pattern.inverted
+    let Memory { folded, scratch, .. } = &mut row.memory;
+    find(&pattern.elements, &folded[units], 0, pattern.remembers, scratch).is_some() != pattern.inverted
 }
 
-/// How alike the value and what the pattern found in it are: 1 for the value itself, less the less of it matched.
-fn similarity_of(pattern: &Pattern, text: &Text) -> f64 {
-    if pattern.comparison.is_some() || pattern.search_type == PatternType::Equals {
+/// How alike the value and what the pattern found in it are: 1 for the value itself, less the less of it matched and
+/// the further in the match is. A match of exactly what was written (a direct match) counts in full; one found only
+/// through an optional accent or spacing is multiplied by `loose_weight`.
+fn similarity_of(pattern: &Pattern, raw: &[i32], folded: &[i32], loose_weight: f64, scratch: &mut Scratch) -> f64 {
+    if pattern.comparison.is_some() {
         return 1.0;
     }
-    let length = text.raw.len();
+    let length = raw.len();
     let ratio = if length == 0 { 1.0 } else { f64::min(1.0, pattern.text.len() as f64 / length as f64) };
+    if pattern.search_type == PatternType::NotEquals {
+        return ratio;
+    }
+    let direct = find(&pattern.strict, folded, 0, pattern.remembers, scratch);
+    let mut similarity = 1.0;
     match pattern.search_type {
-        PatternType::StartsWith => return 0.95 + ratio * 0.05,
-        PatternType::EndsWith => return 0.85 + ratio * 0.15,
-        PatternType::Regex => return 0.5 + ratio * 0.5,
-        PatternType::NotEquals => return ratio,
-        PatternType::Contains | PatternType::Equals => {}
-    }
-    if text.folded == pattern.text {
-        return 1.0;
-    }
-    // The first match that covers something; a match of nothing (every written character was optional) ranks lowest.
-    let mut bounds = find(pattern, text, 0);
-    while let Some(found) = &bounds {
-        if found[found.len() - 1] != found[0] {
-            break;
+        PatternType::StartsWith => similarity = 0.95 + ratio * 0.05,
+        PatternType::EndsWith => similarity = 0.85 + ratio * 0.15,
+        PatternType::Regex => similarity = 0.5 + ratio * 0.5,
+        PatternType::Contains if folded != pattern.text => {
+            // The direct match when there is one; else the first match that covers something. A match of nothing
+            // (every written character was optional) ranks lowest.
+            let mut span = direct;
+            if span.is_none_or(|(start, end)| end == start) {
+                span = find(&pattern.elements, folded, 0, pattern.remembers, scratch);
+                while let Some((start, end)) = span {
+                    if end != start {
+                        break;
+                    }
+                    span = find(&pattern.elements, folded, start + 1, pattern.remembers, scratch);
+                }
+            }
+            similarity = match span {
+                None => 0.3,
+                Some((start, end)) => {
+                    let matched = (end - start) as f64 / length as f64;
+                    if start == 0 {
+                        0.9 + matched * 0.1
+                    } else if raw[start - 1] == 0x20 {
+                        0.8 + matched * 0.2
+                    } else {
+                        let base = 0.7 + matched * 0.3;
+                        let penalty = (start as f64 / length as f64) * 0.5;
+                        f64::max(0.3, base * (1.0 - penalty))
+                    }
+                }
+            };
         }
-        bounds = find(pattern, text, found[0] + 1);
+        PatternType::Contains | PatternType::Equals | PatternType::NotEquals => {}
     }
-    let Some(bounds) = bounds else {
-        return 0.3;
-    };
-    let start = bounds[0];
-    let end = bounds[bounds.len() - 1];
-    let matched = (end - start) as f64 / length as f64;
-    if start == 0 {
-        return 0.9 + matched * 0.1;
+    if direct.is_some() {
+        similarity
+    } else {
+        similarity * loose_weight
     }
-    if text.raw[start - 1] == 0x20 {
-        return 0.8 + matched * 0.2;
-    }
-    let base = 0.7 + matched * 0.3;
-    let penalty = (start as f64 / length as f64) * 0.5;
-    f64::max(0.3, base * (1.0 - penalty))
 }
 
 impl Query {
     /// The query in the search syntax. `columns` describes a row's values in order.
     pub fn compile(query: impl AsRef<[u8]>, columns: &[Column]) -> Query {
-        let units = decode(query.as_ref()).raw;
+        Query::compile_with(query, columns, &Options::default())
+    }
+
+    /// As [`Query::compile`], with options for how the query ranks.
+    pub fn compile_with(query: impl AsRef<[u8]>, columns: &[Column], options: &Options) -> Query {
+        let units = decode_text(query.as_ref()).raw;
         let parsed_columns = parse_columns(columns);
         let ranges = split_parts(&units);
         let mut parts = Vec::new();
@@ -207,45 +315,85 @@ impl Query {
                 parts.push(terms);
             }
         }
-        Query { parts, columns: parsed_columns, column_keys: column_keys(columns), blank: ranges.is_empty() }
+        Query {
+            parts,
+            columns: parsed_columns,
+            column_keys: column_keys(columns),
+            blank: ranges.is_empty(),
+            loose_weight: options.loose_weight,
+        }
     }
 
     /// The query as plain text: each "|" part is searched as it is written, by one search type (contains, equals,
     /// not equals, starts with or ends with) in the columns that are not `named_only`.
     pub fn compile_literal(query: impl AsRef<[u8]>, search_type: SearchType, columns: &[Column]) -> Query {
-        let units = decode(query.as_ref()).raw;
+        Query::compile_literal_with(query, search_type, columns, &Options::default())
+    }
+
+    /// As [`Query::compile_literal`], with options for how the query ranks.
+    pub fn compile_literal_with(
+        query: impl AsRef<[u8]>,
+        search_type: SearchType,
+        columns: &[Column],
+        options: &Options,
+    ) -> Query {
+        let units = decode_text(query.as_ref()).raw;
         let ranges = split_parts(&units);
-        let from_start = matches!(search_type, SearchType::StartsWith | SearchType::Equals | SearchType::NotEquals);
-        let to_end = matches!(search_type, SearchType::EndsWith | SearchType::Equals | SearchType::NotEquals);
+        let at_start = matches!(search_type, SearchType::StartsWith | SearchType::Equals | SearchType::NotEquals);
+        let at_end = matches!(search_type, SearchType::EndsWith | SearchType::Equals | SearchType::NotEquals);
         let mut parts = Vec::new();
         for range in &ranges {
             let written = &units[range.clone()];
-            let mut elements = Vec::new();
-            if from_start {
-                elements.push(element(Kind::Start));
+            let mut pattern = Pattern::new(search_type.into(), None);
+            pattern.text = fold_all(written);
+            pattern.inverted = search_type == SearchType::NotEquals;
+            if at_start {
+                pattern.push_both(Kind::Start);
             }
-            elements.extend(literal_elements(written));
-            if to_end {
-                elements.push(element(Kind::End));
+            pattern.elements.push_written(written, false);
+            pattern.strict.push_written(written, true);
+            if at_end {
+                pattern.push_both(Kind::End);
             }
-            elements[0].piece = Some(0);
-            let pattern = Pattern {
-                elements,
-                wildcards: vec![false],
-                text: fold_all(written),
-                search_type: search_type.into(),
-                columns: None,
-                comparison: None,
-                inverted: search_type == SearchType::NotEquals,
-            };
-            parts.push(vec![Term { patterns: vec![pattern], negated: false }]);
+            pattern.begin_piece(0, false);
+            pattern.finish();
+            parts.push(vec![Term { patterns: vec![Arc::new(pattern)], negated: false }]);
         }
-        Query { parts, columns: parse_columns(columns), column_keys: column_keys(columns), blank: ranges.is_empty() }
+        Query {
+            parts,
+            columns: parse_columns(columns),
+            column_keys: column_keys(columns),
+            blank: ranges.is_empty(),
+            loose_weight: options.loose_weight,
+        }
     }
 
     /// Whether the query is nothing but whitespace and "|". A blank query matches every row and ranks none.
     pub fn is_blank(&self) -> bool {
         self.blank
+    }
+
+    /// The texts of which a value at this index must contain one, in either case, for the query to tell it from a
+    /// missing value: ASCII, in lower case. `None` when the query looks at every value there. An index beyond the
+    /// columns stands for every value beyond them.
+    ///
+    /// For a caller to whom handing a value over is costly (the WebAssembly wrapper copies it): a value without any
+    /// of these texts can be given as missing, and a row of only such values need not be searched at all; the
+    /// answers are the same.
+    pub fn required_at(&self, column: usize) -> Option<Vec<&[u8]>> {
+        let mut required: Vec<&[u8]> = Vec::new();
+        for pattern in self.parts.iter().flatten().flat_map(|term| &term.patterns) {
+            if !self.searches_column(pattern, column) {
+                continue;
+            }
+            if pattern.comparison.is_some() || pattern.required.is_empty() {
+                return None;
+            }
+            if !required.contains(&&pattern.required[..]) {
+                required.push(&pattern.required);
+            }
+        }
+        Some(required)
     }
 
     fn searches_column(&self, pattern: &Pattern, column: usize) -> bool {
@@ -257,11 +405,11 @@ impl Query {
 
     /// Whether the term matches the row. A row is read with its columns: one that has fewer values than there are
     /// columns has missing values for the rest.
-    fn term_matches<V: AsRef<[u8]>>(&self, term: &Term, row: &Row<V>) -> bool {
+    fn term_matches<V: AsRef<[u8]>>(&self, term: &Term, row: &mut Row<V>) -> bool {
         let count = row.values.len().max(self.columns.len());
         for pattern in &term.patterns {
             for column in 0..count {
-                if self.searches_column(pattern, column) && test_pattern(pattern, row.text_at(column)) {
+                if self.searches_column(pattern, column) && test_pattern(pattern, row, column) {
                     return !term.negated;
                 }
             }
@@ -276,11 +424,11 @@ impl Query {
         if self.parts.is_empty() {
             return true;
         }
-        let row = Row::new(values);
-        self.parts.iter().any(|terms| terms.iter().all(|term| self.term_matches(term, &row)))
+        let mut row = Row::new(values);
+        self.parts.iter().any(|terms| terms.iter().all(|term| self.term_matches(term, &mut row)))
     }
 
-    fn score_term<V: AsRef<[u8]>>(&self, term: &Term, row: &Row<V>) -> Option<Score> {
+    fn score_term<V: AsRef<[u8]>>(&self, term: &Term, row: &mut Row<V>) -> Option<Score> {
         if term.negated {
             // As in matching: no value of the row may match, also those beyond the columns.
             let matched = self.term_matches(term, row) && !self.columns.is_empty();
@@ -291,10 +439,15 @@ impl Query {
                 if !self.searches_column(pattern, column) {
                     continue;
                 }
-                let text = row.text_at(column);
-                if test_pattern(pattern, text) {
+                if test_pattern(pattern, row, column) {
                     // Only a comparison matches a missing value, and its similarity is 1.
-                    let similarity = text.map_or(1.0, |text| similarity_of(pattern, text));
+                    let similarity = match row.units_at(column) {
+                        Some(units) => {
+                            let Memory { raw, folded, scratch, .. } = &mut row.memory;
+                            similarity_of(pattern, &raw[units.clone()], &folded[units], self.loose_weight, scratch)
+                        }
+                        None => 1.0,
+                    };
                     return Some(Score { column, similarity: similarity * parsed.weight });
                 }
             }
@@ -314,12 +467,12 @@ impl Query {
                 Some(Score { column: 0, similarity: 1.0 })
             };
         }
-        let row = Row::new(values);
+        let mut row = Row::new(values);
         let mut best: Option<Score> = None;
         for terms in &self.parts {
             let mut weakest: Option<Score> = None;
             for term in terms {
-                let Some(scored) = self.score_term(term, &row) else {
+                let Some(scored) = self.score_term(term, &mut row) else {
                     weakest = None;
                     break;
                 };
@@ -377,7 +530,7 @@ const MIN_MARKED_LENGTH: usize = 2;
 /// What a search marks in a text.
 #[derive(Debug, Clone)]
 pub struct Highlight {
-    patterns: Vec<Pattern>,
+    patterns: Vec<Arc<Pattern>>,
     comparisons: Vec<Comparison>,
 }
 
@@ -385,24 +538,20 @@ impl Highlight {
     /// Marks the "|" parts of two or more characters as plain text, as a search without the syntax finds them;
     /// `None` when there are none.
     pub fn literal(query: impl AsRef<[u8]>) -> Option<Highlight> {
-        let units = decode(query.as_ref()).raw;
+        let units = decode_text(query.as_ref()).raw;
         let mut marked = Highlight { patterns: Vec::new(), comparisons: Vec::new() };
         for range in split_parts(&units) {
             let written = &units[range];
             if written.len() < MIN_MARKED_LENGTH {
                 continue;
             }
-            let mut elements = literal_elements(written);
-            elements[0].piece = Some(0);
-            marked.patterns.push(Pattern {
-                elements,
-                wildcards: vec![false],
-                text: fold_all(written),
-                search_type: PatternType::Contains,
-                columns: None,
-                comparison: None,
-                inverted: false,
-            });
+            let mut pattern = Pattern::new(PatternType::Contains, None);
+            pattern.elements.push_written(written, false);
+            pattern.strict.push_written(written, true);
+            pattern.begin_piece(0, false);
+            pattern.text = fold_all(written);
+            pattern.finish();
+            marked.patterns.push(Arc::new(pattern));
         }
         marked.or_nothing()
     }
@@ -418,24 +567,34 @@ impl Highlight {
     /// The marked pieces of a text, in order. A comparison that holds marks the whole value; otherwise every match of
     /// the patterns, piece by piece, telling what a wildcard covered from the written text.
     pub fn marks(&self, text: impl AsRef<[u8]>) -> Vec<Mark> {
-        let text = decode(text.as_ref());
+        let value = text.as_ref();
         let mut found = Vec::new();
+        // Only the patterns whose required text the value has can match it.
+        let patterns: Vec<&Pattern> =
+            self.patterns.iter().map(Arc::as_ref).filter(|pattern| has_required(value, &pattern.required)).collect();
+        if patterns.is_empty() && self.comparisons.is_empty() {
+            return found;
+        }
+        let text = decode(value);
         if !is_empty_text(&text.raw) && self.comparisons.iter().any(|comparison| holds(comparison, &text.raw)) {
             let (start, end) = trimmed_range(&text.raw, 0, text.raw.len());
             found.push(Mark { start: text.offsets[start], end: text.offsets[end], wildcard: false });
             return found;
         }
         let length = text.raw.len();
-        let mut positions: Vec<Vec<usize>> =
-            self.patterns.iter().map(|pattern| vec![0; pattern.elements.len() + 1]).collect();
-        let mut tried = positions.clone();
+        let mut scratches: Vec<Scratch> = patterns.iter().map(|_| Scratch::default()).collect();
+        for (pattern, scratch) in patterns.iter().zip(&mut scratches) {
+            scratch.prepare(&pattern.elements, &text.folded, pattern.remembers);
+        }
         let mut from = 0;
         while from <= length {
             // The leftmost match; at the same place, the first pattern's.
             let leftmost = (from..=length).find_map(|start| {
-                self.patterns.iter().enumerate().find_map(|(index, pattern)| {
-                    let bounds = match_at(pattern, &text, start, &mut positions[index], &mut tried[index])?;
-                    Some((pattern, bounds))
+                patterns.iter().zip(&mut scratches).find_map(|(&pattern, scratch)| {
+                    if !can_begin(&pattern.elements, &text.folded, start) {
+                        return None;
+                    }
+                    Some((pattern, match_at(pattern, &text.folded, start, scratch)?))
                 })
             });
             let Some((pattern, bounds)) = leftmost else {
@@ -466,5 +625,5 @@ pub fn split_query(query: impl AsRef<[u8]>) -> Vec<Range<usize>> {
 /// Whether a is before, equal to or after b in the search's alphabetical order: whitespace, punctuation and symbols
 /// first, then numbers by value, then letters a–z å ä ö whatever their case and accents, then other letters.
 pub fn compare_text(a: impl AsRef<[u8]>, b: impl AsRef<[u8]>) -> Ordering {
-    compare_units(&decode(a.as_ref()).raw, &decode(b.as_ref()).raw)
+    compare_units(&decode_text(a.as_ref()).raw, &decode_text(b.as_ref()).raw)
 }

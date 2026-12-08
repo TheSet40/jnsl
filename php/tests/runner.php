@@ -48,6 +48,7 @@ function segments(string $text, ?Highlight $highlight): string
 
 $columns = [];
 $rows = [];
+$looseWeight = Query::LOOSE_WEIGHT;
 $output = [];
 foreach (file($argv[1], FILE_IGNORE_NEW_LINES) as $line) {
     $fields = explode(" ", trim($line));
@@ -58,6 +59,11 @@ foreach (file($argv[1], FILE_IGNORE_NEW_LINES) as $line) {
     if ($kind === "G") {
         $columns = [];
         $rows = [];
+        $looseWeight = Query::LOOSE_WEIGHT;
+        continue;
+    }
+    if ($kind === "W") {
+        $looseWeight = unpack("E", hex2bin($fields[1]))[1];
         continue;
     }
     if ($kind === "C") {
@@ -75,7 +81,7 @@ foreach (file($argv[1], FILE_IGNORE_NEW_LINES) as $line) {
     }
     $literal = $kind === "LM" || $kind === "LX";
     if ($kind === "M" || $kind === "LM" || $kind === "X" || $kind === "LX") {
-        $query = $literal ? Query::compileLiteral(value($fields[3]), $fields[2], $columns) : Query::compile(value($fields[2]), $columns);
+        $query = $literal ? Query::compileLiteral(value($fields[3]), $fields[2], $columns, $looseWeight) : Query::compile(value($fields[2]), $columns, $looseWeight);
         $found = [];
         foreach ($rows as $index => $row) {
             if ($kind === "M" || $kind === "LM") {

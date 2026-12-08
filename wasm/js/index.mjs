@@ -55,6 +55,13 @@
  * @property {boolean} wildcard Covered by a wildcard, rather than written in the query.
  */
 
+/**
+ * @typedef {object} Options How a query ranks.
+ * @property {number} [looseWeight] Multiplies the similarity of a match that is not direct: found only through an
+ * optional accent, optional spacing or another alternative of what was written. 0.9 when not given; 1 ranks such
+ * matches as direct ones.
+ */
+
 /** @typedef {Mark} SearchMark */
 /** @typedef {Highlight} SearchHighlight What a search marks in a text: pass it to findMarks. */
 /** @typedef {(values: readonly unknown[]) => boolean} ValuesMatcher */
@@ -85,6 +92,11 @@ const wasm = /** @type {any} */ (instance.exports);
 // The module's memory: what a call takes is written to one buffer, the input, which grows as needed.
 
 const encoder = new TextEncoder();
+const LOOSE_WEIGHT = 0.9;
+/** The most characters of a required text that a value is looked through for. */
+const MOST_REQUIRED = 32;
+/** The longest text that is written to the module's memory character by character when it is ASCII. */
+const MOST_WRITTEN_HERE = 64;
 /** The length that stands for a missing text. */
 const MISSING = 0xffffffff;
 /** The most bytes a UTF-16 unit becomes in UTF-8. */
@@ -98,9 +110,12 @@ let inputLength = 0;
 /** Where the module writes a similarity. */
 const similarityPointer = wasm.alloc(8) >>> 0;
 
-/** The memory gets a new buffer when it grows, which any call that allocates can make it do. */
+/**
+ * The memory gets a new buffer when it grows, which any call that allocates can make it do. The old buffer is
+ * detached then, and so empty; asking that is cheaper than asking the module for its buffer on every call.
+ */
 function refreshMemory() {
-  if (memoryBytes.buffer !== wasm.memory.buffer) {
+  if (memoryBytes.length === 0) {
     memoryBytes = new Uint8Array(wasm.memory.buffer);
     memoryView = new DataView(wasm.memory.buffer);
   }
@@ -145,7 +160,25 @@ function writeFloat64(value) {
  * @param {string} text
  */
 function writeBytes(text) {
-  const { written } = encoder.encodeInto(text, memoryBytes.subarray(inputPointer + inputLength, inputPointer + inputCapacity));
+  const start = inputPointer + inputLength;
+  const length = text.length;
+  // A short text of ASCII, as most values are, is written faster here than by the encoder.
+  let ascii = 0;
+  if (length <= MOST_WRITTEN_HERE) {
+    while (ascii < length) {
+      const unit = text.charCodeAt(ascii);
+      if (unit >= 0x80) {
+        break;
+      }
+      memoryBytes[start + ascii] = unit;
+      ascii++;
+    }
+    if (ascii === length) {
+      inputLength += length;
+      return length;
+    }
+  }
+  const { written } = encoder.encodeInto(text, memoryBytes.subarray(start, inputPointer + inputCapacity));
   inputLength += written;
   return written;
 }
@@ -167,9 +200,10 @@ function writeText(text) {
 /**
  * @param {string} query
  * @param {readonly Column[]} columns
+ * @param {Options} [options]
  */
-function writeQueryAndColumns(query, columns) {
-  let capacity = textCapacity(query) + 4;
+function writeQueryAndColumns(query, columns, options) {
+  let capacity = textCapacity(query) + 4 + 8;
   for (const column of columns) {
     capacity += textCapacity(column.key) + textCapacity(column.name) + 4 + 8;
   }
@@ -182,19 +216,96 @@ function writeQueryAndColumns(query, columns) {
     writeUint32(column.namedOnly === true ? 1 : 0);
     writeFloat64(column.weight ?? 1);
   }
+  writeFloat64(options?.looseWeight ?? LOOSE_WEIGHT);
 }
 
-/** @param {readonly (string | null | undefined)[]} values */
-function writeRow(values) {
+/**
+ * Whether each value of the row being written is handed to the module.
+ * @type {boolean[]}
+ */
+const handed = [];
+
+/**
+ * Writes a row for the query: of its values only those the query can tell from a missing one, the others as
+ * missing. Most values lack every text the query requires (Query.looksAt), which is found here, on the string:
+ * encoding a value and copying it into the module's memory is what a search in the module costs most.
+ * Returns false, with nothing written, when no value is handed over: the answer is that of a row without values.
+ * @param {Query} query
+ * @param {readonly (string | null | undefined)[]} values
+ */
+function writeRow(query, values) {
+  // Asked of the module at the query's first row: a query that only marks texts never needs it.
+  query.looksAt ??= takeRequired(wasm.query_required(query.pointer, query.columnKeys.length), query.columnKeys.length + 1);
+  const looksAt = query.looksAt;
+  const beyond = looksAt.length - 1;
   let capacity = 4;
+  let some = false;
   for (let index = 0; index < values.length; index++) {
-    capacity += textCapacity(values[index]);
+    const value = values[index];
+    let hand = false;
+    if (value !== null && value !== undefined) {
+      const having = looksAt[index < beyond ? index : beyond];
+      hand = having === null || (having !== undefined && having.test(value));
+      if (hand) {
+        some = true;
+        capacity += value.length * BYTES_PER_UNIT;
+      }
+    }
+    handed[index] = hand;
+    capacity += 4;
+  }
+  if (!some) {
+    return false;
   }
   beginInput(capacity);
   writeUint32(values.length);
   for (let index = 0; index < values.length; index++) {
-    writeText(values[index]);
+    writeText(handed[index] ? values[index] : null);
   }
+  return true;
+}
+
+/** Writes a row without values. */
+function writeEmptyRow() {
+  beginInput(4);
+  writeUint32(0);
+}
+
+/**
+ * Which values a query looks at, from what the module returned (query_required): per column, and last for the
+ * values beyond the columns, an expression for the texts of which a value must have one (ASCII, in either case; a
+ * character beyond ASCII is never taken for one of them), null when every value is looked at, undefined when none
+ * is. Frees what the module returned.
+ * @param {number} pointer
+ * @param {number} count
+ * @returns {(RegExp | null | undefined)[]}
+ */
+function takeRequired(pointer, count) {
+  refreshMemory();
+  const address = pointer >>> 0;
+  const length = memoryView.getUint32(address, true);
+  let at = address + 4;
+  const looksAt = [];
+  for (let index = 0; index < count; index++) {
+    const texts = memoryView.getUint32(at, true);
+    at += 4;
+    if (texts === MISSING) {
+      looksAt.push(null);
+      continue;
+    }
+    const list = [];
+    for (let text = 0; text < texts; text++) {
+      const size = memoryView.getUint32(at, true);
+      // ASCII: a byte is a character. The beginning of a long text is enough: a value without it lacks the text.
+      const text = String.fromCharCode(...memoryBytes.subarray(at + 4, at + 4 + Math.min(size, MOST_REQUIRED)));
+      // Each character is written so that it stands for itself in an expression.
+      list.push(text.replace(/[^a-z0-9]/g, (character) => `\\x${character.charCodeAt(0).toString(16).padStart(2, "0")}`));
+      at += 4 + size;
+    }
+    looksAt.push(list.length === 0 ? undefined : new RegExp(list.join("|"), "i"));
+  }
+  wasm.dealloc(address, 4 + length);
+  return looksAt;
 }
 
 /**
@@ -297,6 +408,16 @@ class Query extends Handle {
     this.columnKeys = columns.map(({ key }) => key);
     /** Nothing but whitespace and "|". @readonly @type {boolean} */
     this.blank = wasm.query_is_blank(pointer) !== 0;
+    /**
+     * Per column, and last for the values beyond the columns: what a value must have for the query to tell it from
+     * a missing one; null when it looks at every value, undefined when at none. Undefined until a row is searched.
+     * @type {(RegExp | null | undefined)[] | undefined}
+     */
+    this.looksAt = undefined;
+    /** Whether a row without values matches, once that has been asked. @type {boolean | undefined} */
+    this.matchesNothing = undefined;
+    /** The score of a row without values, once that has been asked. @type {Score | null | undefined} */
+    this.scoreOfNothing = undefined;
   }
 }
 
@@ -335,10 +456,11 @@ const LITERAL_SEARCH_TYPES = [SearchType.contains, SearchType.equals, SearchType
  * The query in the search syntax. `columns` describes a row's values in order.
  * @param {string} query
  * @param {readonly Column[]} columns
+ * @param {Options} [options]
  * @returns {Query}
  */
-export function compile(query, columns) {
-  writeQueryAndColumns(query, columns);
+export function compile(query, columns, options) {
+  writeQueryAndColumns(query, columns, options);
   return new Query(wasm.query_compile(inputPointer, inputLength), columns);
 }
 
@@ -348,13 +470,14 @@ export function compile(query, columns) {
  * @param {string} query
  * @param {LiteralSearchType} searchType
  * @param {readonly Column[]} columns
+ * @param {Options} [options]
  * @returns {Query}
  */
-export function compileLiteral(query, searchType, columns) {
+export function compileLiteral(query, searchType, columns, options) {
   if (/** @type {string} */ (searchType) === SearchType.regex || !Object.prototype.hasOwnProperty.call(SearchType, searchType)) {
     throw new RangeError(`Not a search type for plain text: ${String(searchType)}`);
   }
-  writeQueryAndColumns(query, columns);
+  writeQueryAndColumns(query, columns, options);
   return new Query(wasm.query_compile_literal(inputPointer, inputLength, LITERAL_SEARCH_TYPES.indexOf(searchType)), columns);
 }
 
@@ -367,8 +490,28 @@ export function compileLiteral(query, searchType, columns) {
  */
 export function matches(query, values) {
   const pointer = query.pointer;
-  writeRow(values);
-  return wasm.query_matches(pointer, inputPointer, inputLength) !== 0;
+  if (writeRow(query, values)) {
+    return wasm.query_matches(pointer, inputPointer, inputLength) !== 0;
+  }
+  if (query.matchesNothing === undefined) {
+    writeEmptyRow();
+    query.matchesNothing = wasm.query_matches(pointer, inputPointer, inputLength) !== 0;
+  }
+  return query.matchesNothing;
+}
+
+/**
+ * The score of the row that is written as the input.
+ * @param {number} pointer The query's.
+ * @returns {Score | null}
+ */
+function scoreOfInput(pointer) {
+  const column = wasm.query_score(pointer, inputPointer, inputLength, similarityPointer);
+  if (column < 0) {
+    return null;
+  }
+  refreshMemory();
+  return { column, similarity: memoryView.getFloat64(similarityPointer, true) };
 }
 
 /**
@@ -381,13 +524,14 @@ export function matches(query, values) {
  */
 export function score(query, values) {
   const pointer = query.pointer;
-  writeRow(values);
-  const column = wasm.query_score(pointer, inputPointer, inputLength, similarityPointer);
-  if (column < 0) {
-    return null;
+  if (writeRow(query, values)) {
+    return scoreOfInput(pointer);
   }
-  refreshMemory();
-  return { column, similarity: memoryView.getFloat64(similarityPointer, true) };
+  if (query.scoreOfNothing === undefined) {
+    writeEmptyRow();
+    query.scoreOfNothing = scoreOfInput(pointer);
+  }
+  return query.scoreOfNothing === null ? null : { ...query.scoreOfNothing };
 }
 
 /**
@@ -531,10 +675,11 @@ export function searchItems(items, query, columns, value) {
  * @param {readonly T[]} items
  * @param {string} query
  * @param {readonly SearchColumnConfig<T>[]} columns
+ * @param {Options} [options]
  * @returns {ScoredSearchResult<T>[]}
  */
-export function searchItemsWithScoring(items, query, columns) {
-  const compiled = compile(query, columns);
+export function searchItemsWithScoring(items, query, columns, options) {
+  const compiled = compile(query, columns, options);
   try {
     const results = [];
     for (const item of items) {

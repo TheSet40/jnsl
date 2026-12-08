@@ -25,6 +25,10 @@
 // A row is a list of values in the order of the columns. Matches takes []*string, where nil is a missing value;
 // Score ranks a row; Highlight and Marks tell what to mark in a text.
 //
+// A match of exactly what was written, whatever its case, is a direct match and ranks in full. One found only
+// through an optional accent or spacing ("goteborg" in Göteborg) ranks at 0.9 of that: the loose weight, which
+// CompileWith and CompileLiteralWith take in their Options.
+//
 // Strings are byte strings, read as UTF-8: every byte that is not part of a well-formed sequence counts as U+FFFD.
 // The positions of marks are byte offsets.
 //

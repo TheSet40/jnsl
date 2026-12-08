@@ -137,6 +137,7 @@ func main() {
 	output := bufio.NewWriter(os.Stdout)
 	var columns []search.Column
 	var rows [][]*string
+	var options search.Options
 	for _, line := range strings.Split(string(cases), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
@@ -148,6 +149,10 @@ func main() {
 		case "G":
 			columns = nil
 			rows = nil
+			options = search.Options{}
+			continue
+		case "W":
+			options = search.Options{LooseWeight: weight(fields[1])}
 			continue
 		case "C":
 			column := search.Column{Key: textOf(fields[1]), NamedOnly: fields[3] == "1", Weight: weight(fields[4])}
@@ -169,13 +174,13 @@ func main() {
 		if fields[1] != "u" {
 			switch kind {
 			case "M":
-				answer = "M " + matching(search.Compile(textOf(fields[2]), columns), rows)
+				answer = "M " + matching(search.CompileWith(textOf(fields[2]), columns, options), rows)
 			case "X":
-				answer = "X " + ranking(search.Compile(textOf(fields[2]), columns), rows)
+				answer = "X " + ranking(search.CompileWith(textOf(fields[2]), columns, options), rows)
 			case "LM":
-				answer = "LM " + matching(search.CompileLiteral(textOf(fields[3]), searchType(fields[2]), columns), rows)
+				answer = "LM " + matching(search.CompileLiteralWith(textOf(fields[3]), searchType(fields[2]), columns, options), rows)
 			case "LX":
-				answer = "LX " + ranking(search.CompileLiteral(textOf(fields[3]), searchType(fields[2]), columns), rows)
+				answer = "LX " + ranking(search.CompileLiteralWith(textOf(fields[3]), searchType(fields[2]), columns, options), rows)
 			case "H":
 				answer = "H " + segments(textOf(fields[4]), search.Compile(textOf(fields[2]), columns).Highlight(value(fields[3])))
 			case "I":

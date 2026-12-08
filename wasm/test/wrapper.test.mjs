@@ -76,6 +76,59 @@ test("free() frees at once, and a freed object throws", () => {
   assert.throws(() => findMarks("abc", literal), /freed/);
 });
 
+test("only the values a query can find something in are handed to the module, with the same answers", () => {
+  const columns = [{ key: "name" }, { key: "prio" }, { key: "hidden", namedOnly: true }];
+  const rows = [
+    ["DHL Express", "8", "x"],
+    ["UPS", "18", "dhl"],
+    ["Bring", "8", null, "DHL beyond the columns"],
+    ["dh", null],
+    [],
+    [null, undefined],
+    ["K2", "8"],
+  ];
+  // Per query: the rows that match, and those that rank (a value beyond the columns is found but not ranked).
+  const all = [true, true, true, true, true, true, true];
+  const none = all.map(() => false);
+  const expected = {
+    "dhl": [[true, false, true, false, false, false, false], [true, false, false, false, false, false, false]],
+    "!dhl": [[false, true, false, true, true, true, true], [false, true, false, true, true, true, true]],
+    "dhl | prio:8": [[true, true, true, false, false, false, true], [true, true, true, false, false, false, true]],
+    "prio < 9": [[true, false, true, true, true, true, true], [true, false, true, true, true, true, true]],
+    "hidden:dhl": [[false, true, false, false, false, false, false], [false, true, false, false, false, false, false]],
+    "k2": [none, none],
+    "": [all, none],
+    "^": [all, all],
+    "å": [[true, true, true, true, false, false, true], [true, true, true, true, false, false, true]],
+  };
+  for (const [text, [found, ranked]] of Object.entries(expected)) {
+    const query = compile(text, columns);
+    assert.deepEqual(rows.map((row) => matches(query, row)), found, text);
+    assert.deepEqual(rows.map((row) => matches(query, row)), found, `${text}, asked again`);
+    assert.deepEqual(rows.map((row) => score(query, row) !== null), ranked, `${text}, ranked`);
+    query.free();
+  }
+  const excluding = compile("!dhl", columns);
+  const first = score(excluding, ["UPS"]);
+  assert.deepEqual(first, { column: 0, similarity: 1 });
+  first.column = 5;
+  assert.deepEqual(score(excluding, ["Bring"]), { column: 0, similarity: 1 }, "a score is the caller's own object");
+});
+
+test("the loose weight is an option of compiling", () => {
+  const columns = [{ key: "name" }];
+  const similarity = (query, value) => score(query, [value]).similarity;
+  assert.equal(similarity(compile("goteborg", columns), "Goteborg"), 1);
+  assert.equal(similarity(compile("goteborg", columns), "Göteborg"), 0.9);
+  assert.equal(similarity(compile("goteborg", columns, {}), "Göteborg"), 0.9);
+  assert.equal(similarity(compile("goteborg", columns, { looseWeight: 1 }), "Göteborg"), 1);
+  assert.equal(similarity(compile("goteborg", columns, { looseWeight: 0.5 }), "Göteborg"), 0.5);
+  assert.equal(similarity(compile("goteborg", columns, { looseWeight: 0.5 }), "GOTEBORG"), 1, "a direct match is not weighed");
+  assert.equal(similarity(compileLiteral("goteborg", "equals", columns), "Göteborg"), 0.9);
+  assert.equal(similarity(compileLiteral("goteborg", "equals", columns, { looseWeight: 0.25 }), "Göteborg"), 0.25);
+  assert.deepEqual(searchItemsWithScoring([{ name: "Göteborg" }], "goteborg", columns, { looseWeight: 0.5 }).map(({ similarity }) => similarity), [0.5]);
+});
+
 test("plain text is searched by one of five types", () => {
   assert.equal(matches(compileLiteral("a*", "startsWith", []), ["a*b"]), true);
   assert.equal(matches(compileLiteral("a*", "equals", []), ["a*b"]), false);

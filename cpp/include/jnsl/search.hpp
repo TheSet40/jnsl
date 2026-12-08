@@ -36,6 +36,13 @@ struct Column {
   double weight = 1.0;
 };
 
+/// How a query ranks.
+struct Options {
+  /// Multiplies the similarity of a match that is not direct: found only through an optional accent, optional
+  /// spacing or another alternative of what was written. 1 ranks such matches as direct ones.
+  double looseWeight = JNSL_SEARCH_LOOSE_WEIGHT;
+};
+
 /// A row's value: no value is a missing one, which only a comparison matches; an empty text is a value.
 using Value = std::optional<std::string_view>;
 
@@ -94,6 +101,10 @@ inline std::vector<::jnsl_search_column> toColumns(const std::vector<Column> &co
     });
   }
   return converted;
+}
+
+inline ::jnsl_search_options toOptions(const Options &options) noexcept {
+  return {options.looseWeight};
 }
 
 inline ::jnsl_search_type toType(SearchType type) noexcept {
@@ -176,14 +187,15 @@ class Query {
  public:
   /// The query in the search syntax, for rows whose values `columns` describes in order (needed for column terms,
   /// comparisons and ranking). An empty query matches every row.
-  explicit Query(std::string_view query, const std::vector<Column> &columns = {})
-      : Query(compile(query, columns)) {}
+  explicit Query(std::string_view query, const std::vector<Column> &columns = {}, const Options &options = {})
+      : Query(compile(query, columns, options)) {}
 
   /// The query as plain text, without the syntax, for a search box with its own "contains / equals / ..." choice:
   /// each `|` part is searched as it is written, by `type`, in the columns that are not `namedOnly`.
-  static Query literal(std::string_view query, SearchType type, const std::vector<Column> &columns = {}) {
+  static Query literal(std::string_view query, SearchType type, const std::vector<Column> &columns = {}, const Options &options = {}) {
     const std::vector<::jnsl_search_column> converted = detail::toColumns(columns);
-    return Query(::jnsl_search_compile_literal(query.data(), query.size(), converted.data(), converted.size(), detail::toType(type)));
+    const ::jnsl_search_options given = detail::toOptions(options);
+    return Query(::jnsl_search_compile_literal_with_options(query.data(), query.size(), converted.data(), converted.size(), detail::toType(type), &given));
   }
 
   /// Whether a row matches: some `|` part whose terms all match. Values are tested one by one, so a term never
@@ -234,9 +246,10 @@ class Query {
     }
   }
 
-  static ::jnsl_search_query *compile(std::string_view query, const std::vector<Column> &columns) {
+  static ::jnsl_search_query *compile(std::string_view query, const std::vector<Column> &columns, const Options &options) {
     const std::vector<::jnsl_search_column> converted = detail::toColumns(columns);
-    return ::jnsl_search_compile(query.data(), query.size(), converted.data(), converted.size());
+    const ::jnsl_search_options given = detail::toOptions(options);
+    return ::jnsl_search_compile_with_options(query.data(), query.size(), converted.data(), converted.size(), &given);
   }
 
   std::unique_ptr<::jnsl_search_query, detail::QueryDeleter> handle;
