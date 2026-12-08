@@ -1,38 +1,85 @@
 # jnsl
 
-A library of things used across projects. So far: the list search.
+A library of things used across projects. So far: the **list search**, a small query syntax for finding rows, with
+ranked results and marked matches, that gives the same answers in JavaScript, PHP, C, C++, Rust, Go and WebAssembly.
 
-## Search
-
-```ts
-import { createMatcher, searchItemsWithScoring, matchHighlight, findMarks } from "jnsl/src/SearchUtils.ts";
-
-const columns = [{ key: "name", name: "Namn" }, { key: "prio", name: "Prioritet" }];
-const matches = createMatcher("dhl & prio:8", columns);      // a predicate over a row's values, in the columns' order
-rows.filter((row) => matches([row.name, row.prio]));
-searchItemsWithScoring(items, "dhl", columns);               // with the matched column and a similarity
-findMarks(text, matchHighlight("dhl*oslo", columns, "name")); // what to mark in a column's text
+```
+dhl & oslo            both, each in any column
+dhl | ups             either
+dhl*oslo              any text between
+!oslo                 rows without it
+prio:8                8 in the column "prio" (or the only column whose name begins so)
+created < 2026-12-05  compare a column: dates, versions, numbers, text
+^dhl$                 exactly
 ```
 
-Accents, case and spacing are optional. Every character is literal except:
+Accents, case and spacing are optional: `goteborg` finds Göteborg, `post nord` finds PostNord.
+
+## The syntax
 
 | Syntax | Meaning |
 |---|---|
 | `a\|b` | either |
 | `a & b`, `a && b` | both, each in any column; `&` binds tighter than `\|` |
-| `dhl*oslo`, `dhl%oslo` | any text between |
+| `dhl*oslo`, `dhl%oslo` | any text between, as little as possible |
 | `dhl**oslo` | any text between, as much as possible: the same rows, marked to the last match |
 | `dhl*!oslo` | `dhl` without `oslo` anywhere after it |
-| `*!oslo`, `prio:*!8` (or `!oslo`, `prio:!8`) | rows where no searched column (or not that column) matches |
-| `^dhl`, `dhl$`, `^dhl$` | the value starts with, ends with, is exactly; anywhere in the term (a leading `-` is `^`, a trailing `@`, `£` or `€` is `$`) |
-| `prio:8` | `8` in the column whose key or header is `prio` (else those beginning with it), and the text `prio:8` |
+| `!oslo`, `*!oslo` | rows where no searched column has `oslo` |
+| `^dhl`, `dhl$`, `^dhl$` | the value starts with, ends with, is exactly (anywhere in the term; a leading `-` is `^`, a trailing `@`, `£` or `€` is `$`) |
 | `prio:8` | `8` in the column whose key or header is `prio` (else the only column beginning with it), and the text `prio:8` |
 | `\prio:8` | only in the column |
+| `prio:!8` | rows where that column has no `8` |
+| `t < 2026-12-05`, `t: <= 5`, `t>1.8` | compare the column `t` with `<`, `<=`, `>`, `>=`: a date at the precision written, a version part by part, a number by value, else alphabetically; an empty value is before everything |
 | `\^ \$ \* \% \& \!` | the characters themselves |
 
-For SQL, PHP's `Jnsl\SearchTerms::split()` gives the `a|b` parts and `likeSql()` a LIKE group for them.
+[`spec/search.md`](spec/search.md) defines every answer exactly.
+
+## Using it
+
+Every version has the same shape: compile a query for a list's columns once, then ask it about rows.
+
+| Language | Where | Read |
+|---|---|---|
+| JavaScript / TypeScript | `js/` (npm package `jnsl`, import `jnsl/search`) | [js/README.md](js/README.md) |
+| PHP | `php/` (composer package `theset40/jnsl`, namespace `Jnsl\Search`) | [php/README.md](php/README.md) |
+| C | `c/` (`jnsl/search.h`) | [c/README.md](c/README.md) |
+| C++ | `cpp/` (`jnsl/search.hpp`, over the C core) | [cpp/README.md](cpp/README.md) |
+| Rust | `rust/` (crate `jnsl`, module `search`) | [rust/README.md](rust/README.md) |
+| Go | `go/` (`github.com/TheSet40/jnsl/go/v2/search`) | [go/README.md](go/README.md) |
+| WebAssembly | `wasm/` (the Rust core with the JavaScript API) | [wasm/README.md](wasm/README.md) |
+
+In JavaScript:
+
+```ts
+import { createMatcher, searchItemsWithScoring, matchHighlight, findMarks } from "jnsl/search";
+
+const columns = [{ key: "name", name: "Namn" }, { key: "created", name: "Skapad" }];
+
+const matches = createMatcher("dhl & created < 2026-12-05", columns);
+rows.filter((row) => matches([row.name, row.created]));          // values in the columns' order
+
+searchItemsWithScoring(items, "dhl", columns)                     // with the matched column and a similarity
+  .sort((a, b) => b.similarity - a.similarity);
+
+findMarks(text, matchHighlight("dhl*oslo", columns, "name"));     // [{ start, end, wildcard }] to mark in a column's text
+```
+
+## One answer everywhere
+
+The versions are held together by one suite of about 4 500 checks ([tests/](tests/README.md)): each version's runner
+answers every check through its public API, and any difference from the expected answer, down to the last bit of a
+similarity or the last byte of a mark, fails.
 
 ```
-cd js && npm test
-php tests/searchTerms.php
+npm install
+node tests/run-all.mjs               every version (needs php, cmake and a C/C++ compiler, cargo, go)
+node tests/run-all.mjs --available   only the versions whose toolchain is installed
+node tests/run-all.mjs js php        only these
 ```
+
+[ARCHITECTURE.md](ARCHITECTURE.md) has the map of the repository, how the versions are kept the same, how to change
+the search, and the known caveats. [CHANGELOG.md](CHANGELOG.md) has the history.
+
+## Licence
+
+MIT

@@ -2,6 +2,35 @@
 
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## 2.0.0 (2026-12-08)
+
+The search as a library: one definition, seven languages, one test suite.
+
+### Added
+
+- **Seven versions that give the same answers**: JavaScript/TypeScript (`js/`), PHP (`php/`), C (`c/`), C++ (`cpp/`, over the C core), Rust (`rust/`), Go (`go/`) and WebAssembly (`wasm/`, the Rust core with the JavaScript API).
+- **`spec/search.md`**: what the search answers, written without anything a language might do differently.
+- **A shared test suite** (`tests/`): about 4 500 checks run by every version; similarities are compared bit for bit and marks byte for byte.
+- **Comparisons**: `t < 2026-12-05`, `t: <= 5`, `t>1.8` with `<`, `<=`, `>`, `>=` (`=<`, `=>`) compare the column named before the operator. A date is compared at the precision written (`t <= 2026-12-05` includes the whole day), a version part by part (`1.8` is `1.8.0`, before `1.8.7`; a leading `v` is ignored), a number exactly as a decimal of any length, anything else alphabetically. An empty value (missing, blank or `—`) is before everything. A comparison that holds marks the whole value.
+- **Plain text by a search type** (`compileLiteral`): contains, equals, not equals, starts with and ends with, without the syntax, for search boxes that offer that choice.
+- **`compareText`**: the alphabetical order comparisons use (numbers by value, å ä ö after z).
+- **Queries and values of any length**: the matcher does not recurse, so a long query cannot exhaust the call stack.
+- **A row is read with its columns**: a row with fewer values than columns has missing values for the rest, and a row that ranks always matches.
+- **Text that is not valid Unicode** is searched rather than rejected: an invalid UTF-8 byte or a lone UTF-16 surrogate counts as U+FFFD.
+- **A letter and its combining marks are one character**: `café` finds `cafe` + U+0301 and marks both.
+
+### Changed
+
+- **No regular expressions.** Matching is defined by the spec and implemented by a small backtracking matcher, so every language finds, ranks and marks the same. Rows found and marks made are the same as in 1.3 for the same query.
+- **Ranking**: the similarity of a plain term is measured on the match that was found, not on a separate substring lookup. A match that covers nothing (a query of only optional letters, such as `ö`) now ranks lowest (0.3) instead of as a match at the start; a value that is empty no longer ranks as not-a-number.
+- **Case** is folded by the library's own table (Unicode 17) and **column names** are compared with it, rather than by the JavaScript engine's functions.
+- **JavaScript**: the search is `jnsl/search` (`js/src/search`). `createMatcher`, `searchItems`, `searchItemsWithScoring`, `matchHighlight`, `literalHighlight`, `findMarks` and `splitQuery` keep their 1.3 signatures; a highlight is now an opaque value for `findMarks`. `SearchType` is a const object, not an enum.
+- **PHP**: `Jnsl\SearchTerms` is `Jnsl\Search\SearchTerms`.
+
+### Removed
+
+- `buildNormalizedRegexStr` and the regular expressions on highlights (`regex`, `wildcardGroups`).
+
 ## 1.3.0 (2026-11-27)
 
 - A lone `!` that begins a term, or a column term's value, is short for `*!`: `!test`, `value:!test`.
