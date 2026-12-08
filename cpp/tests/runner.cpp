@@ -1,0 +1,243 @@
+// The C++ version's runner of the shared suite: jnsl_search_cpp_runner <cases.txt>
+// Prints one answer per check, which tests/compare.mjs compares with tests/compiled/expected.txt
+// (tests/README.md has the format). Checks about UTF-16 that is not Unicode ("u") are answered SKIP.
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
+
+#include "jnsl/search.hpp"
+
+namespace search = jnsl::search;
+
+namespace {
+
+using Text = std::optional<std::string>;
+
+int hexDigit(char digit) {
+  if (digit >= 'a' && digit <= 'f') {
+    return digit - 'a' + 10;
+  }
+  if (digit < '0' || digit > '9') {
+    throw std::runtime_error("Not a hex digit in the cases");
+  }
+  return digit - '0';
+}
+
+/// A token as a text: "N" is missing, "S<hex>" bytes. "W<hex>" is UTF-16, which only skipped checks use: missing here.
+Text textOf(const std::string &token) {
+  if (token.empty() || token[0] != 'S') {
+    return std::nullopt;
+  }
+  std::string bytes;
+  for (std::size_t index = 1; index + 1 < token.size(); index += 2) {
+    bytes.push_back(static_cast<char>(hexDigit(token[index]) * 16 + hexDigit(token[index + 1])));
+  }
+  return bytes;
+}
+
+/// A text that a check cannot do without.
+std::string requiredText(const std::string &token) {
+  return textOf(token).value_or(std::string());
+}
+
+std::string hex(std::string_view bytes) {
+  static const char digits[] = "0123456789abcdef";
+  std::string written;
+  for (const char byte : bytes) {
+    const auto value = static_cast<unsigned char>(byte);
+    written.push_back(digits[value >> 4]);
+    written.push_back(digits[value & 15]);
+  }
+  return written;
+}
+
+/// A double from the 16 hex digits of its IEEE 754 bits.
+double doubleOf(const std::string &token) {
+  std::uint64_t bits = 0;
+  for (const char digit : token) {
+    bits = bits * 16 + static_cast<std::uint64_t>(hexDigit(digit));
+  }
+  double number = 0.0;
+  std::memcpy(&number, &bits, sizeof(number));
+  return number;
+}
+
+std::string bitsOf(double number) {
+  std::uint64_t bits = 0;
+  std::memcpy(&bits, &number, sizeof(bits));
+  std::string written;
+  for (int shift = 60; shift >= 0; shift -= 4) {
+    written.push_back("0123456789abcdef"[(bits >> shift) & 15]);
+  }
+  return written;
+}
+
+search::SearchType searchTypeOf(const std::string &name) {
+  if (name == "contains") {
+    return search::SearchType::contains;
+  }
+  if (name == "equals") {
+    return search::SearchType::equals;
+  }
+  if (name == "notEquals") {
+    return search::SearchType::notEquals;
+  }
+  if (name == "startsWith") {
+    return search::SearchType::startsWith;
+  }
+  if (name == "endsWith") {
+    return search::SearchType::endsWith;
+  }
+  throw std::runtime_error("Unknown search type: " + name);
+}
+
+/// The text as plain (p), written (m) and wildcard (w) segments, each as the hex of its bytes.
+std::string segments(const search::Highlight &highlight, std::string_view text) {
+  if (!highlight) {
+    return "-";
+  }
+  std::string written;
+  const auto add = [&](char kind, std::size_t start, std::size_t end) {
+    written += written.empty() ? "" : ",";
+    written += kind;
+    written += ":" + hex(text.substr(start, end - start));
+  };
+  std::size_t at = 0;
+  for (const search::Mark &mark : highlight.marks(text)) {
+    if (mark.start > at) {
+      add('p', at, mark.start);
+    }
+    add(mark.wildcard ? 'w' : 'm', mark.start, mark.end);
+    at = mark.end;
+  }
+  if (at < text.size()) {
+    add('p', at, text.size());
+  }
+  return written.empty() ? "=" : written;
+}
+
+std::string joined(const std::vector<std::string> &items) {
+  std::string written;
+  for (const std::string &item : items) {
+    written += written.empty() ? "" : ",";
+    written += item;
+  }
+  return written.empty() ? "=" : written;
+}
+
+std::string answer(const std::vector<std::string> &fields, const std::vector<search::Column> &columns, const std::vector<std::vector<Text>> &rows) {
+  const std::string &kind = fields.at(0);
+  // UTF-16 that is not Unicode cannot be a byte string.
+  if (fields.at(1) == "u") {
+    return "SKIP";
+  }
+  const bool literal = kind == "LM" || kind == "LX";
+  if (kind == "M" || kind == "LM" || kind == "X" || kind == "LX") {
+    const search::Query query = literal
+      ? search::Query::literal(requiredText(fields.at(3)), searchTypeOf(fields.at(2)), columns)
+      : search::Query(requiredText(fields.at(2)), columns);
+    std::vector<std::string> found;
+    for (std::size_t index = 0; index < rows.size(); index++) {
+      if (kind == "M" || kind == "LM") {
+        if (query.matches(rows[index])) {
+          found.push_back(std::to_string(index));
+        }
+      } else if (const std::optional<search::Score> scored = query.score(rows[index])) {
+        found.push_back(std::to_string(index) + ":" + std::to_string(scored->column) + ":" + bitsOf(scored->similarity));
+      }
+    }
+    return kind + " " + joined(found);
+  }
+  if (kind == "H") {
+    const Text columnKey = textOf(fields.at(3));
+    const search::Query query(requiredText(fields.at(2)), columns);
+    const search::Highlight highlight = columnKey.has_value() ? query.highlight(*columnKey) : query.highlight();
+    return "H " + segments(highlight, requiredText(fields.at(4)));
+  }
+  if (kind == "I") {
+    return "I " + segments(search::literalHighlight(requiredText(fields.at(2))), requiredText(fields.at(3)));
+  }
+  if (kind == "P") {
+    const std::string query = requiredText(fields.at(2));
+    std::vector<std::string> parts;
+    for (const std::string_view part : search::splitQuery(query)) {
+      parts.push_back(hex(part));
+    }
+    return "P " + joined(parts);
+  }
+  if (kind == "O") {
+    return "O " + std::to_string(search::compareText(requiredText(fields.at(2)), requiredText(fields.at(3))));
+  }
+  throw std::runtime_error("Unknown line: " + kind);
+}
+
+std::string answers(std::istream &cases) {
+  std::vector<search::Column> columns;
+  std::vector<std::vector<Text>> rows;
+  std::string output;
+  std::string line;
+  while (std::getline(cases, line)) {
+    std::istringstream words(line);
+    std::vector<std::string> fields;
+    for (std::string field; words >> field;) {
+      fields.push_back(field);
+    }
+    if (fields.empty()) {
+      continue;
+    }
+    const std::string &kind = fields[0];
+    if (kind == "G") {
+      columns.clear();
+      rows.clear();
+    } else if (kind == "C") {
+      columns.push_back({requiredText(fields.at(1)), textOf(fields.at(2)), fields.at(3) == "1", doubleOf(fields.at(4))});
+    } else if (kind == "R") {
+      std::vector<Text> row;
+      for (std::size_t index = 2; index < fields.size(); index++) {
+        row.push_back(textOf(fields[index]));
+      }
+      rows.push_back(row);
+    } else {
+      output += answer(fields, columns, rows) + "\n";
+    }
+  }
+  return output;
+}
+
+}  // namespace
+
+int main(int argc, char **argv) {
+  if (argc != 2) {
+    std::cerr << "Usage: " << argv[0] << " <cases.txt>\n";
+    return 2;
+  }
+  try {
+    std::ifstream cases(argv[1], std::ios::binary);
+    if (!cases) {
+      throw std::runtime_error(std::string("Cannot read ") + argv[1]);
+    }
+    const std::string output = answers(cases);
+#ifdef _WIN32
+    // Answers end with "\n" on every platform.
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
+    std::fwrite(output.data(), 1, output.size(), stdout);
+  } catch (const std::exception &error) {
+    std::cerr << error.what() << "\n";
+    return 1;
+  }
+  return 0;
+}
