@@ -512,6 +512,8 @@ typedef struct term {
   pattern patterns[2];
   size_t pattern_count;
   bool negated;
+  /* Written with a leading "~" (or in a query that begins with "~~"): marked and ranked, but never removes a row. */
+  bool mark_only;
 } term;
 
 static const bool NOT_A_WILDCARD[] = { false };
@@ -2101,7 +2103,7 @@ static bool parse_term(memory *owner, span source, const parsed_column *columns,
   while (index < written.length) {
     const int32_t code_point = written.items[index];
     const int32_t next = index + 1 < written.length ? written.items[index + 1] : -1;
-    if (code_point == 0x5c && (next == 0x5e || next == 0x24 || next == 0x2a || next == 0x25 || next == 0x26 || next == 0x21)) {
+    if (code_point == 0x5c && (next == 0x5e || next == 0x24 || next == 0x2a || next == 0x25 || next == 0x26 || next == 0x21 || next == 0x7e)) {
       push_unit(owner, &marked, next);
       bang_may_exclude = false;
       index += 2;
@@ -2350,6 +2352,7 @@ jnsl_search_query *jnsl_search_compile_with_options(const char *query_text, size
   }
   split_parts(units, ranges, range_count);
   size_t part_count = 0;
+  bool every_term_marks_only = false;
   for (size_t index = 0; index < range_count; index++) {
     const span part_units = slice(units, ranges[index].start, ranges[index].end);
     const size_t source_count = split_terms(part_units, NULL, 0);
@@ -2361,8 +2364,18 @@ jnsl_search_query *jnsl_search_compile_with_options(const char *query_text, size
     split_terms(part_units, sources, source_count);
     size_t term_count = 0;
     for (size_t source = 0; source < source_count; source++) {
-      const span source_units = trim_units(slice(part_units, sources[source].start, sources[source].end));
+      const span trimmed = trim_units(slice(part_units, sources[source].start, sources[source].end));
+      /* A leading "~" marks the term without filtering; "~~" at the start of the query does so for every term. */
+      size_t tildes = 0;
+      while (tildes < trimmed.length && trimmed.items[tildes] == 0x7e) {
+        tildes++;
+      }
+      if (index == 0 && source == 0 && tildes >= 2) {
+        every_term_marks_only = true;
+      }
+      const span source_units = trim_units(slice(trimmed, tildes, trimmed.length));
       if (parse_term(&owner, source_units, query->columns, query->column_count, &terms[term_count])) {
+        terms[term_count].mark_only = every_term_marks_only || tildes > 0;
         term_count++;
       }
     }
@@ -2453,6 +2466,7 @@ jnsl_search_query *jnsl_search_compile_literal_with_options(const char *query_te
     terms[index].patterns[0] = plain;
     terms[index].pattern_count = 1;
     terms[index].negated = false;
+    terms[index].mark_only = false;
     parts[index].terms = &terms[index];
     parts[index].term_count = 1;
   }
@@ -2597,7 +2611,7 @@ bool jnsl_search_matches(const jnsl_search_query *query, const jnsl_search_value
     const part *current = &query->parts[index];
     bool all = true;
     for (size_t tested = 0; tested < current->term_count && all; tested++) {
-      all = term_matches(&current->terms[tested], query, &searched);
+      all = current->terms[tested].mark_only || term_matches(&current->terms[tested], query, &searched);
     }
     matched = all;
   }
@@ -2673,7 +2687,7 @@ static double similarity_of(memory *owner, const pattern *matching, const text *
   return direct_start != NONE ? similarity : similarity * loose_weight;
 }
 
-static bool score_term(const term *scored, const jnsl_search_query *query, row *searched, score *found) {
+static bool score_filtering_term(const term *scored, const jnsl_search_query *query, row *searched, score *found) {
   if (scored->negated) {
     /* As in matching: no value of the row may match, also those beyond the columns. */
     if (!term_matches(scored, query, searched) || query->column_count == 0) {
@@ -2698,6 +2712,19 @@ static bool score_term(const term *scored, const jnsl_search_query *query, row *
     }
   }
   return false;
+}
+
+static bool score_term(const term *scored, const jnsl_search_query *query, row *searched, score *found) {
+  if (score_filtering_term(scored, query, searched, found)) {
+    return true;
+  }
+  if (!scored->mark_only || query->column_count == 0) {
+    return false;
+  }
+  /* A term that only marks keeps the row, ranked below every row it found. */
+  found->column = 0;
+  found->similarity = 0.0;
+  return true;
 }
 
 bool jnsl_search_score(const jnsl_search_query *query, const jnsl_search_value *values, size_t value_count, size_t *column, double *similarity) {

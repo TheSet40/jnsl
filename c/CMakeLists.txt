@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(jnsl_search VERSION 2.2.0 LANGUAGES C)
+project(jnsl_search VERSION 3.0.0 LANGUAGES C)
 
 # The tests are built when this is the project being built, not when another one (cpp/) includes it.
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)

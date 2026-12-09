@@ -28,7 +28,7 @@ php/                    Jnsl\Search (src/Search); the composer package is the re
 c/                      the C core (include/jnsl/search.h, src/search.c)
 cpp/                    a header-only C++17 wrapper over the C core
 rust/                   crate jnsl (src/search)
-go/                     module github.com/TheSet40/jnsl/go/v2, package search
+go/                     module github.com/TheSet40/jnsl/go/v3, package search
 wasm/                   the Rust crate compiled to WebAssembly, with a JavaScript wrapper that has the JavaScript API
 .agent/                 plans of larger changes
 ```
@@ -60,7 +60,9 @@ positions, memory): `js/test/api.test.mjs`, `php/tests/api.php`, `c/tests/api_te
 
 - A **query** is split at `|` into parts and each part at `&` into terms; a row matches when every term of some part does.
 - A **term** is parsed into one or two **patterns**: the text anywhere, and, for `name:value`, the value in the named
-  columns. A term may be **negated** (`!x`): no searched value may match.
+  columns. A term may be **negated** (`!x`): no searched value may match. A term written `~x` is **mark-only**: it is
+  marked and ranked but never removes a row (a query that begins with `~~` makes every term so); one that finds
+  nothing ranks 0, so the rows it found rank first.
 - A **pattern** is a list of **pieces**: written text, wildcards, exclusions, anchors. Written text is matched
   loosely (case, accents and spacing are optional) by trying each character's alternatives in order; the whole
   pattern is matched by backtracking, with the semantics of a JavaScript regular expression, which the search was
@@ -111,7 +113,8 @@ module in a subdirectory, also `go/vX.Y.Z`. A new major version changes the Go m
 Versions before 2 were not a library: they are the search as it was in the applications it grew up in, kept here so
 the history is in one place (see `CHANGELOG.md`). 0.x was a set of search types over plain text and a regex mode;
 1.x was the syntax, on JavaScript regular expressions; 2.0 is the syntax without regular expressions, in seven
-languages; 2.1 ranks direct matches first and is several times faster (`docs/performance.md`).
+languages; 2.1 ranks direct matches first and is several times faster (`docs/performance.md`); 3.0 adds terms that
+mark without filtering (`~`).
 
 ## 7. Caveats
 
@@ -124,6 +127,7 @@ compromise with a real cost, ⚪ hygiene.
 | 🟡 | **Shortcuts must never skip a value the matcher would find.** Each version checks the text a match needs before decoding a value: the longest run without alternatives, then every accent-free run (checked on the units, against the pattern's own alternatives, when the value has more than ASCII); PHP also checks a whole row at once. A wrong shortcut changes answers in one language only. | `requiredIn` and its ports | `tests/every-letter.mjs` (in CI) checks every version on every BMP code point in place of every letter; the suite has a sample. |
 | 🟡 | **The accent-free runs cost a little where they rule nothing out.** A value that has the strict text but not an accent-free run is scanned again (and checked for ASCII) instead of being matched; in C, Rust and Go that is about as cheap, so filters of short values with many such near misses (bench workload 2) are 2–5 % slower than in 2.1.0, while long values gain the most. | `plain_in_bytes` / `plainInBytes` | Kept because it is one rule for every version; a cut-off by length was slower. |
 | 🟡 | **Direct matches rank by a factor, not first.** A loose match is the similarity × 0.9 (the loose weight), so a loose match on a short value can still outrank a direct match on a long one. | `similarityOf`, spec section 8 | Set the loose weight lower (or 0) where direct matches must always come first. |
+| 🟡 | **A mark-only term ranks 0, not "no match".** A row a `~` term did not find scores 0 in column 0, which a match in a column of weight 0 also gives; and since a part of only `~` terms keeps every row, `dhl \| ~ups` keeps every row too ("either"). | `scoreTerm`, spec sections 3 and 8 | Tell "found" from "not found" by similarity > 0 only where no column has weight 0. |
 | 🟡 | **Accented letters in a query are optional.** `malmö` also finds `malm`, and a lone `ö` matches every value (ranked lowest). Kept from 1.x so existing searches find what they found. | `accents` in `spec/tables.json` | Surprising for a query that is only accented letters. |
 | 🟡 | **Alphabetical order is a small collation, not the Unicode one.** a–z, then å ä ö, other letters by code point; `ß` is not `ss` (1.x sorted it as `ss` through `Intl.Collator`, so `t >= ß…` can differ from 1.x); symbols outside ASCII by code point. | spec section 7 | Text comparisons (`name < c`) and `compareText` differ from a browser's `Intl.Collator` outside Swedish and English text. |
 | 🟡 | **Only combining marks U+0300–U+036F compose**, and only where a single composed code point exists. | `compose` table | Other decomposed text (Hangul jamo, marks of other scripts) is matched as it is stored. |

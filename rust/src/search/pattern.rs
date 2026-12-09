@@ -247,6 +247,8 @@ impl Pattern {
 pub(crate) struct Term {
     pub(crate) patterns: Vec<Arc<Pattern>>,
     pub(crate) negated: bool,
+    /// Written with a leading "~" (or in a query that begins with "~~"): marked and ranked, but never removes a row.
+    pub(crate) mark_only: bool,
 }
 
 /// The alternatives the accents table gives a written character, as the table has them: each its length and items.

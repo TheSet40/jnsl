@@ -4,7 +4,7 @@ The reference implementation of the [search](../spec/search.md): TypeScript with
 The npm package is the repository root.
 
 ```
-npm install github:TheSet40/jnsl#v2.2.0
+npm install github:TheSet40/jnsl#v3.0.0
 ```
 
 ```ts
@@ -51,6 +51,23 @@ literalHighlight(query);   // for a search that is done elsewhere as plain text 
 ```
 
 Positions are string indexes. Without a column key, column terms mark nothing and the rest marks any text.
+
+## Marking without filtering
+
+The user decides in the query: a term written with a leading `~` is marked but never removes a row, and a query that
+begins with `~~` does that with every term. Filtering stays the default, so a list that filters with `createMatcher`
+or `searchItems` and marks with `matchHighlight` needs no change:
+
+```
+oslo              the rows with oslo
+~oslo             every row, oslo marked
+prio:8 & ~oslo    the prio 8 rows, oslo marked in them
+~~dhl & oslo      every row, dhl and oslo marked
+```
+
+A term that only marks and finds nothing ranks 0, so `searchItemsWithScoring(…).sort((a, b) => b.similarity -
+a.similarity)` puts the rows it found first. Marks are made from the query, not from a row: a row the `~` term did not
+find has nothing of it to mark. `\~` is the character.
 
 ## More
 

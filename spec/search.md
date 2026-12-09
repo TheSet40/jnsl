@@ -26,7 +26,9 @@ literal except:
 | `\prio:8` | only in the column |
 | `prio:!8`, `prio:*!8` | rows where that column has no `8` |
 | `t < 2026-12-05`, `t: <= 5`, `t>1.8` | compares the column `t`: `<`, `<=`, `>`, `>=` (`=<` and `=>` too) |
-| `\^ \$ \* \% \& \!` | the characters themselves |
+| `~oslo`, `prio:8 & ~oslo` | marks `oslo` without filtering: every row the other terms keep stays, and the rows with `oslo` rank first |
+| `~~dhl & oslo` | at the start of the query: every term marks without filtering |
+| `\^ \$ \* \% \& \! \~` | the characters themselves |
 
 There is no way to write a literal `|`.
 
@@ -54,12 +56,16 @@ The tables are in [`tables.json`](tables.json); each language has a generated co
 1. Decode the query. Split it at every `|` into **parts**; trim each; drop empty ones. A query without parts is **blank**.
 2. Split each part into **term sources** at every `&` that is not preceded by a `\` belonging to it: scanning left to
    right, `\&` is two characters of the term, any other `&` ends the term. Trim each source.
-3. Parse each source into a **term** (section 4). A source may give no term ("asks for nothing"); a part without terms
+3. **Marking only.** If a source begins with `~`, remove the run of `~` at its start and trim it again; the term it
+   gives is `markOnly`. If the query's first source (of its first part) begins with two or more `~`, every term of
+   the query is `markOnly`.
+4. Parse each source into a **term** (section 4). A source may give no term ("asks for nothing"); a part without terms
    is dropped.
 
-A row **matches** when, for some part, every term matches. A query without any terms matches every row.
+A row **matches** when, for some part, every term that is not `markOnly` matches (so a part whose terms are all
+`markOnly` matches every row). A query without any terms matches every row.
 
-A **term** is a list of patterns and a flag `negated`. A pattern either matches a value or not (section 5). A pattern
+A **term** is a list of patterns and the flags `negated` and `markOnly`. A pattern either matches a value or not (section 5). A pattern
 has a column list, or none; it **searches** the row's value at index `i` when: it has a column list and `i` is in it;
 or it has none and column `i` is not `namedOnly` (a value beyond the columns counts as not `namedOnly`).
 A row is read with its columns: a row with fewer values than there are columns has missing values for the rest.
@@ -73,7 +79,7 @@ Given the source `s` (units):
 1. `startsWith` = `s` begins with `-`. `endsWith` = `s` ends with `@`, `£` (U+00A3) or `€` (U+20AC). Remove that first
    and that last unit (if only one unit is left for both, the rest is empty).
 2. Scan the rest from the left into a list of characters and **markers**. At each position, the first rule that applies:
-   1. `\` followed by one of `^ $ * % & !`: the second character, as a plain character.
+   1. `\` followed by one of `^ $ * % & ! ~`: the second character, as a plain character.
    2. `^`: sets `startsWith`; nothing is added. `$`: sets `endsWith`; nothing is added.
    3. A run of `*` and `%` (any mix): if a `!` follows it, consume that too and add **NOT_AFTER**; else add **GREEDY**
       if the run is longer than one, else **LAZY**.
@@ -205,6 +211,8 @@ score(row), for a query with terms, gives the matched column and a similarity, o
 - For a negated term: if the term does not match the row as in section 3 (so if any value it searches matches,
   also one beyond the columns), it does not match; otherwise it matches as column 0 with similarity 1 (and does not
   match at all when there are no columns). So a row that has a score also matches.
+- A `markOnly` term that does not match as above matches as column 0 with similarity 0 (and does not match at all
+  when there are no columns): it ranks the row below every row it found, and never removes one.
 - A part's score is that of its term with the lowest similarity (the first such); it has none if a term does not match.
 - The row's score is that of the part with the highest similarity (the first such).
 

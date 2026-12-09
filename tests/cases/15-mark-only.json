@@ -1,0 +1,58 @@
+[
+  {
+    "name": "a term that only marks keeps every row the other terms keep",
+    "columns": [{"key":"name"},{"key":"prio"},{"key":"city"}],
+    "rows": [
+      ["DHL","8","Oslo"],
+      ["DHL","3","Bergen"],
+      ["UPS","8","Malmö"],
+      ["UPS","1","Oslo"],
+      ["~tilde","2",null],
+      [null,null,null],
+      ["a~b",null,null],
+      ["a\\~b",null,null]
+    ],
+    "checks": [
+      {"name":"filtering is the default","query":"oslo","matches":[0,3]},
+      {"name":"only marking keeps every row","query":"~oslo","matches":[0,1,2,3,4,5,6,7]},
+      {"name":"whitespace after the marker","query":" ~ oslo","matches":[0,1,2,3,4,5,6,7]},
+      {"name":"filters by one term, marks another","query":"prio:8 & ~oslo","matches":[0,2]},
+      {"name":"a part of terms that only mark keeps every row","query":"dhl | ~ups","matches":[0,1,2,3,4,5,6,7]},
+      {"name":"~~ at the start of the query: every term","query":"~~dhl & oslo","matches":[0,1,2,3,4,5,6,7]},
+      {"name":"~~ at the start of the query: every part","query":"~~dhl | oslo","matches":[0,1,2,3,4,5,6,7]},
+      {"name":"~~ elsewhere is the marker of that term alone","query":"dhl & ~~oslo","matches":[0,1]},
+      {"name":"the marker comes before a leading -","query":"~-ups","matches":[0,1,2,3,4,5,6,7]},
+      {"name":"a column term","query":"~prio:8","matches":[0,1,2,3,4,5,6,7]},
+      {"name":"a comparison","query":"~prio < 3","matches":[0,1,2,3,4,5,6,7]},
+      {"name":"an excluded term that only marks does nothing","query":"~!oslo","matches":[0,1,2,3,4,5,6,7]},
+      {"name":"the marker alone asks for nothing","query":"~","matches":[0,1,2,3,4,5,6,7]},
+      {"name":"~~ alone asks for nothing","query":"~~","matches":[0,1,2,3,4,5,6,7]},
+      {"name":"\\~ is the character","query":"\\~tilde","matches":[4]},
+      {"name":"\\~ is the character inside a term","query":"a\\~b","matches":[6]},
+      {"name":"the character after the marker","query":"~\\~tilde","matches":[0,1,2,3,4,5,6,7]},
+      {"name":"a ~ after a leading - is the character","query":"-~tilde","matches":[4]},
+
+      {"name":"the rows found rank first; the others 0","query":"~oslo","scores":[[0,2,1],[1,0,0],[2,0,0],[3,2,1],[4,0,0],[5,0,0],[6,0,0],[7,0,0]]},
+      {"name":"a part ranks by its weakest term, one that found nothing ranks 0","query":"prio:8 & ~oslo","scores":[[0,1,1],[2,0,0]]},
+      {"name":"the best part","query":"dhl | ~ups","scores":[[0,0,1],[1,0,1],[2,0,1],[3,0,1],[4,0,0],[5,0,0],[6,0,0],[7,0,0]]},
+      {"name":"every term only marks: a row ranks by what it lacks","query":"~~dhl & oslo","scores":[[0,0,1],[1,0,0],[2,0,0],[3,0,0],[4,0,0],[5,0,0],[6,0,0],[7,0,0]]},
+      {"name":"an excluded term that only marks ranks the rows it would have kept","query":"~!oslo","scores":[[0,0,0],[1,0,1],[2,0,1],[3,0,0],[4,0,1],[5,0,1],[6,0,1],[7,0,1]]},
+
+      {"name":"marked like any term","query":"prio:8 & ~oslo","column":"city","text":"Oslo","marks":[["Oslo","written"]]},
+      {"name":"every term marks","query":"~~dhl & oslo","column":null,"text":"DHL Oslo","marks":[["DHL","written"],[" ","plain"],["Oslo","written"]]},
+      {"name":"with a leading -","query":"~-ups","column":"name","text":"UPS","marks":[["UPS","written"]]},
+      {"name":"an excluded term marks nothing","query":"~!oslo","column":"city","text":"Oslo","marks":"none"}
+    ]
+  },
+  {
+    "name": "a term that only marks, without columns",
+    "rows": [
+      ["Oslo"],
+      ["Bergen"]
+    ],
+    "checks": [
+      {"query":"~oslo","matches":[0,1]},
+      {"name":"values beyond the columns do not rank","query":"~oslo","scores":[]}
+    ]
+  }
+]

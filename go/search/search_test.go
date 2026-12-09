@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/TheSet40/jnsl/go/v2/search"
+	"github.com/TheSet40/jnsl/go/v3/search"
 )
 
 func row(values ...string) []*string {

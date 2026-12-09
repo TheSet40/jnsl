@@ -15,7 +15,7 @@ import (
 	"strings"
 	"unicode/utf16"
 
-	"github.com/TheSet40/jnsl/go/v2/search"
+	"github.com/TheSet40/jnsl/go/v3/search"
 )
 
 var searchTypes = map[string]search.SearchType{

@@ -686,6 +686,7 @@
 05-escapes.json › escapes and characters that mean something elsewhere › "@a"
 05-escapes.json › escapes and characters that mean something elsewhere › "`"
 05-escapes.json › escapes and characters that mean something elsewhere › "~"
+05-escapes.json › escapes and characters that mean something elsewhere › "\\~"
 05-escapes.json › escapes and characters that mean something elsewhere › "--"
 05-escapes.json › escapes and characters that mean something elsewhere › "; --"
 05-escapes.json › escapes and characters that mean something elsewhere › "' or '"
@@ -2441,6 +2442,35 @@
 14-shortcuts.json › values the plain runs must not rule out: a run written with accents, decomposed, in another column, or with a comparison › "goteborg"
 14-shortcuts.json › values the plain runs must not rule out: a run written with accents, decomposed, in another column, or with a comparison › "b >= v1.9.0"
 14-shortcuts.json › values the plain runs must not rule out: a run written with accents, decomposed, in another column, or with a comparison › "akeri"
+15-mark-only.json › a term that only marks keeps every row the other terms keep › filtering is the default
+15-mark-only.json › a term that only marks keeps every row the other terms keep › only marking keeps every row
+15-mark-only.json › a term that only marks keeps every row the other terms keep › whitespace after the marker
+15-mark-only.json › a term that only marks keeps every row the other terms keep › filters by one term, marks another
+15-mark-only.json › a term that only marks keeps every row the other terms keep › a part of terms that only mark keeps every row
+15-mark-only.json › a term that only marks keeps every row the other terms keep › ~~ at the start of the query: every term
+15-mark-only.json › a term that only marks keeps every row the other terms keep › ~~ at the start of the query: every part
+15-mark-only.json › a term that only marks keeps every row the other terms keep › ~~ elsewhere is the marker of that term alone
+15-mark-only.json › a term that only marks keeps every row the other terms keep › the marker comes before a leading -
+15-mark-only.json › a term that only marks keeps every row the other terms keep › a column term
+15-mark-only.json › a term that only marks keeps every row the other terms keep › a comparison
+15-mark-only.json › a term that only marks keeps every row the other terms keep › an excluded term that only marks does nothing
+15-mark-only.json › a term that only marks keeps every row the other terms keep › the marker alone asks for nothing
+15-mark-only.json › a term that only marks keeps every row the other terms keep › ~~ alone asks for nothing
+15-mark-only.json › a term that only marks keeps every row the other terms keep › \~ is the character
+15-mark-only.json › a term that only marks keeps every row the other terms keep › \~ is the character inside a term
+15-mark-only.json › a term that only marks keeps every row the other terms keep › the character after the marker
+15-mark-only.json › a term that only marks keeps every row the other terms keep › a ~ after a leading - is the character
+15-mark-only.json › a term that only marks keeps every row the other terms keep › the rows found rank first; the others 0
+15-mark-only.json › a term that only marks keeps every row the other terms keep › a part ranks by its weakest term, one that found nothing ranks 0
+15-mark-only.json › a term that only marks keeps every row the other terms keep › the best part
+15-mark-only.json › a term that only marks keeps every row the other terms keep › every term only marks: a row ranks by what it lacks
+15-mark-only.json › a term that only marks keeps every row the other terms keep › an excluded term that only marks ranks the rows it would have kept
+15-mark-only.json › a term that only marks keeps every row the other terms keep › marked like any term
+15-mark-only.json › a term that only marks keeps every row the other terms keep › every term marks
+15-mark-only.json › a term that only marks keeps every row the other terms keep › with a leading -
+15-mark-only.json › a term that only marks keeps every row the other terms keep › an excluded term marks nothing
+15-mark-only.json › a term that only marks, without columns › "~oslo"
+15-mark-only.json › a term that only marks, without columns › values beyond the columns do not rank
 90-fuzz.json › random queries 1 › "="
 90-fuzz.json › random queries 1 › "<<=12,5\\*"
 90-fuzz.json › random queries 1 › "ssö"

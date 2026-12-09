@@ -9,6 +9,7 @@ dhl | ups             either
 dhl*oslo              any text between
 !oslo                 rows without it
 prio:8                8 in the column "prio" (or the only column whose name begins so)
+prio:8 & ~oslo        prio 8 rows, with oslo marked (~ marks without filtering)
 created < 2026-12-05  compare a column: dates, versions, numbers, text
 ^dhl$                 exactly
 ```
@@ -32,7 +33,9 @@ Göteborg, and `göteborg` the other way around. Compile with a loose weight of 
 | `\prio:8` | only in the column |
 | `prio:!8` | rows where that column has no `8` |
 | `t < 2026-12-05`, `t: <= 5`, `t>1.8` | compare the column `t` with `<`, `<=`, `>`, `>=`: a date at the precision written, a version part by part, a number by value, else alphabetically; an empty value is before everything |
-| `\^ \$ \* \% \& \!` | the characters themselves |
+| `~oslo`, `prio:8 & ~oslo` | marks `oslo` without filtering: the rows the other terms keep stay, and those with `oslo` rank first |
+| `~~dhl & oslo` | at the start of the query: every term marks without filtering |
+| `\^ \$ \* \% \& \! \~` | the characters themselves |
 
 [`spec/search.md`](spec/search.md) defines every answer exactly.
 
@@ -47,7 +50,7 @@ Every version has the same shape: compile a query for a list's columns once, the
 | C | `c/` (`jnsl/search.h`) | [c/README.md](c/README.md) |
 | C++ | `cpp/` (`jnsl/search.hpp`, over the C core) | [cpp/README.md](cpp/README.md) |
 | Rust | `rust/` (crate `jnsl`, module `search`) | [rust/README.md](rust/README.md) |
-| Go | `go/` (`github.com/TheSet40/jnsl/go/v2/search`) | [go/README.md](go/README.md) |
+| Go | `go/` (`github.com/TheSet40/jnsl/go/v3/search`) | [go/README.md](go/README.md) |
 | WebAssembly | `wasm/` (the Rust core with the JavaScript API) | [wasm/README.md](wasm/README.md) |
 
 In JavaScript:

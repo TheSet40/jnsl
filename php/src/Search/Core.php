@@ -1588,7 +1588,7 @@ final class Core
         while ($index < count($written)) {
             $codePoint = $written[$index];
             $next = $index + 1 < count($written) ? $written[$index + 1] : -1;
-            if ($codePoint === 0x5c && ($next === 0x5e || $next === 0x24 || $next === 0x2a || $next === 0x25 || $next === 0x26 || $next === 0x21)) {
+            if ($codePoint === 0x5c && ($next === 0x5e || $next === 0x24 || $next === 0x2a || $next === 0x25 || $next === 0x26 || $next === 0x21 || $next === 0x7e)) {
                 $text[] = $next;
                 $bangMayExclude = false;
                 $index += 2;
@@ -1816,12 +1816,23 @@ final class Core
         $parsedColumns = self::parseColumns($columns);
         $ranges = self::splitParts($units);
         $parts = [];
+        $everyTermMarksOnly = false;
         for ($index = 0; $index < count($ranges); $index++) {
             $terms = [];
             $sources = self::splitTerms(array_slice($units, $ranges[$index][0], $ranges[$index][1] - $ranges[$index][0]));
             for ($source = 0; $source < count($sources); $source++) {
-                $term = self::parseTerm(self::trimUnits($sources[$source]), $parsedColumns);
+                $trimmed = self::trimUnits($sources[$source]);
+                // A leading "~" marks the term without filtering; "~~" at the start of the query does so for every term.
+                $tildes = 0;
+                while ($tildes < count($trimmed) && $trimmed[$tildes] === 0x7e) {
+                    $tildes++;
+                }
+                if ($index === 0 && $source === 0 && $tildes >= 2) {
+                    $everyTermMarksOnly = true;
+                }
+                $term = self::parseTerm(self::trimUnits(array_slice($trimmed, $tildes)), $parsedColumns);
                 if ($term !== null) {
+                    $term->markOnly = $everyTermMarksOnly || $tildes > 0;
                     $terms[] = $term;
                 }
             }
@@ -2019,8 +2030,9 @@ final class Core
     }
 
     /**
-     * Whether a row matches: any "|" part whose terms all match. Values are tested one by one, so a term never spans two
-     * values; a column without a value is missing. A query without terms matches everything.
+     * Whether a row matches: any "|" part whose terms all match; a term that only marks ("~") is left out. Values are
+     * tested one by one, so a term never spans two values; a column without a value is missing. A query without terms
+     * matches everything.
      *
      * @param array<int, string|null> $values
      */
@@ -2034,7 +2046,7 @@ final class Core
             $terms = $query->parts[$part];
             $all = true;
             for ($term = 0; $term < count($terms) && $all; $term++) {
-                $all = self::termMatches($terms[$term], $query, $row);
+                $all = $terms[$term]->markOnly || self::termMatches($terms[$term], $query, $row);
             }
             if ($all) {
                 return true;
@@ -2096,6 +2108,16 @@ final class Core
     }
 
     private static function scoreTerm(Term $term, Query $query, Row $row): ?Score
+    {
+        $scored = self::scoreFilteringTerm($term, $query, $row);
+        if ($scored === null && $term->markOnly && count($query->columns) > 0) {
+            // A term that only marks keeps the row, ranked below every row it found.
+            return new Score(0, 0.0);
+        }
+        return $scored;
+    }
+
+    private static function scoreFilteringTerm(Term $term, Query $query, Row $row): ?Score
     {
         if ($term->negated) {
             // As in matching: no value of the row may match, also those beyond the columns.

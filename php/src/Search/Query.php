@@ -20,7 +20,10 @@ use InvalidArgumentException;
  *   There a lone `!` is enough: `!test`, `prio:!8`.
  * - `t < 2026-12-05` (or `t: < 2026-12-05`; also `<=`, `>`, `>=`, and `=<` / `=>`) compares the column named "t": a date at
  *   its precision, a version part by part, a number by value, else alphabetically. An empty value is before everything.
- * - `\^ \$ \* \% \& \!` are the characters themselves.
+ * - `~` before a term marks it without filtering: `prio:8 & ~oslo` keeps the prio 8 rows and marks oslo in them, `~oslo`
+ *   keeps every row. A query that begins with `~~` marks with every term. A term that only marks and finds nothing
+ *   ranks 0, so sorting by similarity puts the rows it found first.
+ * - `\^ \$ \* \% \& \! \~` are the characters themselves.
  *
  * spec/search.md has the details; every other language of this library gives the same answers. Compile a query once
  * per search, not per row.

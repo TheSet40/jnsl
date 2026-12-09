@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(jnsl_search_cpp VERSION 2.2.0 LANGUAGES C CXX)
+project(jnsl_search_cpp VERSION 3.0.0 LANGUAGES C CXX)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   set(JNSL_SEARCH_CPP_IS_TOP_LEVEL ON)

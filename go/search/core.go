@@ -295,6 +295,8 @@ func (pattern *termPattern) finish() {
 type queryTerm struct {
 	patterns []*termPattern
 	negated  bool
+	// markOnly is set by a leading "~" (or a query that begins with "~~"): marked and ranked, but never removes a row.
+	markOnly bool
 }
 
 // The accents table as a map, read once: nothing writes to it afterwards.
@@ -1768,7 +1770,7 @@ func parseTerm(source []rune, columns []parsedColumn) *queryTerm {
 		if index+1 < len(written) {
 			next = written[index+1]
 		}
-		if codePoint == '\\' && (next == '^' || next == '$' || next == '*' || next == '%' || next == '&' || next == '!') {
+		if codePoint == '\\' && (next == '^' || next == '$' || next == '*' || next == '%' || next == '&' || next == '!' || next == '~') {
 			text = append(text, next)
 			bangMayExclude = false
 			index += 2
@@ -2020,12 +2022,23 @@ func CompileWith(query string, columns []Column, options Options) *Query {
 	parsedColumns := parseColumns(columns)
 	ranges := splitParts(units)
 	parts := [][]*queryTerm{}
+	everyTermMarksOnly := false
 	for index := 0; index < len(ranges); index++ {
 		terms := []*queryTerm{}
 		sources := splitTerms(units[ranges[index][0]:ranges[index][1]])
 		for source := 0; source < len(sources); source++ {
-			term := parseTerm(trimUnits(sources[source]), parsedColumns)
+			trimmed := trimUnits(sources[source])
+			// A leading "~" marks the term without filtering; "~~" at the start of the query does so for every term.
+			tildes := 0
+			for tildes < len(trimmed) && trimmed[tildes] == '~' {
+				tildes++
+			}
+			if index == 0 && source == 0 && tildes >= 2 {
+				everyTermMarksOnly = true
+			}
+			term := parseTerm(trimUnits(trimmed[tildes:]), parsedColumns)
 			if term != nil {
+				term.markOnly = everyTermMarksOnly || tildes > 0
 				terms = append(terms, term)
 			}
 		}
@@ -2255,7 +2268,7 @@ func rowMatches(query *Query, row *searchedRow) bool {
 		terms := query.parts[part]
 		all := true
 		for term := 0; term < len(terms) && all; term++ {
-			all = termMatches(terms[term], query, row)
+			all = terms[term].markOnly || termMatches(terms[term], query, row)
 		}
 		if all {
 			return true
@@ -2264,7 +2277,8 @@ func rowMatches(query *Query, row *searchedRow) bool {
 	return false
 }
 
-// Matches tells whether a row matches: any "|" part whose terms all match. Values are tested one by one, so a term
+// Matches tells whether a row matches: any "|" part whose terms all match, leaving out a term that only marks ("~").
+// Values are tested one by one, so a term
 // never spans two values; a nil value is a missing one, which matches no text, and so is a column without a value.
 // A query without terms (an empty one, for instance) matches everything.
 func (query *Query) Matches(values []*string) bool {
@@ -2364,6 +2378,15 @@ func similarityOf(pattern *termPattern, text *decodedText, looseWeight float64, 
 }
 
 func scoreTerm(term *queryTerm, query *Query, row *searchedRow) (Score, bool) {
+	scored, matched := scoreFilteringTerm(term, query, row)
+	if !matched && term.markOnly && len(query.columns) > 0 {
+		// A term that only marks keeps the row, ranked below every row it found.
+		return Score{Column: 0, Similarity: 0}, true
+	}
+	return scored, matched
+}
+
+func scoreFilteringTerm(term *queryTerm, query *Query, row *searchedRow) (Score, bool) {
 	if term.negated {
 		// As in matching: no value of the row may match, also those beyond the columns.
 		if termMatches(term, query, row) && len(query.columns) > 0 {

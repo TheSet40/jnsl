@@ -10,7 +10,10 @@
 //!   There a lone `!` is enough: `!test`, `prio:!8`.
 //! - `t < 2026-12-05` (or `t: < 2026-12-05`; also `<=`, `>`, `>=`, and `=<` / `=>`) compares the column named "t": a date at
 //!   its precision, a version part by part, a number by value, else alphabetically. An empty value is before everything.
-//! - `\^ \$ \* \% \& \!` are the characters themselves.
+//! - `~` before a term marks it without filtering: `prio:8 & ~oslo` keeps the prio 8 rows and marks oslo in them, `~oslo`
+//!   keeps every row. A query that begins with `~~` marks with every term. A term that only marks and finds nothing
+//!   ranks 0, so sorting by similarity puts the rows it found first.
+//! - `\^ \$ \* \% \& \! \~` are the characters themselves.
 //!
 //! `spec/search.md` has the details; every other language of this library gives the same answers.
 //!
@@ -314,10 +317,18 @@ impl Query {
         let parsed_columns = parse_columns(columns);
         let ranges = split_parts(&units);
         let mut parts = Vec::new();
-        for range in &ranges {
+        let mut every_term_marks_only = false;
+        for (index, range) in ranges.iter().enumerate() {
             let mut terms = Vec::new();
-            for source in split_terms(&units[range.clone()]) {
-                if let Some(term) = parse_term(trim_units(&source), &parsed_columns) {
+            for (source_index, source) in split_terms(&units[range.clone()]).iter().enumerate() {
+                let trimmed = trim_units(source);
+                // A leading "~" marks the term without filtering; "~~" at the start of the query does so for every term.
+                let tildes = trimmed.iter().take_while(|&&unit| unit == 0x7e).count();
+                if index == 0 && source_index == 0 && tildes >= 2 {
+                    every_term_marks_only = true;
+                }
+                if let Some(mut term) = parse_term(trim_units(&trimmed[tildes..]), &parsed_columns) {
+                    term.mark_only = every_term_marks_only || tildes > 0;
                     terms.push(term);
                 }
             }
@@ -367,7 +378,7 @@ impl Query {
             }
             pattern.begin_piece(0, false);
             pattern.finish();
-            parts.push(vec![Term { patterns: vec![Arc::new(pattern)], negated: false }]);
+            parts.push(vec![Term { patterns: vec![Arc::new(pattern)], negated: false, mark_only: false }]);
         }
         Query {
             parts,
@@ -427,7 +438,7 @@ impl Query {
         term.negated
     }
 
-    /// Whether a row matches: any "|" part whose terms all match. `values` are the row's values in the columns'
+    /// Whether a row matches: any "|" part whose terms all match; a term that only marks ("~") is left out. `values` are the row's values in the columns'
     /// order, `None` for a missing one. Values are tested one by one, so a term never spans two values; a column
     /// without a value is missing. A query without terms matches everything.
     pub fn matches<V: AsRef<[u8]>>(&self, values: &[Option<V>]) -> bool {
@@ -435,10 +446,19 @@ impl Query {
             return true;
         }
         let mut row = Row::new(values);
-        self.parts.iter().any(|terms| terms.iter().all(|term| self.term_matches(term, &mut row)))
+        self.parts.iter().any(|terms| terms.iter().all(|term| term.mark_only || self.term_matches(term, &mut row)))
     }
 
     fn score_term<V: AsRef<[u8]>>(&self, term: &Term, row: &mut Row<V>) -> Option<Score> {
+        let scored = self.score_filtering_term(term, row);
+        if scored.is_none() && term.mark_only && !self.columns.is_empty() {
+            // A term that only marks keeps the row, ranked below every row it found.
+            return Some(Score { column: 0, similarity: 0.0 });
+        }
+        scored
+    }
+
+    fn score_filtering_term<V: AsRef<[u8]>>(&self, term: &Term, row: &mut Row<V>) -> Option<Score> {
         if term.negated {
             // As in matching: no value of the row may match, also those beyond the columns.
             let matched = self.term_matches(term, row) && !self.columns.is_empty();

@@ -2,6 +2,26 @@
 
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## 3.0.0 (2026-12-09)
+
+The user decides in the query whether a search filters or only marks.
+
+### Added
+
+- **Terms that mark without filtering.** A term written with a leading `~` is marked and ranked, but never removes a
+  row: `prio:8 & ~oslo` keeps the prio 8 rows and marks oslo in them, `~oslo` keeps every row. A query that begins
+  with `~~` does this with every term. Filtering stays the default.
+- **The rows a marking term found rank first.** A `~` term that finds nothing ranks 0 instead of dropping the row,
+  so sorting by similarity puts the rows it found first.
+- **`\~`** is the character `~`, like the other escapes.
+
+### Changed (breaking)
+
+- **A `~` at the start of a term is no longer searched for.** `~` alone used to find the rows with a tilde; it now
+  asks for nothing and keeps every row. Write `\~` for the character.
+- **`\~` inside a term is `~`**, where it used to be the two characters `\~`.
+- **Go**: the module path is `github.com/TheSet40/jnsl/go/v3`.
+
 ## 2.2.0 (2026-12-08)
 
 Faster, with the same answers (`docs/performance.md`).

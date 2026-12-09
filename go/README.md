@@ -5,7 +5,7 @@ answers as every other language of the library, bit for bit; [`spec/search.md`](
 the shared suite in [`tests/`](../tests/README.md) checks them.
 
 ```
-go get github.com/TheSet40/jnsl/go/v2
+go get github.com/TheSet40/jnsl/go/v3
 ```
 
 Go 1.21 or later, standard library only.
@@ -13,7 +13,7 @@ Go 1.21 or later, standard library only.
 ## Usage
 
 ```go
-import "github.com/TheSet40/jnsl/go/v2/search"
+import "github.com/TheSet40/jnsl/go/v3/search"
 
 columns := []search.Column{
 	{Key: "name", Name: "Namn"},

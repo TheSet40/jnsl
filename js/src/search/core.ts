@@ -249,6 +249,8 @@ interface Pattern {
 interface Term {
   patterns: Pattern[];
   negated: boolean;
+  /** Written with a leading "~" (or in a query that begins with "~~"): marked and ranked, but never removes a row. */
+  markOnly: boolean;
 }
 
 let accents: Map<number, number[][]> | null = null;
@@ -1401,7 +1403,7 @@ function parseTerm(source: number[], columns: ParsedColumn[]): Term | null {
   while (index < written.length) {
     const codePoint = written[index];
     const next = index + 1 < written.length ? written[index + 1] : -1;
-    if (codePoint === 0x5c && (next === 0x5e || next === 0x24 || next === 0x2a || next === 0x25 || next === 0x26 || next === 0x21)) {
+    if (codePoint === 0x5c && (next === 0x5e || next === 0x24 || next === 0x2a || next === 0x25 || next === 0x26 || next === 0x21 || next === 0x7e)) {
       text.push(next);
       bangMayExclude = false;
       index += 2;
@@ -1478,7 +1480,7 @@ function parseTerm(source: number[], columns: ParsedColumn[]): Term | null {
         }
         const pattern = newPattern(SearchType.equals, named);
         pattern.comparison = comparisonOf(comparison.operator, operand);
-        return { patterns: [pattern], negated };
+        return { patterns: [pattern], negated, markOnly: false };
       }
     }
   }
@@ -1491,12 +1493,12 @@ function parseTerm(source: number[], columns: ParsedColumn[]): Term | null {
     }
   }
   if (colon < 0) {
-    return { patterns: [anywhere], negated };
+    return { patterns: [anywhere], negated, markOnly: false };
   }
   const columnsOnly = body[0] === 0x5c;
   const named = namedColumns(body.slice(columnsOnly ? 1 : 0, colon), columns);
   if (named.length === 0) {
-    return { patterns: [anywhere], negated };
+    return { patterns: [anywhere], negated, markOnly: false };
   }
   const value = trimMarked(body.slice(colon + 1));
   const valueNegated = value.length > 0 && value[0] === MARK_NOT_AFTER;
@@ -1506,9 +1508,9 @@ function parseTerm(source: number[], columns: ParsedColumn[]): Term | null {
   }
   const inColumns = buildPattern(excluded, startsWith, endsWith, named);
   if (valueNegated) {
-    return { patterns: [inColumns], negated: !negated };
+    return { patterns: [inColumns], negated: !negated, markOnly: false };
   }
-  return { patterns: columnsOnly ? [inColumns] : [inColumns, anywhere], negated };
+  return { patterns: columnsOnly ? [inColumns] : [inColumns, anywhere], negated, markOnly: false };
 }
 
 /** Without the whitespace around it; a marker is not whitespace. */
@@ -1616,12 +1618,23 @@ export function compile(query: string, columns: readonly Column[], options?: Opt
   const parsedColumns = parseColumns(columns);
   const ranges = splitParts(units);
   const parts: Term[][] = [];
+  let everyTermMarksOnly = false;
   for (let index = 0; index < ranges.length; index++) {
     const terms: Term[] = [];
     const sources = splitTerms(units.slice(ranges[index][0], ranges[index][1]));
     for (let source = 0; source < sources.length; source++) {
-      const term = parseTerm(trimUnits(sources[source]), parsedColumns);
+      const trimmed = trimUnits(sources[source]);
+      // A leading "~" marks the term without filtering; "~~" at the start of the query does so for every term.
+      let tildes = 0;
+      while (tildes < trimmed.length && trimmed[tildes] === 0x7e) {
+        tildes++;
+      }
+      if (index === 0 && source === 0 && tildes >= 2) {
+        everyTermMarksOnly = true;
+      }
+      const term = parseTerm(trimUnits(trimmed.slice(tildes)), parsedColumns);
       if (term !== null) {
+        term.markOnly = everyTermMarksOnly || tildes > 0;
         terms.push(term);
       }
     }
@@ -1674,7 +1687,7 @@ export function compileLiteral(query: string, searchType: LiteralSearchType, col
       setPlain(pattern);
     }
     pattern.remembers = remembersFailures(pattern.elements);
-    parts.push([{ patterns: [pattern], negated: false }]);
+    parts.push([{ patterns: [pattern], negated: false, markOnly: false }]);
   }
   return { parts, columns: parseColumns(columns), columnKeys: columnKeys(columns), blank: ranges.length === 0, looseWeight: options?.looseWeight ?? LOOSE_WEIGHT };
 }
@@ -1782,8 +1795,9 @@ function termMatches(term: Term, query: Query, row: Row): boolean {
 }
 
 /**
- * Whether a row matches: any "|" part whose terms all match. Values are tested one by one, so a term never spans two
- * values; a column without a value is missing. A query without terms matches everything.
+ * Whether a row matches: any "|" part whose terms all match; a term that only marks ("~") is left out. Values are
+ * tested one by one, so a term never spans two values; a column without a value is missing. A query without terms
+ * matches everything.
  */
 export function matches(query: Query, values: readonly (string | null | undefined)[]): boolean {
   if (query.parts.length === 0) {
@@ -1794,7 +1808,7 @@ export function matches(query: Query, values: readonly (string | null | undefine
     const terms = query.parts[part];
     let all = true;
     for (let term = 0; term < terms.length && all; term++) {
-      all = termMatches(terms[term], query, row);
+      all = terms[term].markOnly || termMatches(terms[term], query, row);
     }
     if (all) {
       return true;
@@ -1861,6 +1875,15 @@ function similarityOf(pattern: Pattern, text: Text, looseWeight: number): number
 }
 
 function scoreTerm(term: Term, query: Query, row: Row): Score | null {
+  const scored = scoreFilteringTerm(term, query, row);
+  if (scored === null && term.markOnly && query.columns.length > 0) {
+    // A term that only marks keeps the row, ranked below every row it found.
+    return { column: 0, similarity: 0 };
+  }
+  return scored;
+}
+
+function scoreFilteringTerm(term: Term, query: Query, row: Row): Score | null {
   if (term.negated) {
     // As in matching: no value of the row may match, also those beyond the columns.
     return termMatches(term, query, row) && query.columns.length > 0 ? { column: 0, similarity: 1 } : null;
@@ -1883,7 +1906,8 @@ function scoreTerm(term: Term, query: Query, row: Row): Score | null {
 /**
  * The row's match with its similarity: of the first matching column, the weakest of a part's "&" terms, the best
  * of the "|" parts. Only the values of the query's columns rank (an excluded term still looks at every value, as
- * matching does, so a row that ranks also matches). null when the row does not match; a blank
+ * matching does, so a row that ranks also matches). A term that only marks ("~") and finds nothing ranks 0 in the
+ * first column, so the rows it found rank first. null when the row does not match; a blank
  * query ranks nothing, one without any terms (e.g. "^") everything, as a match of the first column.
  */
 export function score(query: Query, values: readonly (string | null | undefined)[]): Score | null {

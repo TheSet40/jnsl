@@ -17,6 +17,8 @@ final class Term
     public function __construct(
         public array $patterns,
         public bool $negated,
+        /** Written with a leading "~" (or in a query that begins with "~~"): marked and ranked, but never removes a row. */
+        public bool $markOnly = false,
     ) {
     }
 }

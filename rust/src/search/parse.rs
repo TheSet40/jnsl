@@ -200,7 +200,7 @@ pub(crate) fn parse_term(source: &[i32], columns: &[ParsedColumn]) -> Option<Ter
         let code_point = written[index];
         let next = written.get(index + 1).copied();
         if code_point == 0x5c {
-            if let Some(escaped @ (0x5e | 0x24 | 0x2a | 0x25 | 0x26 | 0x21)) = next {
+            if let Some(escaped @ (0x5e | 0x24 | 0x2a | 0x25 | 0x26 | 0x21 | 0x7e)) = next {
                 text.push(escaped);
                 bang_may_exclude = false;
                 index += 2;
@@ -270,19 +270,19 @@ pub(crate) fn parse_term(source: &[i32], columns: &[ParsedColumn]) -> Option<Ter
                 }
                 let mut pattern = Pattern::new(PatternType::Equals, Some(named));
                 pattern.comparison = Some(Comparison::new(comparison.operator, operand));
-                return Some(Term { patterns: vec![Arc::new(pattern)], negated });
+                return Some(Term { patterns: vec![Arc::new(pattern)], negated, mark_only: false });
             }
         }
     }
 
     let anywhere = build_pattern(body, starts_with, ends_with, None);
     let Some(colon) = body.iter().position(|&unit| unit == 0x3a) else {
-        return Some(Term { patterns: vec![Arc::new(anywhere)], negated });
+        return Some(Term { patterns: vec![Arc::new(anywhere)], negated, mark_only: false });
     };
     let columns_only = body[0] == 0x5c;
     let named = named_columns(&body[usize::from(columns_only)..colon], columns);
     if named.is_empty() {
-        return Some(Term { patterns: vec![Arc::new(anywhere)], negated });
+        return Some(Term { patterns: vec![Arc::new(anywhere)], negated, mark_only: false });
     }
     let value = trim_marked(&body[colon + 1..]);
     let value_negated = value.first() == Some(&MARK_NOT_AFTER);
@@ -292,7 +292,7 @@ pub(crate) fn parse_term(source: &[i32], columns: &[ParsedColumn]) -> Option<Ter
     }
     let in_columns = build_pattern(excluded, starts_with, ends_with, Some(named));
     if value_negated {
-        return Some(Term { patterns: vec![Arc::new(in_columns)], negated: !negated });
+        return Some(Term { patterns: vec![Arc::new(in_columns)], negated: !negated, mark_only: false });
     }
     Some(Term {
         patterns: if columns_only {
@@ -301,6 +301,7 @@ pub(crate) fn parse_term(source: &[i32], columns: &[ParsedColumn]) -> Option<Ter
             vec![Arc::new(in_columns), Arc::new(anywhere)]
         },
         negated,
+        mark_only: false,
     })
 }
 

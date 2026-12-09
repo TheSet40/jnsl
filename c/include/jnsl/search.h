@@ -10,7 +10,9 @@
  *                        and the text "prio:8" anywhere; \prio:8 only in the column; prio:!8 rows without it there
  *   t < 2026-12-05       compares the column t (<, <=, >, >=, =<, =>): a date at the precision written, a version
  *                        part by part, a number by value, else alphabetically; an empty value is before everything
- *   \^ \$ \* \% \& \!    the characters themselves
+ *   ~oslo                marks oslo without filtering (prio:8 & ~oslo: the prio 8 rows, oslo marked; the rows
+ *                        with oslo rank first); ~~ at the start of the query: every term only marks
+ *   \^ \$ \* \% \& \! \~ the characters themselves
  *
  * spec/search.md defines every answer; every other language of the library gives the same ones.
  *
