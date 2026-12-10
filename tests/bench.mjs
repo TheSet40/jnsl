@@ -2,11 +2,11 @@
 //
 // Runs the workloads of tools/gen-bench.mjs through each version's runner (build the versions first: node
 // tests/run-all.mjs) and prints, per version, the time each workload takes beyond what starting the runner and
-// reading the rows costs. It also checks that every version gave the same answers. "regex-1.3" is the search as
-// it was before version 2, on JavaScript regular expressions, where its syntax covers the workload.
+// reading that workload's rows costs. It also checks that every version gave the same answers. "regex-1.3" is the
+// search as it was before version 2, on JavaScript regular expressions, where its syntax covers the workload.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { has, root, run, versions } from "./versions.mjs";
@@ -20,6 +20,9 @@ const timeout = Number(options.timeout ?? 120) * 1000;
 const directory = mkdtempSync(join(tmpdir(), "jnsl-bench-"));
 run(process.execPath, ["tools/gen-bench.mjs", directory, String(rows)]);
 const workloads = readdirSync(directory).filter((name) => name.endsWith(".txt")).sort();
+// Each workload is timed beyond its own baseline: starting the runner, reading that workload's rows, one trivial check.
+const baselineOf = JSON.parse(readFileSync(join(directory, "workloads.json"), "utf8"));
+const listBaseline = "baselines/rows.txt";
 
 // The search before version 2, behind the API the JavaScript runner uses.
 const candidates = { ...versions };
@@ -68,7 +71,15 @@ for (const [name, version] of Object.entries(candidates)) {
     continue;
   }
   table[name] = {};
-  let baseline = 0;
+  const baselines = {};
+  const baselineFor = (file) => {
+    if (baselines[file] === undefined) {
+      const [command, parameters] = version.runner(join(directory, file));
+      baselines[file] = time(command, parameters).ms;
+    }
+    return baselines[file];
+  };
+  table[name]["0-baseline"] = `${Math.round(baselineFor(listBaseline))} ms`;
   for (const workload of workloads) {
     const label = workload.replace(/\.txt$/, "");
     if (version.unsupported?.includes(label)) {
@@ -81,12 +92,7 @@ for (const [name, version] of Object.entries(candidates)) {
       table[name][label] = `> ${timeout / 1000} s`;
       continue;
     }
-    if (label === "0-baseline") {
-      baseline = result.ms;
-      table[name][label] = `${Math.round(result.ms)} ms`;
-    } else {
-      table[name][label] = `${Math.max(0, Math.round(result.ms - baseline))} ms`;
-    }
+    table[name][label] = `${Math.max(0, Math.round(result.ms - baselineFor(baselineOf[label])))} ms`;
     // The old search answers some checks differently by design; the versions of this library must agree.
     if (name !== "regex-1.3") {
       digests[label] ??= {};
@@ -97,8 +103,8 @@ for (const [name, version] of Object.entries(candidates)) {
 }
 
 const names = Object.keys(table);
-const labels = workloads.map((workload) => workload.replace(/\.txt$/, ""));
-console.log(`\n${rows} rows, best of ${runs} runs, time beyond the baseline (start, read the rows, one check)\n`);
+const labels = ["0-baseline", ...workloads.map((workload) => workload.replace(/\.txt$/, ""))];
+console.log(`\n${rows} rows, best of ${runs} runs, time beyond each workload's baseline (start, read its rows, one check); 0-baseline is that of the ${rows} rows\n`);
 console.log(`| Workload | ${names.join(" | ")} |`);
 console.log(`|---|${names.map(() => "---:").join("|")}|`);
 for (const label of labels) {

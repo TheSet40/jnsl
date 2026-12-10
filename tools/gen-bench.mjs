@@ -71,19 +71,30 @@ for (let index = 0; index < 4000; index++) {
   marked.push(`H a ${token(markQueries[index % markQueries.length])} N ${token(index % 2 === 0 ? row[6] : row[1])}`);
 }
 
-const workloads = {
-  // What starting the runner, reading the rows and answering one trivial check costs: taken off the others.
-  "0-baseline": [...head, "M a S"],
-  "1-filter-words": [...head, ...matches(["dhl", "oslo", "express", "göteborg", "goteborg", "transport", "ab", "åkeri", "akeri", "terminal", "försenad", "forsenad", "12", "2026-03", "pall", "x", "kund terminal", "ej hemma", "zz", "bud"])],
-  "2-filter-syntax": [...head, ...matches(["dhl & oslo", "dhl | ups | bring", "name:dhl", "\\city:os", "d*l", "^dhl", "oslo$", "!oslo", "bring*!export", "prio:8 & !note:retur", "orderVikt", "o:berg", "^dhl express$", "pall & kund & terminal", "express|freight|parcel|linehaul", "n:d**t", "!dhl & !ups", "försenad*kund", "\\note:^order", "leverans & city:^g"])],
-  "3-filter-compare": [...head, ...matches(["created < 2026-06-01", "prio >= 5", "version < 1.8", "name < c", "created >= 2026-01 & created < 2026-02", "prio < 3 | prio > 17", "version >= 2.0.0", "city >= m", "id > 15000", "!created < 2026-12"])],
-  "4-rank": [...head, ...scores(["dhl", "oslo", "express", "göteborg", "goteborg", "dhl & oslo", "name:dhl", "d*l", "^dhl", "transport|frakt", "pall", "o", "ö", "kund terminal", "prio:8", "åkeri", "bring", "leverans", "ej", "2026"])],
-  "5-mark": [...head.slice(0, columns.length + 1), ...marked],
-  "6-wildcards-on-long-values": [...longHead, ...matches(["order*vikt*pall*kund*zz", "*a*e*i*o*u*y*zz", "leverans**retur**avvikelse**zz", "o*o*o*o*o*o*q", "pall & kund & order*zz", "ring * innan * leverera * qq"])],
+// The rows a workload reads: its baseline is starting the runner, reading them and answering one trivial check.
+const heads = {
+  rows: head,
+  columns: head.slice(0, columns.length + 1),
+  long: longHead,
 };
 
-mkdirSync(directory, { recursive: true });
-for (const [name, lines] of Object.entries(workloads)) {
-  writeFileSync(join(directory, `${name}.txt`), lines.join("\n") + "\n");
+const workloads = {
+  "1-filter-words": ["rows", matches(["dhl", "oslo", "express", "göteborg", "goteborg", "transport", "ab", "åkeri", "akeri", "terminal", "försenad", "forsenad", "12", "2026-03", "pall", "x", "kund terminal", "ej hemma", "zz", "bud"])],
+  "2-filter-syntax": ["rows", matches(["dhl & oslo", "dhl | ups | bring", "name:dhl", "\\city:os", "d*l", "^dhl", "oslo$", "!oslo", "bring*!export", "prio:8 & !note:retur", "orderVikt", "o:berg", "^dhl express$", "pall & kund & terminal", "express|freight|parcel|linehaul", "n:d**t", "!dhl & !ups", "försenad*kund", "\\note:^order", "leverans & city:^g"])],
+  "3-filter-compare": ["rows", matches(["created < 2026-06-01", "prio >= 5", "version < 1.8", "name < c", "created >= 2026-01 & created < 2026-02", "prio < 3 | prio > 17", "version >= 2.0.0", "city >= m", "id > 15000", "!created < 2026-12"])],
+  "4-rank": ["rows", scores(["dhl", "oslo", "express", "göteborg", "goteborg", "dhl & oslo", "name:dhl", "d*l", "^dhl", "transport|frakt", "pall", "o", "ö", "kund terminal", "prio:8", "åkeri", "bring", "leverans", "ej", "2026"])],
+  "5-mark": ["columns", marked],
+  "6-wildcards-on-long-values": ["long", matches(["order*vikt*pall*kund*zz", "*a*e*i*o*u*y*zz", "leverans**retur**avvikelse**zz", "o*o*o*o*o*o*q", "pall & kund & order*zz", "ring * innan * leverera * qq"])],
+};
+
+mkdirSync(join(directory, "baselines"), { recursive: true });
+for (const [name, lines] of Object.entries(heads)) {
+  writeFileSync(join(directory, "baselines", `${name}.txt`), [...lines, "M a S"].join("\n") + "\n");
 }
+const baselineOf = {};
+for (const [name, [rowsRead, checks]] of Object.entries(workloads)) {
+  writeFileSync(join(directory, `${name}.txt`), [...heads[rowsRead], ...checks].join("\n") + "\n");
+  baselineOf[name] = `baselines/${rowsRead}.txt`;
+}
+writeFileSync(join(directory, "workloads.json"), JSON.stringify(baselineOf, null, 2) + "\n");
 console.log(`${Object.keys(workloads).length} workloads over ${rowCount} rows in ${directory}`);

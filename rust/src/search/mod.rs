@@ -107,6 +107,15 @@ pub struct Score {
     pub similarity: f64,
 }
 
+/// A row's match in [`Query::rank`]: its index in the rows given, the column that matched and the similarity.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ranked {
+    pub row: usize,
+    /// The index of the column that matched.
+    pub column: usize,
+    pub similarity: f64,
+}
+
 /// A marked piece of a text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Mark {
@@ -517,6 +526,25 @@ impl Query {
             }
         }
         best
+    }
+
+    /// The rows that match, best first: by similarity, highest first, rows of equal similarity in their given order.
+    /// Each comes with its index and its score, as [`Query::score`] gives it; a blank query ranks nothing.
+    pub fn rank<V: AsRef<[u8]>, R: AsRef<[Option<V>]>>(&self, rows: &[R]) -> Vec<Ranked> {
+        let mut ranked: Vec<Ranked> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(row, values)| {
+                self.score(values.as_ref()).map(|scored| Ranked {
+                    row,
+                    column: scored.column,
+                    similarity: scored.similarity,
+                })
+            })
+            .collect();
+        // A stable sort: rows of equal similarity keep their order.
+        ranked.sort_by(|a, b| b.similarity.partial_cmp(&a.similarity).unwrap_or(Ordering::Equal));
+        ranked
     }
 
     /// What the query marks in a text (`None` as the key), or in the text of the first column with exactly this key;

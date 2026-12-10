@@ -21,8 +21,8 @@
 import * as core from "./core.ts";
 
 export { SearchType } from "./core.ts";
-export type { Column, Highlight, LiteralSearchType, Mark, Options, Query, Score } from "./core.ts";
-export { compile, compileLiteral, highlight, marks, matches, score } from "./core.ts";
+export type { Column, Highlight, LiteralSearchType, Mark, Options, Query, Ranked, Score } from "./core.ts";
+export { compile, compileLiteral, highlight, marks, matches, rank, score } from "./core.ts";
 
 export interface SearchColumn {
   key: string;
@@ -114,6 +114,19 @@ export function searchItemsWithScoring<T extends Record<string, unknown>>(
     }
   }
   return results;
+}
+
+/**
+ * As searchItemsWithScoring, best first: by similarity, highest first, items of equal similarity in their given order.
+ * A blank query ranks nothing, so a list that shows every item while the search is empty should not rank then.
+ */
+export function rankItems<T extends Record<string, unknown>>(
+  items: readonly T[],
+  query: string,
+  columns: readonly SearchColumnConfig<T>[],
+  options?: core.Options
+): ScoredSearchResult<T>[] {
+  return searchItemsWithScoring(items, query, columns, options).sort((a, b) => b.similarity - a.similarity);
 }
 
 /** Marks what the query matched in a text, or in the text of one of `columns`; null when nothing is to be marked. */

@@ -12,6 +12,7 @@
 #ifndef JNSL_SEARCH_HPP
 #define JNSL_SEARCH_HPP
 
+#include <algorithm>
 #include <cstddef>
 #include <initializer_list>
 #include <memory>
@@ -51,6 +52,13 @@ enum class SearchType { contains, equals, notEquals, startsWith, endsWith };
 
 /// A row's match: the index of the column that matched, and how alike the value and what was searched for are.
 struct Score {
+  std::size_t column;
+  double similarity;
+};
+
+/// A row's match in Query::rank: its index in the rows given, the column that matched and the similarity.
+struct Ranked {
+  std::size_t row;
   std::size_t column;
   double similarity;
 };
@@ -228,6 +236,23 @@ class Query {
 
   std::optional<Score> score(std::initializer_list<Value> values) const {
     return score<std::initializer_list<Value>>(values);
+  }
+
+  /// The rows that match, best first: by similarity, highest first, rows of equal similarity in their given order.
+  /// Each comes with its index and its score, as score() gives it; a blank query ranks nothing. `rows` is anything to
+  /// iterate over whose items are rows, as score() takes them.
+  template <typename Rows>
+  std::vector<Ranked> rank(const Rows &rows) const {
+    std::vector<Ranked> ranked;
+    std::size_t index = 0;
+    for (const auto &values : rows) {
+      if (const std::optional<Score> scored = score(values)) {
+        ranked.push_back(Ranked{index, scored->column, scored->similarity});
+      }
+      index++;
+    }
+    std::stable_sort(ranked.begin(), ranked.end(), [](const Ranked &a, const Ranked &b) { return a.similarity > b.similarity; });
+    return ranked;
   }
 
   /// What the query marks in a text, or in the text of the first column with exactly this key. Excluded terms

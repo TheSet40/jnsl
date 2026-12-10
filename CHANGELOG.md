@@ -2,6 +2,25 @@
 
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## 3.3.0 (2026-12-11)
+
+Ranking a list without sorting it yourself. No answer changes.
+
+### Added
+
+- **Rank a list, best first.** Every version can rank a list of rows in one call: the rows that match, by similarity,
+  highest first, rows of equal similarity in their given order, each with its index (or key), column and similarity
+  as `score` gives them. JavaScript and WebAssembly: `rank(query, rows)` and `rankItems(items, query, columns)`;
+  PHP: `Query::rank()` / `rankValues()`, keyed by the rows' keys; C: `jnsl_search_rank`; C++: `Query::rank`; Rust:
+  `Query::rank`; Go: `(*Query).Rank`.
+
+### Changed
+
+- **The bench times each workload beyond a baseline over its own rows.** The marks and long-values workloads read far
+  fewer rows than the 20 000-row baseline they were measured against, so their figures were too low, often 0 ms.
+- **`node tests/run-all.mjs` builds C and C++ on Windows without a developer prompt**: it uses the CMake that comes
+  with Visual Studio, which has a generator for it, ahead of an older one on PATH.
+
 ## 3.2.0 (2026-12-11)
 
 JavaScript as fast as the regular-expression search it replaced, with the same answers (`docs/performance.md`).

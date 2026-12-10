@@ -156,6 +156,17 @@ void testValues() {
   CHECK(!search::Query("a\0b"sv).matches({"xaby"sv}));
 }
 
+void testRank() {
+  const std::vector<search::Column> name = {search::Column{"name"}};
+  const std::vector<std::vector<std::string>> rows = {{"Oslo terminal"}, {"Oslo"}, {"Bergen"}, {"Oslo"}};
+  const std::vector<search::Ranked> ranked = search::Query("oslo", name).rank(rows);
+  CHECK(ranked.size() == 3 && ranked[0].row == 1 && ranked[1].row == 3 && ranked[2].row == 0);
+  CHECK(ranked[0].column == 0 && ranked[0].similarity == 1.0 && ranked[2].similarity < 1.0);
+  const std::vector<std::vector<search::Value>> withMissing = {{std::nullopt}, {"oslo"}};
+  CHECK(search::Query("oslo", name).rank(withMissing).size() == 1);
+  CHECK(search::Query("", name).rank(rows).empty());
+}
+
 void testScores() {
   const std::vector<std::string> row = {"DHL Express", "Oslo", "2026-12-01", "x"};
   const std::optional<search::Score> oslo = search::Query("oslo", columns()).score(row);
@@ -278,6 +289,7 @@ int main() {
   testOwnership();
   testValues();
   testScores();
+  testRank();
   testHighlights();
   testPartsAndOrder();
   testLiteralTypes();

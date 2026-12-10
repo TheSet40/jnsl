@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 
 const modulePath = process.env.JNSL_SEARCH_MODULE;
 const search = await import(modulePath ? pathToFileURL(modulePath).href : new URL("../src/search/index.ts", import.meta.url).href);
-const { createMatcher, searchItems, searchItemsWithScoring, matchHighlight, literalHighlight, findMarks, splitQuery, compareText, toText } = search;
+const { createMatcher, searchItems, searchItemsWithScoring, rankItems, matchHighlight, literalHighlight, findMarks, splitQuery, compareText, toText } = search;
 
 test("toText: only null and undefined are missing", () => {
   assert.equal(toText(null), null);
@@ -74,6 +74,19 @@ test("searchItemsWithScoring names the matched column and keeps the items' order
   assert.deepEqual(searchItemsWithScoring(items, "", [{ key: "code" }]), []);
   assert.equal(searchItemsWithScoring(items, "^", [{ key: "code" }]).length, 3);
   assert.deepEqual(searchItemsWithScoring(items, "x", []), []);
+});
+
+test("rank and rankItems put the best first, ties in the rows' order", () => {
+  const compiled = search.compile("oslo", [{ key: "name" }]);
+  const ranked = search.rank(compiled, [["Oslo terminal"], ["Oslo"], ["Bergen"], ["Oslo"]]);
+  compiled.free?.();
+  assert.deepEqual(ranked.map(({ row, column }) => [row, column]), [[1, 0], [3, 0], [0, 0]]);
+  assert.equal(ranked[0].similarity, 1);
+  assert.ok(ranked[2].similarity < 1);
+  const items = [{ name: "Oslo terminal" }, { name: "Oslo" }, { name: "Bergen" }, { name: "Oslo" }];
+  const results = rankItems(items, "oslo", [{ key: "name" }]);
+  assert.deepEqual(results.map(({ item }) => items.indexOf(item)), [1, 3, 0]);
+  assert.deepEqual(rankItems(items, "", [{ key: "name" }]), [], "a blank query ranks nothing");
 });
 
 test("marks are string positions", () => {

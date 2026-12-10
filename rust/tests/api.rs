@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::time::{Duration, Instant};
 
-use jnsl::search::{compare_text, split_query, Column, Highlight, Mark, Options, Query, Score, SearchType};
+use jnsl::search::{compare_text, split_query, Column, Highlight, Mark, Options, Query, Ranked, Score, SearchType};
 
 fn columns() -> Vec<Column> {
     vec![Column::new("name").name("Namn"), Column::new("prio").name("Prioritet"), Column::new("t").name("Tid")]
@@ -118,6 +118,19 @@ fn ranking_names_the_column_and_weighs_it() {
     assert_eq!(query.score(&[Some("20"), Some("Beta"), Some("1037")]), None, "a named_only column is not searched");
     assert!(Query::compile("hidden:1037", &columns).matches(&[Some("20"), Some("Beta"), Some("1037")]));
     assert_eq!(query.score(&[] as &[Option<&str>]), None);
+}
+
+#[test]
+fn rank_puts_the_best_first_and_ties_in_the_rows_order() {
+    let query = Query::compile("oslo", &[Column::new("name")]);
+    let rows = [[Some("Oslo terminal")], [Some("Oslo")], [Some("Bergen")], [Some("Oslo")]];
+    let ranked = query.rank(&rows);
+    assert_eq!(ranked.iter().map(|ranked| (ranked.row, ranked.column)).collect::<Vec<_>>(), [(1, 0), (3, 0), (0, 0)]);
+    assert_eq!(ranked[0], Ranked { row: 1, column: 0, similarity: 1.0 });
+    assert!(ranked[2].similarity < 1.0);
+    let owned: Vec<Vec<Option<String>>> = vec![vec![Some("Oslo".to_string())]];
+    assert_eq!(query.rank(&owned).len(), 1, "rows may be vectors of owned strings");
+    assert!(Query::compile("", &[Column::new("name")]).rank(&rows).is_empty(), "a blank query ranks nothing");
 }
 
 #[test]

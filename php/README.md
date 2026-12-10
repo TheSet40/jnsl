@@ -33,13 +33,21 @@ $query->matchesValues(["Bring", "Malmö", 8]);        // true: values of any typ
 $query->blank;                                       // false; true for nothing but whitespace and "|"
 ```
 
-`score()` (or `scoreValues()`) also tells which column matched and how well; sort by `similarity` to rank:
+`score()` (or `scoreValues()`) also tells which column matched and how well; `rank()` (or `rankValues()`) does that
+for a list, best first:
 
 ```php
 $score = Query::compile("express", $columns)->score(["DHL Express", "Oslo", "3"]);
 $score->column;                                      // 0
 $score->similarity;                                  // 0.927…; null instead of a Score when the row does not match
+
+foreach (Query::compile("express", $columns)->rank($rows) as $key => $score) {
+    // $rows[$key] matched; the best first, rows of equal similarity in their order
+}
 ```
+
+A blank query ranks nothing, while it matches every row: a list that ranks should show its rows unranked while the
+search box is empty (`$query->blank`).
 
 A match of exactly what was written (whatever the case) is a direct match and ranks in full. One found only through
 an optional accent or optional spacing is multiplied by the query's loose weight, 0.9 unless given, so `goteborg`

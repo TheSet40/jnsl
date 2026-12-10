@@ -2455,6 +2455,34 @@ func (query *Query) Score(values []*string) (Score, bool) {
 	return best, hasBest
 }
 
+// Ranked is a row's match in Rank: its index in the rows given, the column that matched and the similarity.
+type Ranked struct {
+	Row        int
+	Column     int
+	Similarity float64
+}
+
+// Rank returns the rows that match, best first: by similarity, highest first, rows of equal similarity in their
+// given order. Each comes with its index and its score, as Score gives it; a blank query ranks nothing.
+func (query *Query) Rank(rows [][]*string) []Ranked {
+	ranked := []Ranked{}
+	for index, values := range rows {
+		if scored, matched := query.Score(values); matched {
+			ranked = append(ranked, Ranked{Row: index, Column: scored.Column, Similarity: scored.Similarity})
+		}
+	}
+	slices.SortStableFunc(ranked, func(a Ranked, b Ranked) int {
+		if a.Similarity > b.Similarity {
+			return -1
+		}
+		if a.Similarity < b.Similarity {
+			return 1
+		}
+		return 0
+	})
+	return ranked
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Marks: what a search matched in a text.
 

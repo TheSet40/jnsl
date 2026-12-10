@@ -51,6 +51,7 @@ for _, mark := range query.Highlight(&key).Marks(name) {
 | `CompileLiteral(query, searchType, columns) *Query` | a query as plain text: `Contains`, `Equals`, `NotEquals`, `StartsWith`, `EndsWith` |
 | `(*Query).Matches(values []*string) bool` | whether a row matches; `MatchesStrings` for a row without missing values |
 | `(*Query).Score(values []*string) (Score, bool)` | the row's matched column and similarity; false when it does not match |
+| `(*Query).Rank(rows [][]*string) []Ranked` | the rows that match, best first: `Row`, `Column`, `Similarity`; a blank query ranks nothing |
 | `(*Query).Highlight(columnKey *string) *Highlight` | what the query marks, in any text (nil) or in a column's; nil when nothing |
 | `LiteralHighlight(query) *Highlight` | what a plain text search marks |
 | `(*Highlight).Marks(text) []Mark` | the marked pieces: `Start`, `End` (byte offsets), `Wildcard` |

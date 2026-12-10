@@ -5,8 +5,12 @@ How fast each version searches, measured by `node tests/bench.mjs` (build the ve
 JavaScript regular expressions where its syntax covers them, and checks that every version gave the same answers.
 
 The figures are the best of 5 runs, in milliseconds beyond the baseline (starting the runner, reading the rows and
-answering one check), on one Windows 11 laptop on 2026-12-08. The machine was not idle, so runs varied by up to
-20 %; compare the orders of magnitude, not the last digit.
+answering one check), on one Windows 11 laptop on 2026-12-08 and 2026-12-09. The machine was not idle, so runs varied
+by up to 20 %; compare the orders of magnitude, not the last digit.
+
+Since 3.3 each workload is timed beyond a baseline over its own rows. Before, every workload was timed beyond the
+baseline of the 20 000-row list, which workloads 5 and 6 do not read (they read 4 000 short values and 200 long
+ones), so their figures up to 2.2 below are too low: most of their "0 ms" was the time not spent reading the list.
 
 ## Workloads
 
@@ -89,7 +93,7 @@ its own 2.1.0 build, workload 3 is 12 % faster and workload 4 5 %.
 None of this changes an answer: the shared suite, `tests/every-letter.mjs` (every version on 1.7 million accent and
 case variants) and the bench's own answer check hold every version to the reference.
 
-## JavaScript and RegExp (unreleased)
+## JavaScript and RegExp (3.1.0)
 
 On data like Logex's (a short title and a long joined text of about 350 characters, Swedish words, in the rows), 3.0's
 JavaScript search was 8–20× slower than 1.3's regular expressions. A third of the time was decoding every value into
@@ -121,6 +125,8 @@ The bench, in milliseconds beyond the baseline (best of 5–7; the baseline itse
 | 4-rank | 343 | 206 | 1 110 |
 | 5-mark | 0 | 0 | 0 |
 | 6-wildcards-on-long-values | 0 | 0 | > 120 s |
+
+(Workloads 5 and 6 here are against the 20 000-row baseline; see 3.3.0 below for their real cost.)
 
 Compiling a query builds no `RegExp`: a pattern's is made the first time a value needs it, so marking (which compiles
 a query per value in the bench) costs what it did. The worst case of one wildcard, `a*b` in `b` and 999 `a`, costs
@@ -164,6 +170,25 @@ What made the difference, in order of effect:
 
 What is left: a value with a wildcard over 256 characters is still tested for combining marks before its `RegExp`
 runs (the long-row filter's 1.35), and a highlight's first value is decoded.
+
+## 3.3.0
+
+The same bench with a baseline per workload, best of 5, 2026-12-09 and (JavaScript) 2026-12-11. Outside JavaScript
+the searching code is that of 2.2 (3.0 added mark-only terms, which these workloads do not use), so workloads 1–4
+measure as in 2.2; JavaScript's are those of 3.2. Workloads 5 and 6 are now measured correctly for the first time.
+
+| Workload | js | php | c | cpp | rust | go | wasm | regex 1.3 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0-baseline (20 000 rows) | 153 | 84 | 36 | 142 | 31 | 32 | 100 | 128 |
+| 1-filter-words | 99 | 1 387 | 116 | 205 | 111 | 116 | 253 | 127 |
+| 2-filter-syntax | 141 | 1 653 | 147 | 239 | 147 | 152 | 330 | 153 |
+| 3-filter-compare | 87 | 959 | 24 | 70 | 36 | 38 | 107 | – |
+| 4-rank | 205 | 2 428 | 158 | 243 | 153 | 160 | 367 | 1 232 |
+| 5-mark | 47 | 308 | 35 | 31 | 52 | 29 | 84 | 34 |
+| 6-wildcards-on-long-values | 1 | 46 | 10 | 9 | 7 | 10 | 17 | > 120 s |
+
+Workload 5 compiles a query for each of its 4 000 values, so it measures compiling (3–4 µs a query in Rust and Go)
+as much as marking; Rust is the slowest compiled version there.
 
 ## Where it is still slow
 

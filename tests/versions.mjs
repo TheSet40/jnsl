@@ -14,10 +14,14 @@ const extraPaths = [
   join(homedir(), ".cargo/bin"),
   "C:/Program Files/Go/bin",
   "/usr/local/go/bin",
-  ...["18", "2022"].flatMap((version) => ["Community", "Professional", "Enterprise", "BuildTools"].map((edition) =>
-    `C:/Program Files/Microsoft Visual Studio/${version}/${edition}/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin`)),
 ].filter((path) => existsSync(path));
-const environment = { ...process.env, PATH: [process.env.PATH, ...extraPaths].join(delimiter) };
+// The CMake that comes with Visual Studio, newest first, ahead of PATH: a CMake older than the Visual Studio has no
+// generator for it and falls back to NMake, which only works inside a developer prompt.
+const visualStudioCmake = ["18", "2022"].flatMap((version) => ["Community", "Professional", "Enterprise", "BuildTools"].map((edition) =>
+  `C:/Program Files/Microsoft Visual Studio/${version}/${edition}/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin`))
+  .filter((path) => existsSync(path))
+  .slice(0, 1);
+const environment = { ...process.env, PATH: [...visualStudioCmake, process.env.PATH, ...extraPaths].join(delimiter) };
 
 export function has(tool) {
   return spawnSync(tool, [tool === "go" ? "version" : "--version"], { env: environment, stdio: "ignore" }).status === 0;

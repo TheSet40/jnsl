@@ -295,6 +295,25 @@ func TestColumnWeight(t *testing.T) {
 	}
 }
 
+func TestRankPutsTheBestFirstAndTiesInTheRowsOrder(t *testing.T) {
+	columns := []search.Column{{Key: "name"}}
+	rows := [][]*string{row("Oslo terminal"), row("Oslo"), row("Bergen"), row("Oslo")}
+	ranked := search.Compile("oslo", columns).Rank(rows)
+	order := []int{}
+	for _, found := range ranked {
+		order = append(order, found.Row)
+	}
+	if !reflect.DeepEqual(order, []int{1, 3, 0}) {
+		t.Fatalf("rows ranked %v, want [1 3 0]", order)
+	}
+	if ranked[0] != (search.Ranked{Row: 1, Column: 0, Similarity: 1}) || ranked[2].Similarity >= 1 {
+		t.Errorf("scores: %+v", ranked)
+	}
+	if blank := search.Compile("", columns).Rank(rows); len(blank) != 0 {
+		t.Errorf("a blank query ranked %+v, want nothing", blank)
+	}
+}
+
 func TestEmptyQueryMatchesEverything(t *testing.T) {
 	columns := []search.Column{{Key: "name"}}
 	for _, blank := range []string{"", "   ", " | ", "\t|\n|"} {

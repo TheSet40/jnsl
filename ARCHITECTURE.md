@@ -23,7 +23,7 @@ tests/
   every-letter.mjs      every version against the reference on 1.7 million accent and case variants
   fast-paths.mjs        JavaScript's RegExp fast paths against its own reference matcher, on random queries and values
   bench.mjs             how fast each version is, and that they all answer the same (docs/performance.md)
-docs/performance.md     benchmark figures for 2.0, 2.1, 2.2 and JavaScript's RegExp, and what made the difference
+docs/performance.md     benchmark figures for 2.0 to 3.3 and JavaScript's RegExp, and what made the difference
 js/                     TypeScript source (src/search), the reference implementation, with a JavaScript-only RegExp fast path; the npm package is the repository root
 php/                    Jnsl\Search (src/Search); the composer package is the repository root
 c/                      the C core (include/jnsl/search.h, src/search.c)
@@ -76,7 +76,8 @@ positions, memory): `js/test/api.test.mjs`, `php/tests/api.php`, `c/tests/api_te
   elsewhere).
 
 The public API has the same shape everywhere: compile a query once for a list's columns, then ask it whether a row
-matches, how it ranks, and what to mark in a text.
+matches, how it ranks (or rank a whole list, best first), and what to mark in a text. Ranking a list is `score` and a
+stable sort in each version, not a second implementation of ranking.
 
 ## 4. Contracts that fail silently
 
@@ -123,7 +124,8 @@ Versions before 2 were not a library: they are the search as it was in the appli
 the history is in one place (see `CHANGELOG.md`). 0.x was a set of search types over plain text and a regex mode;
 1.x was the syntax, on JavaScript regular expressions; 2.0 is the syntax without regular expressions, in seven
 languages; 2.1 ranks direct matches first and is several times faster (`docs/performance.md`); 3.0 adds terms that
-mark without filtering (`~`).
+mark without filtering (`~`); 3.1 matches most patterns with a `RegExp` in JavaScript, and 3.2 makes
+JavaScript as fast as the regular-expression search it replaced; 3.3 ranks a whole list in one call.
 
 ## 7. Caveats
 
@@ -138,6 +140,7 @@ compromise with a real cost, ⚪ hygiene.
 | 🟡 | **JavaScript matches with two matchers.** Patterns without an exclusion are matched by `RegExp`s translated from them, on values without combining marks or surrogates: without a wildcard, on any value; with one wildcard and fewer than 6 optional parts, on values up to 1 000 characters; with wildcards between parts that each cover a fixed number of units (no optional accent or spacing), by a chain of one `RegExp` per part, on any value. Everything else goes to the reference matcher, as do marks with a highlight's first value (a highlight made for one value is not worth its `RegExp`s). V8 neither remembers failures nor survives a very long regular expression, hence the limits. | `setFast`, `fastFindIn`, `chainSpan`, `testPattern`, `marks` in `js/src/search/core.ts` | A mistake in the translation changes answers in JavaScript only (`tests/fast-paths.mjs` checks them against the reference). Values over 1 000 characters with optional parts and a wildcard, or with two wildcards and optional parts, are still matched by the reference matcher, several times slower. |
 | 🟡 | **Direct matches rank by a factor, not first.** A loose match is the similarity × 0.9 (the loose weight), so a loose match on a short value can still outrank a direct match on a long one. | `similarityOf`, spec section 8 | Set the loose weight lower (or 0) where direct matches must always come first. |
 | 🟡 | **A mark-only term ranks 0, not "no match".** A row a `~` term did not find scores 0 in column 0, which a match in a column of weight 0 also gives; and since a part of only `~` terms keeps every row, `dhl \| ~ups` keeps every row too ("either"). | `scoreTerm`, spec sections 3 and 8 | Tell "found" from "not found" by similarity > 0 only where no column has weight 0. |
+| 🟡 | **A blank query ranks nothing, but filters to everything.** `score`, `rank` and `rankItems` give no rows for an empty search box, while `matches` and `searchItems` keep every row. Kept from 1.x. | `score`, spec section 8 | A ranked list view goes empty when the search is cleared, unless it shows its rows unranked for a blank query (the READMEs say so). |
 | 🟡 | **Accented letters in a query are optional.** `malmö` also finds `malm`, and a lone `ö` matches every value (ranked lowest). Kept from 1.x so existing searches find what they found. | `accents` in `spec/tables.json` | Surprising for a query that is only accented letters. |
 | 🟡 | **Alphabetical order is a small collation, not the Unicode one.** a–z, then å ä ö, other letters by code point; `ß` is not `ss` (1.x sorted it as `ss` through `Intl.Collator`, so `t >= ß…` can differ from 1.x); symbols outside ASCII by code point. | spec section 7 | Text comparisons (`name < c`) and `compareText` differ from a browser's `Intl.Collator` outside Swedish and English text. |
 | 🟡 | **Only combining marks U+0300–U+036F compose**, and only where a single composed code point exists. | `compose` table | Other decomposed text (Hangul jamo, marks of other scripts) is matched as it is stored. |

@@ -63,9 +63,8 @@ const columns = [{ key: "name", name: "Namn" }, { key: "created", name: "Skapad"
 const matches = createMatcher("dhl & created < 2026-12-05", columns);
 rows.filter((row) => matches([row.name, row.created]));          // values in the columns' order
 
-searchItemsWithScoring(items, "dhl", columns)                     // with the matched column and a similarity
-  .sort((a, b) => b.similarity - a.similarity);
-searchItemsWithScoring(items, "dhl", columns, { looseWeight: 1 }); // rank accent and spacing matches as direct ones
+rankItems(items, "dhl", columns);                                 // best first, with the matched column and a similarity
+rankItems(items, "dhl", columns, { looseWeight: 1 });             // rank accent and spacing matches as direct ones
 
 findMarks(text, matchHighlight("dhl*oslo", columns, "name"));     // [{ start, end, wildcard }] to mark in a column's text
 ```
@@ -78,7 +77,8 @@ similarity or the last byte of a mark, fails.
 
 ```
 npm install
-node tests/run-all.mjs               every version (needs php, cmake and a C/C++ compiler, cargo, go)
+node tests/run-all.mjs               every version (needs php, cmake and a C/C++ compiler, cargo, go; on Windows,
+                                     Visual Studio's own CMake is used, so no developer prompt is needed)
 node tests/run-all.mjs --available   only the versions whose toolchain is installed
 node tests/every-letter.mjs           every version against the reference on 1.7 million accent and case variants
 node tests/fast-paths.mjs            JavaScript's RegExp fast paths against its own reference matcher

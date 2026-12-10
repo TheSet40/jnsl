@@ -4,12 +4,12 @@ The reference implementation of the [search](../spec/search.md): TypeScript with
 The npm package is the repository root.
 
 ```
-npm install https://github.com/TheSet40/jnsl/releases/download/v3.2.0/jnsl-3.2.0.tgz
-npm install github:TheSet40/jnsl#v3.2.0     (a git dependency, built on install)
+npm install https://github.com/TheSet40/jnsl/releases/download/v3.3.0/jnsl-3.3.0.tgz
+npm install github:TheSet40/jnsl#v3.3.0     (a git dependency, built on install)
 ```
 
 ```ts
-import { createMatcher, searchItems, searchItemsWithScoring, matchHighlight, literalHighlight, findMarks, splitQuery, compareText } from "jnsl/search";
+import { createMatcher, searchItems, rankItems, searchItemsWithScoring, matchHighlight, literalHighlight, findMarks, splitQuery, compareText } from "jnsl/search";
 ```
 
 ## Filtering rows
@@ -31,13 +31,15 @@ A `namedOnly` column (a hidden one, say) is searched only by a term that names i
 ## Ranking
 
 ```ts
-searchItemsWithScoring(options, "delta", [{ key: "code" }, { key: "label", weight: 0.5 }])
-  .sort((a, b) => b.similarity - a.similarity)
+rankItems(options, "delta", [{ key: "code" }, { key: "label", weight: 0.5 }])   // best first, ties in the items' order
   .map(({ item, matchedColumn, similarity }) => item);
 ```
 
 The similarity is 1 for a value that is the search text, less the less of the value matched and the further in it
-the match is; a column's `weight` scales it. A blank query ranks nothing.
+the match is; a column's `weight` scales it. `searchItemsWithScoring` gives the same results in the items' order.
+
+A blank query ranks nothing, while it filters to every item: a list that ranks should show its items unranked while
+the search box is empty (`splitQuery(query).length === 0`).
 
 ## Marking matches
 
@@ -66,16 +68,16 @@ prio:8 & ~oslo    the prio 8 rows, oslo marked in them
 ~~dhl & oslo      every row, dhl and oslo marked
 ```
 
-A term that only marks and finds nothing ranks 0, so `searchItemsWithScoring(…).sort((a, b) => b.similarity -
-a.similarity)` puts the rows it found first. Marks are made from the query, not from a row: a row the `~` term did not
-find has nothing of it to mark. `\~` is the character.
+A term that only marks and finds nothing ranks 0, so `rankItems(…)` puts the rows it found first. Marks are made
+from the query, not from a row: a row the `~` term did not find has nothing of it to mark. `\~` is the character.
 
 ## More
 
 - `splitQuery("a | b")` gives `["a", "b"]`.
 - `compareText(a, b)` is the alphabetical order comparisons use: numbers by value, å ä ö after z. Use it to sort.
 - `compile(query, columns)` gives the compiled query for `matches(query, values)`, `score(query, values)` and
-  `highlight(query, columnKey)`; the functions above are built on these. `compileLiteral(query, type, columns)` searches
+  `highlight(query, columnKey)`; `rank(query, rows)` gives the rows that match as `{ row, column, similarity }`, best
+  first. The functions above are built on these. `compileLiteral(query, type, columns)` searches
   the query as plain text by a search type (`SearchType.contains`, `equals`, `notEquals`, `startsWith`, `endsWith`).
 
 ## Development

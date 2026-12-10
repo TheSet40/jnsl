@@ -442,6 +442,22 @@ static void test_marks(void) {
   CHECK(literal_marks(TEXT("a*b"), TEXT("xa*b a b"), marks, 4) == 1 && is_mark(marks[0], 1, 4, false));
 }
 
+/* jnsl_search_rank: the best first, rows of equal similarity in their order, rows that do not match left out. */
+static void test_rank(void) {
+  const jnsl_search_column columns[] = { column(TEXT("name"), NO_TEXT, false, 1.0) };
+  const jnsl_search_value rows[] = { present(TEXT("Oslo terminal")), present(TEXT("Oslo")), present(TEXT("Bergen")), present(TEXT("Oslo")) };
+  jnsl_search_ranked ranked[4];
+  jnsl_search_query *oslo = compile(TEXT("oslo"), columns, 1);
+  CHECK(jnsl_search_rank(oslo, rows, 4, 1, ranked) == 3);
+  CHECK(ranked[0].row == 1 && ranked[1].row == 3 && ranked[2].row == 0);
+  CHECK(ranked[0].column == 0 && ranked[0].similarity == 1.0 && ranked[2].similarity < 1.0);
+  CHECK(jnsl_search_rank(oslo, NULL, 0, 1, ranked) == 0);
+  jnsl_search_query_free(oslo);
+  jnsl_search_query *blank = compile(TEXT(""), columns, 1);
+  CHECK(jnsl_search_rank(blank, rows, 4, 1, ranked) == 0);
+  jnsl_search_query_free(blank);
+}
+
 static void test_ranking(void) {
   const jnsl_search_column columns[] = {
     column(TEXT("name"), TEXT("Namn"), false, 1.0),
@@ -657,6 +673,7 @@ int main(void) {
   test_invalid_utf8();
   test_marks();
   test_ranking();
+  test_rank();
   test_direct_matches();
   test_empty_queries_and_columns();
   test_long_queries();

@@ -8,7 +8,7 @@ as every other language of the library ([spec/search.md](../spec/search.md)). No
 ```rust
 use std::cmp::Ordering;
 
-use jnsl::search::{compare_text, split_query, Column, Highlight, Options, Query, SearchType};
+use jnsl::search::{compare_text, split_query, Column, Highlight, Options, Query, Ranked, SearchType};
 
 // The columns describe a row's values, in order.
 let columns = [
@@ -31,6 +31,10 @@ assert!(Query::compile("note:fragile", &columns).matches(&rows[1]));
 let score = Query::compile("oslo", &columns).score(&rows[0]).unwrap();
 assert_eq!(score.column, 0);
 assert!(score.similarity > 0.8 && score.similarity < 0.9);
+
+// Rank a list: the rows that match, best first, rows of equal similarity in their order. A blank query ranks nothing.
+let ranked: Vec<Ranked> = Query::compile("prio:8", &columns).rank(&rows);
+assert_eq!(ranked.iter().map(|ranked| ranked.row).collect::<Vec<_>>(), [0, 1]);
 
 // A match of exactly what was written (whatever the case) ranks in full; one found through an optional accent or
 // optional spacing is multiplied by the loose weight: 0.9 unless the options say otherwise.

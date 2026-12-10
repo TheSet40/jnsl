@@ -52,6 +52,10 @@
  */
 
 /**
+ * @typedef {Score & { row: number }} Ranked A row's score, with the index of the row in the rows given.
+ */
+
+/**
  * @typedef {object} Mark
  * @property {number} start In the string's own positions (UTF-16).
  * @property {number} end
@@ -538,6 +542,26 @@ export function score(query, values) {
 }
 
 /**
+ * The rows that match, best first: by similarity, highest first, rows of equal similarity in their given order. Each
+ * comes with its index and its score, as score() gives it; a blank query ranks nothing.
+ * @param {Query} query
+ * @param {readonly (readonly (string | null | undefined)[])[]} rows
+ * @returns {Ranked[]}
+ */
+export function rank(query, rows) {
+  /** @type {Ranked[]} */
+  const ranked = [];
+  for (let row = 0; row < rows.length; row++) {
+    const scored = score(query, rows[row]);
+    if (scored !== null) {
+      ranked.push({ row, column: scored.column, similarity: scored.similarity });
+    }
+  }
+  ranked.sort((a, b) => b.similarity - a.similarity || a.row - b.row);
+  return ranked;
+}
+
+/**
  * What the query marks in a text, or in the text of the column with this key; null when there is nothing to mark.
  * Excluded terms mark nothing; a term over every column needs two characters of text, a column term one.
  * @param {Query} query
@@ -695,6 +719,20 @@ export function searchItemsWithScoring(items, query, columns, options) {
   } finally {
     compiled.free();
   }
+}
+
+/**
+ * As searchItemsWithScoring, best first: by similarity, highest first, items of equal similarity in their given order.
+ * A blank query ranks nothing, so a list that shows every item while the search is empty should not rank then.
+ * @template {Record<string, unknown>} T
+ * @param {readonly T[]} items
+ * @param {string} query
+ * @param {readonly SearchColumnConfig<T>[]} columns
+ * @param {Options} [options]
+ * @returns {ScoredSearchResult<T>[]}
+ */
+export function rankItems(items, query, columns, options) {
+  return searchItemsWithScoring(items, query, columns, options).sort((a, b) => b.similarity - a.similarity);
 }
 
 /**

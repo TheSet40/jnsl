@@ -125,6 +125,54 @@ final class Query
     }
 
     /**
+     * The rows that match, best first: by similarity, highest first, rows of equal similarity in their given order.
+     * Keyed by the row's key in `rows`, each with its score as score() gives it; a blank query ranks nothing.
+     *
+     * @param array<array-key, array<int, string|null>> $rows Each row's values in column order, as a list.
+     * @return array<array-key, Score>
+     */
+    public function rank(array $rows): array
+    {
+        $ranked = [];
+        foreach ($rows as $key => $values) {
+            $scored = Core::score($this, $values);
+            if ($scored !== null) {
+                $ranked[$key] = $scored;
+            }
+        }
+        return self::bestFirst($ranked);
+    }
+
+    /**
+     * As rank(), for values of any type (see Search::toText()).
+     *
+     * @param array<array-key, array<int, mixed>> $rows
+     * @return array<array-key, Score>
+     */
+    public function rankValues(array $rows): array
+    {
+        $ranked = [];
+        foreach ($rows as $key => $values) {
+            $scored = Core::score($this, Search::toTexts($values));
+            if ($scored !== null) {
+                $ranked[$key] = $scored;
+            }
+        }
+        return self::bestFirst($ranked);
+    }
+
+    /**
+     * @param array<array-key, Score> $ranked
+     * @return array<array-key, Score>
+     */
+    private static function bestFirst(array $ranked): array
+    {
+        // Sorting is stable, so rows of equal similarity keep their order.
+        uasort($ranked, static fn (Score $a, Score $b): int => $b->similarity <=> $a->similarity);
+        return $ranked;
+    }
+
+    /**
      * What the query marks in a text, or in the text of the column with this key; null when there is nothing to mark.
      * Excluded terms mark nothing; a term over every column needs two characters of text, a column term one.
      */

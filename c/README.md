@@ -70,6 +70,7 @@ written: "Oslo"
 | `jnsl_search_compile_with_options(…, options)`, `jnsl_search_compile_literal_with_options(…, type, options)` | the same with `jnsl_search_options` (the loose weight); `NULL` options are the defaults |
 | `jnsl_search_matches(query, values, value_count)` | whether a row matches |
 | `jnsl_search_score(query, values, value_count, &column, &similarity)` | the row's matched column and similarity; false when it does not match |
+| `jnsl_search_rank(query, values, row_count, value_count, ranked)` | the rows that match, best first, into `ranked` (room for `row_count`): `row`, `column`, `similarity`; returns how many. `values` holds the rows one after another; a blank query ranks nothing |
 | `jnsl_search_highlight(query, column_key, key_length)` | what the query marks, in any text (a `NULL` key) or in a column's; `NULL` when nothing |
 | `jnsl_search_literal_highlight(query, length)` | what a plain text search marks; `NULL` when nothing |
 | `jnsl_search_marks(highlight, text, length, marks, capacity)` | the marked pieces: `start`, `end` (byte offsets), `wildcard` |

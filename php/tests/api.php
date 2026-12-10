@@ -201,6 +201,14 @@ $exclusion = Query::compile("a*!" . $long);
 check($exclusion->matches(["a" . substr($long, 1)]) && !$exclusion->matches(["a" . $long]), "an exclusion of 100 000 characters");
 check(microtime(true) - $started < 10, "long queries are searched quickly");
 
+// Ranking a list.
+$cities = Query::compile("oslo", [["key" => "name"]]);
+$ranked = $cities->rank(["a" => ["Oslo terminal"], "b" => ["Oslo"], "c" => ["Bergen"], "d" => ["Oslo"]]);
+check(array_keys($ranked) === ["b", "d", "a"], "rank puts the best first, ties in the rows' order, and keeps the rows' keys");
+check($ranked["b"]->column === 0 && $ranked["b"]->similarity === 1.0 && $ranked["a"]->similarity < 1.0, "rank gives each row's score");
+check(array_keys($cities->rankValues([[8], ["Oslo"], [null]])) === [1], "rankValues takes values of any type");
+check(Query::compile("", [["key" => "name"]])->rank([["Oslo"]]) === [], "a blank query ranks nothing");
+
 // The query's parts and alphabetical order.
 check(Search::splitQuery(" a | b || ö ") === ["a", "b", "ö"] && Search::splitQuery(" | ") === [] && Search::splitQuery("") === [], "the parts, trimmed, without empty ones");
 check(Search::splitQuery("\u{a0}x\xFF | a&b\u{2003}") === ["x\xFF", "a&b"], "the parts keep their bytes; any whitespace is trimmed");

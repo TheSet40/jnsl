@@ -2770,6 +2770,32 @@ bool jnsl_search_score(const jnsl_search_query *query, const jnsl_search_value *
   return true;
 }
 
+/* Best first: the higher similarity, then the earlier row, so that the order is the one a stable sort gives. */
+static int compare_ranked(const void *a, const void *b) {
+  const jnsl_search_ranked *left = a;
+  const jnsl_search_ranked *right = b;
+  if (left->similarity != right->similarity) {
+    return left->similarity > right->similarity ? -1 : 1;
+  }
+  return left->row < right->row ? -1 : (left->row > right->row ? 1 : 0);
+}
+
+size_t jnsl_search_rank(const jnsl_search_query *query, const jnsl_search_value *values, size_t row_count, size_t value_count, jnsl_search_ranked *ranked) {
+  size_t count = 0;
+  for (size_t row = 0; row < row_count; row++) {
+    const jnsl_search_value *row_values = value_count == 0 ? NULL : values + row * value_count;
+    jnsl_search_ranked *found = &ranked[count];
+    if (jnsl_search_score(query, row_values, value_count, &found->column, &found->similarity)) {
+      found->row = row;
+      count++;
+    }
+  }
+  if (count > 1) {
+    qsort(ranked, count, sizeof *ranked, compare_ranked);
+  }
+  return count;
+}
+
 /* --------------------------------------------------------------------------------------------------------------------
  * Marks: what a search matched in a text. */
 

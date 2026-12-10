@@ -148,6 +148,21 @@ bool jnsl_search_matches(const jnsl_search_query *query, const jnsl_search_value
  */
 bool jnsl_search_score(const jnsl_search_query *query, const jnsl_search_value *values, size_t value_count, size_t *column, double *similarity);
 
+/* A row's match in jnsl_search_rank: its index, the column that matched and the similarity, as jnsl_search_score gives them. */
+typedef struct jnsl_search_ranked {
+  size_t row;
+  size_t column;
+  double similarity;
+} jnsl_search_ranked;
+
+/*
+ * The rows that match, best first: by similarity, highest first, rows of equal similarity in their given order.
+ * `values` holds `row_count` rows of `value_count` values each, one row after another (a row with fewer values has
+ * missing ones, NULL texts, for the rest). `ranked` has room for `row_count`; returns how many rows matched, the
+ * first entries of `ranked`. `values` may be NULL when `row_count` or `value_count` is 0.
+ */
+size_t jnsl_search_rank(const jnsl_search_query *query, const jnsl_search_value *values, size_t row_count, size_t value_count, jnsl_search_ranked *ranked);
+
 /*
  * What the query marks in a text, or in the text of the first column with exactly this key (`column_key` NULL:
  * no column). NULL when there is nothing to mark. Excluded terms mark nothing; a term over every column needs

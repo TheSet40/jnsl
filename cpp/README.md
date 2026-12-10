@@ -63,6 +63,7 @@ Everything is in the namespace `jnsl::search`:
 | `Query::literal(query, type, columns = {}, options = {})` | a query as plain text: `SearchType::contains`, `equals`, `notEquals`, `startsWith`, `endsWith` |
 | `query.matches(values)` | whether a row matches |
 | `query.score(values)` | the row's `Score` (`column`, `similarity`), or `std::nullopt` when it does not match |
+| `query.rank(rows)` | the rows that match, best first, as `std::vector<Ranked>` (`row`, `column`, `similarity`); a blank query ranks nothing |
 | `query.highlight(columnKey = std::nullopt)` | the `Highlight`: what the query marks, in any text or in a column's |
 | `literalHighlight(query)` | what a plain text search marks |
 | `highlight.marks(text)` | the marked pieces as `std::vector<Mark>`: `start`, `end` (byte offsets), `wildcard` |

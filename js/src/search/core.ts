@@ -2578,6 +2578,27 @@ export function scoreRow(query: Query, row: Row): Score | null {
   return best;
 }
 
+export interface Ranked extends Score {
+  /** The index of the row in the rows given. */
+  row: number;
+}
+
+/**
+ * The rows that match, best first: by similarity, highest first, rows of equal similarity in their given order. Each
+ * comes with its index and its score, as score() gives it; a blank query ranks nothing.
+ */
+export function rank(query: Query, rows: readonly (readonly (string | null | undefined)[])[]): Ranked[] {
+  const ranked: Ranked[] = [];
+  for (let row = 0; row < rows.length; row++) {
+    const scored = score(query, rows[row]);
+    if (scored !== null) {
+      ranked.push({ row, column: scored.column, similarity: scored.similarity });
+    }
+  }
+  ranked.sort((a, b) => b.similarity - a.similarity || a.row - b.row);
+  return ranked;
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Marks: what a search matched in a text.
 

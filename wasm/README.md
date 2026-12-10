@@ -30,13 +30,13 @@ The wrapper instantiates the module with top-level await, so it is ready when th
 In Node (22.3 or later), which reads the module from its file:
 
 ```js
-import { createMatcher, searchItemsWithScoring, matchHighlight, findMarks } from "./wasm/js/index.mjs";
+import { createMatcher, rankItems, matchHighlight, findMarks } from "./wasm/js/index.mjs";
 
 const columns = [{ key: "name", name: "Namn" }, { key: "prio", name: "Prioritet" }];
 const matches = createMatcher("dhl & prio:8", columns);       // a predicate over a row's values, in the columns' order
 rows.filter((row) => matches([row.name, row.prio]));
-searchItemsWithScoring(items, "dhl", columns);                // with the matched column and a similarity
-searchItemsWithScoring(items, "dhl", columns, { looseWeight: 1 }); // a match through an optional accent ranks in full
+rankItems(items, "dhl", columns);                             // best first, with the matched column and a similarity
+rankItems(items, "dhl", columns, { looseWeight: 1 });         // a match through an optional accent ranks in full
 findMarks(text, matchHighlight("dhl*oslo", columns, "name")); // what to mark in a column's text: string indexes
 ```
 
