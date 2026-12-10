@@ -4,7 +4,8 @@ The reference implementation of the [search](../spec/search.md): TypeScript with
 The npm package is the repository root.
 
 ```
-npm install github:TheSet40/jnsl#v3.0.0
+npm install https://github.com/TheSet40/jnsl/releases/download/v3.1.0/jnsl-3.1.0.tgz
+npm install github:TheSet40/jnsl#v3.1.0     (a git dependency, built on install)
 ```
 
 ```ts

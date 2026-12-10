@@ -2,6 +2,19 @@
 
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## 3.1.0 (2026-12-10)
+
+Faster in JavaScript and a smaller JavaScript bundle, with the same answers (`docs/performance.md`).
+
+### Changed
+
+- **JavaScript matches most patterns with a `RegExp`** translated from them, where V8's backtracking stays bounded
+  and a value's units are its UTF-16 code units. On long values, as in Logex's lists, ranking is about 10× faster than
+  in 3.0.0 and faster than 1.3's regular expressions; filtering is about 13× faster. Other patterns and values go
+  through the reference matcher as before.
+- **The JavaScript tables are stored compactly** (differences in base 36) and decoded when the module loads:
+  `tables.js` is 5 KB gzipped instead of 19 KB.
+
 ## 3.0.0 (2026-12-09)
 
 The user decides in the query whether a search filters or only marks.

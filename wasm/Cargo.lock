@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "jnsl"
-version = "3.0.0"
+version = "3.1.0"
 
 [[package]]
 name = "jnsl-wasm"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "jnsl",
 ]
