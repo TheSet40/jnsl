@@ -161,9 +161,28 @@ function wrap(numbers, indent, perLine = 20) {
   return lines.join("\n");
 }
 
+// How many numbers make one entry of a list: JavaScript stores each number as the difference from the one an entry before.
+const strides = { FOLD: 2, COMPOSE: 3, STRIP: 2, COLLATION: 2 };
+
+/** The numbers as JavaScript stores them, to keep the bundle small: differences within each column, in base 36. */
+function differences(numbers, stride) {
+  return numbers.map((number, index) => (number - (index >= stride ? numbers[index - stride] : 0)).toString(36)).join(",");
+}
+
+const javaScriptDecoder = `/** A table as it is stored here: each number the difference from the one \`stride\` places before it, in base 36. */
+function table(stored: string, stride: number): readonly number[] {
+  const numbers = stored.split(",");
+  const decoded: number[] = [];
+  for (let index = 0; index < numbers.length; index++) {
+    decoded.push((index >= stride ? decoded[index - stride] : 0) + parseInt(numbers[index], 36));
+  }
+  return decoded;
+}
+`;
+
 const outputs = {
-  "js/src/search/tables.ts": () => `// ${header}\n\n` + lists.map(([name, comment, numbers]) =>
-    `/** ${comment} */\nexport const ${name}: readonly number[] = [\n${wrap(numbers, "  ")}\n];\n`).join("\n") +
+  "js/src/search/tables.ts": () => `// ${header}\n\n${javaScriptDecoder}\n` + lists.map(([name, comment, numbers]) =>
+    `/** ${comment} */\nexport const ${name} = table("${differences(numbers, strides[name] ?? 1)}", ${strides[name] ?? 1});\n`).join("\n") +
     `\n/** What lists show for a missing value. */\nexport const EMPTY_TEXT = ${tables.emptyText};\n`,
 
   "php/src/Search/Tables.php": () => `<?php\n\n// ${header}\n\nnamespace Jnsl\\Search;\n\nfinal class Tables\n{\n` + lists.map(([name, comment, numbers]) =>

@@ -89,14 +89,50 @@ its own 2.1.0 build, workload 3 is 12 % faster and workload 4 5 %.
 None of this changes an answer: the shared suite, `tests/every-letter.mjs` (every version on 1.7 million accent and
 case variants) and the bench's own answer check hold every version to the reference.
 
+## JavaScript and RegExp (unreleased)
+
+On data like Logex's (a short title and a long joined text of about 350 characters, Swedish words, in the rows), 3.0's
+JavaScript search was 8–20× slower than 1.3's regular expressions. A third of the time was decoding every value into
+arrays of units, for every query; the rest was trying each start in a value V8's regular expressions read where it is,
+stopping at the first match. A faster `decode` (reused typed arrays, a flat fold table) gained only 5–10 %.
+
+The search's order of alternatives and of backtracking is a JavaScript regular expression's, so the JavaScript version
+now translates a pattern into an equivalent `RegExp` (case through classes built from the FOLD table, not the `i`
+flag) and uses it where V8's backtracking stays bounded and a value's units are its UTF-16 code units: patterns
+without an exclusion and with fewer than 6 optional parts, with at most one wildcard (on values up to 1 000
+characters). Everything else goes through the reference matcher, unchanged. The other versions do not need it.
+
+Logex-like rows, 5 000 of them, 14 queries, in one process (`searchItemsWithScoring` and a matcher per query), best
+of 7, on the same laptop on 2026-12-10:
+
+| | 3.0.0 | now | regex 1.3 |
+|---|---:|---:|---:|
+| ranked, every query | 252 ms | 26 ms | 29 ms |
+| filtered, every query | 197 ms | 15 ms | 9 ms |
+| `bring*export` (one wildcard), ranked | 32 ms | 3 ms | 1 ms |
+
+The bench, in milliseconds beyond the baseline (best of 5–7; the baseline itself varied between 130 and 160 ms):
+
+| Workload | 3.0.0 | now | regex 1.3 |
+|---|---:|---:|---:|
+| 1-filter-words | 220 | 123 | 106 |
+| 2-filter-syntax | 304 | 153 | 122 |
+| 3-filter-compare | 76 | 78 | – |
+| 4-rank | 343 | 206 | 1 110 |
+| 5-mark | 0 | 0 | 0 |
+| 6-wildcards-on-long-values | 0 | 0 | > 120 s |
+
+Compiling a query builds no `RegExp`: a pattern's is made the first time a value needs it, so marking (which compiles
+a query per value in the bench) costs what it did. The worst case of one wildcard, `a*b` in `b` and 999 `a`, costs
+0.14 ms a value through the `RegExp`, where the reference matcher with its memory of failures takes 3 ms.
+
 ## Where it is still slow
 
 - **PHP** is 5–10× slower than the compiled versions: about 1 µs per row and query is calls, before any work, and
   decoding a value that passes the shortcuts costs several more.
-- **JavaScript** is behind 1.3's regular expressions on plain filters (250–400 ms against 100–150 ms for 20 queries
-  over 20 000 rows). Most of what is left is `toLowerCase` of each value; a case-insensitive `RegExp` prefilter would
-  halve that, but the reference uses no regular expressions. A packed `decode`, an ASCII loop instead of
-  `toLowerCase` and a check on the row's values joined were all slower in V8.
+- **JavaScript** filters of short values are still 15–25 % behind 1.3 (see "JavaScript and RegExp" below): what is
+  left is the cost of each value, not of matching it. Patterns with an exclusion, two or more wildcards or many
+  optional parts still go through the reference matcher, as do values with combining marks or surrogates.
 - **Workload 2 in C, Rust and Go** is 2–5 % slower than in 2.1.0: a value with the strict text but not an accent-free
   run (`oslo` and a value with an `l`) costs a scan and an ASCII check where deciding it by matching was about as
   cheap, and the larger pattern costs a little everywhere. Skipping the check for short values was slower still.

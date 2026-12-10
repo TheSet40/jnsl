@@ -243,6 +243,12 @@ interface Pattern {
   plainRuns: number[];
   /** Whether a search remembers where it failed: worth it when the pattern has a wildcard. */
   remembers: boolean;
+  /** JavaScript only: the longest value the pattern's RegExps are used for; 0 for none (setFast). */
+  fastLongest: number;
+  /** JavaScript only: the elements as a RegExp, made on first use (fastOf); null before. */
+  fast: RegExp | null;
+  /** JavaScript only: the strict elements as a RegExp, made with `fast`. */
+  fastStrict: RegExp | null;
 }
 
 /** A term matches when any of its patterns matches one of its columns, or, `negated`, when none does. */
@@ -705,6 +711,172 @@ function setPlain(pattern: Pattern): void {
   runs.sort((a, b) => b.text.length - a.text.length);
   pattern.plain = runs.map((run) => run.text);
   pattern.plainRuns = runs.flatMap((run) => [run.start, run.end]);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// JavaScript only, not ported: a pattern as a RegExp. The other languages do not need it; here V8's compiled regular
+// expressions match a string where it is, without decoding it, and stop at the first match, many times faster.
+//
+// The search's order of alternatives and of backtracking is a JavaScript regular expression's, so the translation is
+// exact: a written character is its alternatives in order, `(?:a|b|)`; a folded unit is the class of every UTF-16
+// code unit that folds to it (the FOLD table, not the `i` flag); optional spacing is greedy whitespace.
+//
+// V8 does not remember where it failed, so a RegExp is used only where its backtracking stays bounded, and only on
+// values whose units are their UTF-16 code units (no surrogate, no combining mark: fastFits):
+// - a pattern without a wildcard or an exclusion and with fewer than MOST_VARYING varying elements, on any value;
+// - one with a single wildcard, on values up to MOST_FAST_WILDCARD_LENGTH: each start may scan the rest of the value,
+//   so a value costs at most its length squared. Two wildcards could cost the length cubed.
+
+let foldClasses: Map<number, number[]> | null = null;
+
+/** The source matching one UTF-16 code unit whose fold is `unit` (ANY_WHITESPACE: whitespace). */
+function unitSource(unit: number): string {
+  if (foldClasses === null) {
+    foldClasses = new Map();
+    for (let index = 0; index < FOLD.length; index += 2) {
+      if (FOLD[index] < 0x10000) {
+        const members = foldClasses.get(FOLD[index + 1]) ?? [];
+        members.push(FOLD[index]);
+        foldClasses.set(FOLD[index + 1], members);
+      }
+    }
+  }
+  const members: number[] = [];
+  if (unit === ANY_WHITESPACE) {
+    for (let index = 0; index < WHITESPACE.length; index++) {
+      if (WHITESPACE[index] < 0x10000) {
+        members.push(WHITESPACE[index]);
+      }
+    }
+  } else {
+    // A unit that folds to another is not found by itself; one outside the code units is not found at all.
+    if (unit < 0x10000 && fold(unit) === unit) {
+      members.push(unit);
+    }
+    const others = foldClasses.get(unit);
+    if (others !== undefined) {
+      for (let index = 0; index < others.length; index++) {
+        members.push(others[index]);
+      }
+    }
+  }
+  let source = "";
+  for (let index = 0; index < members.length; index++) {
+    source += "\\u" + members[index].toString(16).padStart(4, "0");
+  }
+  return members.length === 1 ? source : "[" + source + "]";
+}
+
+/** The most elements a RegExp is made of: V8 compiles a regular expression recursively, and a long query overflows it. */
+const MOST_FAST_ELEMENTS = 64;
+
+/** The elements as a global RegExp. They have no exclusion (setFast). */
+function fastRegExpOf(elements: Element[]): RegExp {
+  let source = "";
+  for (let index = 0; index < elements.length; index++) {
+    const current = elements[index];
+    if (current.kind === KIND_CHAR) {
+      const alternatives: string[] = [];
+      for (let alternative = 0; alternative < current.alternatives.length; alternative++) {
+        let items = "";
+        for (let item = 0; item < current.alternatives[alternative].length; item++) {
+          items += unitSource(current.alternatives[alternative][item]);
+        }
+        alternatives.push(items);
+      }
+      source += alternatives.length === 1 && current.alternatives[0].length === 1 ? alternatives[0] : "(?:" + alternatives.join("|") + ")";
+    } else if (current.kind === KIND_SPACES) {
+      source += unitSource(ANY_WHITESPACE) + "*";
+    } else if (current.kind === KIND_LAZY) {
+      source += "[^]*?";
+    } else if (current.kind === KIND_GREEDY) {
+      source += "[^]*";
+    } else if (current.kind === KIND_START) {
+      source += "^";
+    } else {
+      source += "$";
+    }
+  }
+  return new RegExp(source, "g");
+}
+
+/** The longest value a pattern with a wildcard is searched by its RegExp: at most about a million steps. */
+const MOST_FAST_WILDCARD_LENGTH = 1000;
+
+/** Pattern.fastLongest: which values, if any, the pattern's RegExps search. */
+function setFast(pattern: Pattern): void {
+  if (pattern.elements.length > MOST_FAST_ELEMENTS || pattern.strict.length > MOST_FAST_ELEMENTS) {
+    return;
+  }
+  let wildcards = 0;
+  let varying = 0;
+  for (let index = 0; index < pattern.elements.length; index++) {
+    const current = pattern.elements[index];
+    if (current.kind === KIND_NOT_AFTER) {
+      return;
+    }
+    if (current.kind === KIND_LAZY || current.kind === KIND_GREEDY) {
+      wildcards++;
+    } else if (current.kind === KIND_SPACES || (current.kind === KIND_CHAR && current.alternatives.some((alternative) => alternative.length !== current.alternatives[0].length))) {
+      varying++;
+    }
+  }
+  if (wildcards <= 1 && varying < MOST_VARYING) {
+    pattern.fastLongest = wildcards === 0 ? Infinity : MOST_FAST_WILDCARD_LENGTH;
+  }
+}
+
+/** The pattern's RegExp (and its strict one), made on first use: compiling a query stays cheap. */
+function fastOf(pattern: Pattern): RegExp {
+  if (pattern.fast === null) {
+    pattern.fast = fastRegExpOf(pattern.elements);
+    pattern.fastStrict = fastRegExpOf(pattern.strict);
+  }
+  return pattern.fast;
+}
+
+/** The pattern's strict RegExp, made with fastOf's. */
+function fastStrictOf(pattern: Pattern): RegExp {
+  fastOf(pattern);
+  return pattern.fastStrict!;
+}
+
+/** Whether the pattern's RegExps search the row's value at `index` (not null). */
+function fastSearches(pattern: Pattern, row: Row, index: number, value: string): boolean {
+  return pattern.fastLongest > 0 && value.length <= pattern.fastLongest && fastFits(row, index, value);
+}
+
+/** A surrogate or a combining mark: where a string's units are not its code units. */
+const NOT_CODE_UNITS = /[\u0300-\u036f\ud800-\udfff]/;
+
+/** Whether the row's value at `index` (not null) is matched by the RegExps: its units are its UTF-16 code units. */
+function fastFits(row: Row, index: number, value: string): boolean {
+  let fits = row.fits[index];
+  if (fits === undefined) {
+    fits = !NOT_CODE_UNITS.test(value);
+    row.fits[index] = fits;
+  }
+  return fits;
+}
+
+/** The first match of the RegExp at or after `from`, as its start and end; null without one. */
+function fastFind(expression: RegExp, value: string, from: number): [number, number] | null {
+  expression.lastIndex = from;
+  const found = expression.exec(value);
+  return found === null ? null : [found.index, found.index + found[0].length];
+}
+
+/** Whether the value, folded, is the units. */
+function foldsTo(value: string, units: number[]): boolean {
+  if (value.length !== units.length) {
+    return false;
+  }
+  for (let index = 0; index < value.length; index++) {
+    if (fold(value.charCodeAt(index)) !== units[index]) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1262,7 +1434,7 @@ function emptyPiece(): Element[] {
 }
 
 function newPattern(searchType: SearchType, columns: number[] | null): Pattern {
-  return { elements: [], wildcards: [], text: [], searchType, columns, comparison: null, inverted: false, strict: [], required: "", plain: [], plainRuns: [], remembers: false };
+  return { elements: [], wildcards: [], text: [], searchType, columns, comparison: null, inverted: false, strict: [], required: "", plain: [], plainRuns: [], remembers: false, fastLongest: 0, fast: null, fastStrict: null };
 }
 
 /** A term's text (code points and markers) as a pattern in `columns`. */
@@ -1330,6 +1502,7 @@ function buildPattern(text: number[], startsWith: boolean, endsWith: boolean, co
   pattern.required = requiredText(pattern.elements);
   setPlain(pattern);
   pattern.remembers = remembersFailures(pattern.elements);
+  setFast(pattern);
   return pattern;
 }
 
@@ -1687,6 +1860,7 @@ export function compileLiteral(query: string, searchType: LiteralSearchType, col
       setPlain(pattern);
     }
     pattern.remembers = remembersFailures(pattern.elements);
+    setFast(pattern);
     parts.push([{ patterns: [pattern], negated: false, markOnly: false }]);
   }
   return { parts, columns: parseColumns(columns), columnKeys: columnKeys(columns), blank: ranges.length === 0, looseWeight: options?.looseWeight ?? LOOSE_WEIGHT };
@@ -1711,10 +1885,12 @@ interface Row {
   values: readonly (string | null | undefined)[];
   texts: (Text | null | undefined)[];
   lowers: (string | undefined)[];
+  /** fastFits of each value. */
+  fits: (boolean | undefined)[];
 }
 
 function newRow(values: readonly (string | null | undefined)[]): Row {
-  return { values, texts: [], lowers: [] };
+  return { values, texts: [], lowers: [], fits: [] };
 }
 
 function lowerAt(row: Row, index: number, value: string): string {
@@ -1766,9 +1942,17 @@ function testPattern(pattern: Pattern, row: Row, column: number): boolean {
   if (value === null || value === undefined) {
     return false;
   }
-  const required = requiredIn(value, lowerAt(row, column, value), pattern);
+  // A RegExp without a wildcard is faster than the check of the text a match needs; one with a wildcard is not, when
+  // the text is missing from a long value.
+  const fast = fastSearches(pattern, row, column, value);
+  const required = fast && pattern.fastLongest === Infinity ? REQUIRED_FOUND : requiredIn(value, lowerAt(row, column, value), pattern);
   if (required === REQUIRED_MISSING) {
     return false;
+  }
+  if (fast) {
+    const expression = fastOf(pattern);
+    expression.lastIndex = 0;
+    return expression.test(value) !== pattern.inverted;
   }
   const text = textAt(row, column);
   if (text === null || (required === REQUIRED_IN_UNITS && !hasPlainUnits(text.folded, pattern))) {
@@ -1828,16 +2012,21 @@ export interface Score {
  * the further in the match is. A match of exactly what was written (a direct match) counts in full; one found only
  * through an optional accent or spacing is multiplied by `looseWeight`.
  */
-function similarityOf(pattern: Pattern, text: Text, looseWeight: number): number {
+function similarityOf(pattern: Pattern, row: Row, column: number, looseWeight: number): number {
   if (pattern.comparison !== null) {
     return 1;
   }
-  const length = text.raw.length;
+  // The value through the pattern's RegExps when they fit it, else decoded (fastFits).
+  const value = column < row.values.length ? row.values[column] : null;
+  const fast = value !== null && value !== undefined && fastSearches(pattern, row, column, value) ? value : null;
+  const decoded = fast === null ? (textAt(row, column) ?? EMPTY) : EMPTY;
+  const findLoose = (from: number) => (fast !== null ? fastFind(fastOf(pattern), fast, from) : find(pattern.elements, decoded, from, pattern.remembers));
+  const length = fast !== null ? fast.length : decoded.raw.length;
   const ratio = length === 0 ? 1 : Math.min(1, pattern.text.length / length);
   if (pattern.searchType === SearchType.notEquals) {
     return ratio;
   }
-  const direct = find(pattern.strict, text, 0, pattern.remembers);
+  const direct = fast !== null ? fastFind(fastStrictOf(pattern), fast, 0) : find(pattern.strict, decoded, 0, pattern.remembers);
   let similarity = 1;
   if (pattern.searchType === SearchType.startsWith) {
     similarity = 0.95 + ratio * 0.05;
@@ -1845,14 +2034,14 @@ function similarityOf(pattern: Pattern, text: Text, looseWeight: number): number
     similarity = 0.85 + ratio * 0.15;
   } else if (pattern.searchType === SearchType.regex) {
     similarity = 0.5 + ratio * 0.5;
-  } else if (pattern.searchType === SearchType.contains && !sameUnits(text.folded, pattern.text)) {
+  } else if (pattern.searchType === SearchType.contains && !(fast !== null ? foldsTo(fast, pattern.text) : sameUnits(decoded.folded, pattern.text))) {
     // The direct match when there is one; else the first match that covers something. A match of nothing (every
     // written character was optional) ranks lowest.
     let span = direct;
     if (span === null || span[1] === span[0]) {
-      span = find(pattern.elements, text, 0, pattern.remembers);
+      span = findLoose(0);
       while (span !== null && span[1] === span[0]) {
-        span = find(pattern.elements, text, span[0] + 1, pattern.remembers);
+        span = findLoose(span[0] + 1);
       }
     }
     if (span === null) {
@@ -1862,7 +2051,7 @@ function similarityOf(pattern: Pattern, text: Text, looseWeight: number): number
       const matched = (span[1] - start) / length;
       if (start === 0) {
         similarity = 0.9 + matched * 0.1;
-      } else if (text.raw[start - 1] === 0x20) {
+      } else if ((fast !== null ? fast.charCodeAt(start - 1) : decoded.raw[start - 1]) === 0x20) {
         similarity = 0.8 + matched * 0.2;
       } else {
         const base = 0.7 + matched * 0.3;
@@ -1895,8 +2084,7 @@ function scoreFilteringTerm(term: Term, query: Query, row: Row): Score | null {
         continue;
       }
       if (testPattern(pattern, row, column)) {
-        const text = textAt(row, column);
-        return { column, similarity: similarityOf(pattern, text === null ? EMPTY : text, query.looseWeight) * query.columns[column].weight };
+        return { column, similarity: similarityOf(pattern, row, column, query.looseWeight) * query.columns[column].weight };
       }
     }
   }

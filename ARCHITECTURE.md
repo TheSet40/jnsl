@@ -22,8 +22,8 @@ tests/
   versions.mjs          how to build, test and run each version (used by the scripts here)
   every-letter.mjs      every version against the reference on 1.7 million accent and case variants
   bench.mjs             how fast each version is, and that they all answer the same (docs/performance.md)
-docs/performance.md     benchmark figures for 2.0, 2.1 and 2.2, and what made the difference
-js/                     TypeScript source (src/search), the reference implementation; the npm package is the repository root
+docs/performance.md     benchmark figures for 2.0, 2.1, 2.2 and JavaScript's RegExp, and what made the difference
+js/                     TypeScript source (src/search), the reference implementation, with a JavaScript-only RegExp fast path; the npm package is the repository root
 php/                    Jnsl\Search (src/Search); the composer package is the repository root
 c/                      the C core (include/jnsl/search.h, src/search.c)
 cpp/                    a header-only C++17 wrapper over the C core
@@ -42,7 +42,8 @@ Three things, in this order of authority:
 2. **`js/src/search/core.ts`** is the reference implementation. JavaScript, PHP, C, Rust and Go are *independent*
    implementations ported from it function by function, with the same structure and names, so a change in one can
    be found and repeated in the others. C++ wraps the C core and WebAssembly is the Rust core: they add an API, never
-   an answer.
+   an answer. The JavaScript version alone also matches with a `RegExp` translated from a pattern, where that gives
+   the same answer much faster (the section "JavaScript only" of `core.ts`); it is not ported.
 3. **`tests/`** holds every version to the expected answers. Each version has a **runner**: a small program that
    reads `tests/compiled/cases.txt`, runs every check through that version's public API and prints one answer per
    check. The runners know no expected answers; `tests/compare.mjs` compares. Similarities are compared as the bits
@@ -81,6 +82,10 @@ matches, how it ranks, and what to mark in a text.
 - **No recursion in matching.** `run` keeps, per element, what it tries next. A port that recurses per query character works on every test until a long query aborts the process; `tests/cases/12-limits.json` holds queries longer than any default call stack to catch it.
 - **The order of alternatives and of backtracking** decides *which* match is found, and so what is marked and how a
   row ranks, even when every order finds the same rows. A port that "matches correctly" in another order is wrong.
+- **The JavaScript `RegExp` fast path must stay a translation of the elements.** A new element kind, a change in
+  the order of alternatives or of backtracking, or a change to `decode` must be repeated in `fastRegExpOf` and
+  `fastFits`, or JavaScript answers differently from every other version. The shared suite and
+  `tests/every-letter.mjs` (which compares every other version with JavaScript) catch it where a case reaches it.
 - **Floating point**: the similarity is computed operation by operation as section 8 of the spec writes it. A fused
   multiply-add changes the last bit. C is built without contraction, and Go wraps every product in `float64(…)`.
 - **Tables** are generated. Editing a language's table file by hand, or `spec/tables.json` without regenerating,
@@ -126,6 +131,7 @@ compromise with a real cost, ⚪ hygiene.
 | 🟡 | **Matching is bounded, not linear.** Since 2.1 a search remembers the (element, position) pairs that failed, so one search of a value takes at most elements × length steps (it does so when the pattern has a wildcard or at least 6 elements that may cover different lengths, such as optional spacing or `ö`; with fewer the ways through a value stay few); the memory for that is capped at 4 Mi pairs per search, beyond which (a very long query on a very long value) it backtracks without it, as 2.0 did. | `run`/`find` in every core | A long query on long values is still quadratic per value. |
 | 🟡 | **Shortcuts must never skip a value the matcher would find.** Each version checks the text a match needs before decoding a value: the longest run without alternatives, then every accent-free run (checked on the units, against the pattern's own alternatives, when the value has more than ASCII); PHP also checks a whole row at once. A wrong shortcut changes answers in one language only. | `requiredIn` and its ports | `tests/every-letter.mjs` (in CI) checks every version on every BMP code point in place of every letter; the suite has a sample. |
 | 🟡 | **The accent-free runs cost a little where they rule nothing out.** A value that has the strict text but not an accent-free run is scanned again (and checked for ASCII) instead of being matched; in C, Rust and Go that is about as cheap, so filters of short values with many such near misses (bench workload 2) are 2–5 % slower than in 2.1.0, while long values gain the most. | `plain_in_bytes` / `plainInBytes` | Kept because it is one rule for every version; a cut-off by length was slower. |
+| 🟡 | **JavaScript matches with two matchers.** Patterns without an exclusion, with fewer than 6 optional parts and at most one wildcard (on values up to 1 000 characters) are matched by a `RegExp` translated from them, on values without combining marks or surrogates; everything else by the reference matcher. V8 neither remembers failures nor survives a very long regular expression, hence the limits. | `fastRegExpOf`, `setFast`, `fastFits` in `js/src/search/core.ts` | A mistake in the translation changes answers in JavaScript only; on short values JavaScript is still 15–25 % behind 1.3's regular expressions. |
 | 🟡 | **Direct matches rank by a factor, not first.** A loose match is the similarity × 0.9 (the loose weight), so a loose match on a short value can still outrank a direct match on a long one. | `similarityOf`, spec section 8 | Set the loose weight lower (or 0) where direct matches must always come first. |
 | 🟡 | **A mark-only term ranks 0, not "no match".** A row a `~` term did not find scores 0 in column 0, which a match in a column of weight 0 also gives; and since a part of only `~` terms keeps every row, `dhl \| ~ups` keeps every row too ("either"). | `scoreTerm`, spec sections 3 and 8 | Tell "found" from "not found" by similarity > 0 only where no column has weight 0. |
 | 🟡 | **Accented letters in a query are optional.** `malmö` also finds `malm`, and a lone `ö` matches every value (ranked lowest). Kept from 1.x so existing searches find what they found. | `accents` in `spec/tables.json` | Surprising for a query that is only accented letters. |
