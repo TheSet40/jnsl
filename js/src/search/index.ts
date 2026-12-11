@@ -54,14 +54,6 @@ export function toText(value: unknown): string | null {
   return value === null || value === undefined ? null : String(value);
 }
 
-function toTexts(values: readonly unknown[]): (string | null)[] {
-  const texts: (string | null)[] = [];
-  for (let index = 0; index < values.length; index++) {
-    texts.push(toText(values[index]));
-  }
-  return texts;
-}
-
 /** The query's "|" parts, trimmed, without empty ones. */
 export function splitQuery(query: string): string[] {
   return core.splitQuery(query);
@@ -74,7 +66,7 @@ export function splitQuery(query: string): string[] {
  */
 export function createMatcher(query: string, columns: readonly SearchColumn[] = []): ValuesMatcher {
   const compiled = core.compile(query, columns);
-  return (values) => core.matches(compiled, toTexts(values));
+  return (values) => core.matches(compiled, values);
 }
 
 /**
@@ -86,7 +78,14 @@ export function searchItems<T>(items: T[], query: string, columns: readonly Sear
   if (compiled.blank) {
     return items;
   }
-  return items.filter((item) => core.matches(compiled, columns.map(({ key }) => toText(value(item, key)))));
+  const values: unknown[] = new Array(columns.length);
+  const row = core.newRow(values);
+  return items.filter((item) => {
+    for (let index = 0; index < columns.length; index++) {
+      values[index] = value(item, columns[index].key);
+    }
+    return core.matchesRow(compiled, core.rowOf(row, values));
+  });
 }
 
 /**
@@ -103,8 +102,13 @@ export function searchItemsWithScoring<T extends Record<string, unknown>>(
 ): ScoredSearchResult<T>[] {
   const compiled = core.compile(query, columns, options);
   const results: ScoredSearchResult<T>[] = [];
+  const keys: string[] = [];
+  for (let index = 0; index < columns.length; index++) {
+    keys.push(columns[index].key);
+  }
+  const row = core.itemRow(keys);
   for (const item of items) {
-    const scored = core.score(compiled, columns.map(({ key }) => toText(item[key])));
+    const scored = core.scoreRow(compiled, core.rowOf(row, item));
     if (scored !== null) {
       results.push({ item, matchedColumn: columns[scored.column].key, similarity: scored.similarity });
     }

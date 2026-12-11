@@ -249,6 +249,17 @@ interface Pattern {
   fast: RegExp | null;
   /** JavaScript only: the strict elements as a RegExp, made with `fast`. */
   fastStrict: RegExp | null;
+  /** JavaScript only: the pattern has wildcards, and its chains (chainOf) search values before its RegExps or elements do. */
+  chains: boolean;
+  /** JavaScript only: the chain of the elements and of the strict elements, made on first use; null before. */
+  chain: Chain | null;
+  strictChain: Chain | null;
+  /** JavaScript only: the elements as a RegExp with a group per piece, for marks; made on first use. */
+  fastPieces: RegExp | null;
+  /** JavaScript only: `fast` or NOT_CODE_UNITS, made on first use (missingOrUnfitOf). */
+  fastOrUnfit: RegExp | null;
+  /** For each of the query's columns, whether the pattern searches it (setSearched). */
+  searched: boolean[];
 }
 
 /** A term matches when any of its patterns matches one of its columns, or, `negated`, when none does. */
@@ -729,8 +740,20 @@ function setPlain(pattern: Pattern): void {
 
 let foldClasses: Map<number, number[]> | null = null;
 
+/** unitSource of each unit asked for: queries are compiled often (once per value where marks are asked for that way). */
+const unitSources = new Map<number, string>();
+
 /** The source matching one UTF-16 code unit whose fold is `unit` (ANY_WHITESPACE: whitespace). */
 function unitSource(unit: number): string {
+  let source = unitSources.get(unit);
+  if (source === undefined) {
+    source = unitSourceOf(unit);
+    unitSources.set(unit, source);
+  }
+  return source;
+}
+
+function unitSourceOf(unit: number): string {
   if (foldClasses === null) {
     foldClasses = new Map();
     for (let index = 0; index < FOLD.length; index += 2) {
@@ -772,8 +795,13 @@ const MOST_FAST_ELEMENTS = 64;
 
 /** The elements as a global RegExp. They have no exclusion (setFast). */
 function fastRegExpOf(elements: Element[]): RegExp {
+  return new RegExp(fastSource(elements, 0, elements.length), "g");
+}
+
+/** The RegExp source of elements[from..to). */
+function fastSource(elements: Element[], from: number, to: number): string {
   let source = "";
-  for (let index = 0; index < elements.length; index++) {
+  for (let index = from; index < to; index++) {
     const current = elements[index];
     if (current.kind === KIND_CHAR) {
       const alternatives: string[] = [];
@@ -797,7 +825,7 @@ function fastRegExpOf(elements: Element[]): RegExp {
       source += "$";
     }
   }
-  return new RegExp(source, "g");
+  return source;
 }
 
 /** The longest value a pattern with a wildcard is searched by its RegExp: at most about a million steps. */
@@ -824,6 +852,7 @@ function setFast(pattern: Pattern): void {
   if (wildcards <= 1 && varying < MOST_VARYING) {
     pattern.fastLongest = wildcards === 0 ? Infinity : MOST_FAST_WILDCARD_LENGTH;
   }
+  pattern.chains = wildcards > 0;
 }
 
 /** The pattern's RegExp (and its strict one), made on first use: compiling a query stays cheap. */
@@ -835,15 +864,330 @@ function fastOf(pattern: Pattern): RegExp {
   return pattern.fast;
 }
 
+/**
+ * The longest value a pattern with a wildcard is tested by missingOrUnfitOf: in a longer one its match covers much of
+ * the value, which fitsAround reads again, and testing whether the value fits first is faster.
+ */
+const MOST_FUSED_WILDCARD_LENGTH = 256;
+
+/**
+ * The pattern's RegExp or, as group 1, a unit where a string's units are not its code units (NOT_CODE_UNITS), as one
+ * RegExp: a value it does not find has no match of the pattern and fits (fastFits); where it finds the pattern
+ * first, the value before the match fits. Made on first use.
+ */
+function missingOrUnfitOf(pattern: Pattern): RegExp {
+  if (pattern.fastOrUnfit === null) {
+    pattern.fastOrUnfit = new RegExp("(?:" + fastOf(pattern).source + ")|(" + NOT_CODE_UNITS.source + ")");
+  }
+  return pattern.fastOrUnfit;
+}
+
+/**
+ * Whether value[start..end), found with nothing before it that keeps the units from being the code units, is in the
+ * value's units as it is in its code units: nothing in it keeps them from it, and no combining mark after it joins
+ * its last unit.
+ */
+function fitsAround(value: string, start: number, end: number): boolean {
+  for (let index = start; index < end; index++) {
+    const unit = value.charCodeAt(index);
+    if (unit >= FIRST_MARK && (unit <= LAST_MARK || (unit >= 0xd800 && unit <= 0xdfff))) {
+      return false;
+    }
+  }
+  if (end < value.length) {
+    const after = value.charCodeAt(end);
+    return after < FIRST_MARK || after > LAST_MARK;
+  }
+  return true;
+}
+
 /** The pattern's strict RegExp, made with fastOf's. */
 function fastStrictOf(pattern: Pattern): RegExp {
   fastOf(pattern);
   return pattern.fastStrict!;
 }
 
-/** Whether the pattern's RegExps search the row's value at `index` (not null). */
+/**
+ * A pattern with wildcards as the parts between them, each a RegExp. Searched one after another, each from where the
+ * one before can have ended at the earliest, they find a match wherever the pattern has one: a part's leftmost match
+ * starts no later than any other, and ends no earlier than that start and the part's fewest units. When every part
+ * covers a fixed number of units, the earliest end is the end, so they find a match only where the pattern has one.
+ * Each part is searched once, so a value costs about its length, where a RegExp of the whole pattern can backtrack
+ * the length to the power of its wildcards on a value that does not match.
+ */
+interface Chain {
+  parts: RegExp[];
+  /** The fewest units each part covers. */
+  shortest: number[];
+  /** Every part covers a fixed number of units: chainFinds is exact. */
+  fixed: boolean;
+  /** No wildcard is greedy: once chainFinds found a match of a fixed chain, the pattern's RegExp finds it in about the value's length. */
+  lazy: boolean;
+}
+
+/** The fewest and the most units an element covers (Infinity: any number). */
+function coveredUnits(current: Element): [number, number] {
+  if (current.kind === KIND_CHAR) {
+    let fewest = Infinity;
+    let most = 0;
+    for (let index = 0; index < current.alternatives.length; index++) {
+      fewest = Math.min(fewest, current.alternatives[index].length);
+      most = Math.max(most, current.alternatives[index].length);
+    }
+    return [fewest, most];
+  }
+  return current.kind === KIND_START || current.kind === KIND_END ? [0, 0] : [0, Infinity];
+}
+
+function chainOfElements(elements: Element[]): Chain {
+  const chain: Chain = { parts: [], shortest: [], fixed: true, lazy: true };
+  let from = 0;
+  let fewest = 0;
+  for (let index = 0; index <= elements.length; index++) {
+    const kind = index < elements.length ? elements[index].kind : KIND_LAZY;
+    if (kind === KIND_LAZY || kind === KIND_GREEDY) {
+      chain.parts.push(new RegExp(fastSource(elements, from, index), "g"));
+      chain.shortest.push(fewest);
+      chain.lazy = chain.lazy && kind === KIND_LAZY;
+      from = index + 1;
+      fewest = 0;
+    } else {
+      const [least, most] = coveredUnits(elements[index]);
+      fewest += least;
+      chain.fixed = chain.fixed && least === most;
+    }
+  }
+  return chain;
+}
+
+/** The pattern's chain of its elements, or of its strict elements; made on first use. Only for a pattern with wildcards (Pattern.chains). */
+function chainOf(pattern: Pattern, strict: boolean): Chain {
+  if (strict) {
+    pattern.strictChain ??= chainOfElements(pattern.strict);
+    return pattern.strictChain;
+  }
+  pattern.chain ??= chainOfElements(pattern.elements);
+  return pattern.chain;
+}
+
+/** Whether the chain's parts are in the value in order from `from`: see Chain. The value fits (fastFits). */
+function chainFinds(chain: Chain, value: string, from: number): boolean {
+  return chainSpan(chain, value, from) !== null;
+}
+
+/**
+ * Where the chain's parts are in the value in order from `from`: the first part's start and the last one's earliest
+ * end; null when they are not. For a fixed, lazy chain this is the pattern's first match at or after `from`: its
+ * RegExp starts where the first part is first found, since a match goes on from there, and each lazy wildcard ends
+ * where the next part is first found.
+ */
+function chainSpan(chain: Chain, value: string, from: number): [number, number] | null {
+  let position = from;
+  let start = from;
+  for (let index = 0; index < chain.parts.length; index++) {
+    const part = chain.parts[index];
+    part.lastIndex = position;
+    const found = part.exec(value);
+    if (found === null) {
+      return null;
+    }
+    if (index === 0) {
+      start = found.index;
+    }
+    position = found.index + chain.shortest[index];
+  }
+  return [start, position];
+}
+
+/** Whether the RegExps find the pattern's matches in the value within their bounds: see fastFindIn. */
+function chainSearches(chain: Chain, pattern: Pattern, value: string): boolean {
+  return (chain.fixed && chain.lazy) || value.length <= pattern.fastLongest;
+}
+
+/**
+ * The first match at or after `from` of the elements (or the strict elements) in a value that fits (fastFits), by
+ * the RegExps; undefined when they cannot find it within their bounds, and the elements must be matched.
+ */
+function fastFindIn(pattern: Pattern, strict: boolean, value: string, from: number): [number, number] | null | undefined {
+  if (pattern.chains) {
+    const chain = chainOf(pattern, strict);
+    if (chain.fixed && chain.lazy) {
+      return chainSpan(chain, value, from);
+    }
+    // Within its bounds the RegExp is searched alone; beyond them, the chain can still tell that there is no match.
+    if (value.length > pattern.fastLongest) {
+      return chainFinds(chain, value, from) ? undefined : null;
+    }
+  } else if (value.length > pattern.fastLongest) {
+    return undefined;
+  }
+  return fastFind(strict ? fastStrictOf(pattern) : fastOf(pattern), value, from);
+}
+
+/** Whether the RegExps find every pattern's matches in the value within their bounds, so marks need not decode it. */
+function fastMarksFit(patterns: Pattern[], value: string): boolean {
+  if (NOT_CODE_UNITS.test(value)) {
+    return false;
+  }
+  for (let index = 0; index < patterns.length; index++) {
+    const pattern = patterns[index];
+    if (pattern.chains ? !chainSearches(chainOf(pattern, false), pattern, value) : value.length > pattern.fastLongest) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** The elements as a global RegExp with a group for each piece: the pieces are next to each other, so their lengths place them. */
+function fastPiecesOf(pattern: Pattern): RegExp {
+  pattern.fastPieces ??= new RegExp(piecesSource(pattern), "g");
+  return pattern.fastPieces;
+}
+
+/** The elements as RegExp source with a group for each piece. */
+function piecesSource(pattern: Pattern): string {
+  let source = "";
+  let start = 0;
+  for (let index = 1; index <= pattern.elements.length; index++) {
+    if (index === pattern.elements.length || pattern.elements[index].piece >= 0) {
+      source += "(" + fastSource(pattern.elements, start, index) + ")";
+      start = index;
+    }
+  }
+  return source;
+}
+
+/** Every pattern of a highlight in one RegExp, tried in order at each place, then NOT_CODE_UNITS (alternationOf). */
+interface Alternation {
+  expression: RegExp;
+  /** The group of each pattern's first piece. */
+  firstGroups: number[];
+  /** The group of NOT_CODE_UNITS. */
+  unfitGroup: number;
+}
+
+function alternationOf(marked: Highlight): Alternation {
+  if (marked.alternation === undefined) {
+    const sources: string[] = [];
+    const firstGroups: number[] = [];
+    let group = 1;
+    for (let index = 0; index < marked.patterns.length; index++) {
+      firstGroups.push(group);
+      group += marked.patterns[index].wildcards.length;
+      sources.push("(?:" + piecesSource(marked.patterns[index]) + ")");
+    }
+    sources.push("(" + NOT_CODE_UNITS.source + ")");
+    marked.alternation = { expression: new RegExp(sources.join("|"), "g"), firstGroups, unfitGroup: group };
+  }
+  return marked.alternation;
+}
+
+/**
+ * Whether one RegExp of every pattern finds the marks: none has a wildcard. (With one, a match covers much of a long
+ * value, which alternationMarks reads again; fastMarks is faster there.)
+ */
+function alternationFits(patterns: Pattern[]): boolean {
+  for (let index = 0; index < patterns.length; index++) {
+    if (patterns[index].fastLongest !== Infinity) {
+      return false;
+    }
+  }
+  return patterns.length > 0;
+}
+
+/**
+ * marks by alternationOf: the leftmost match, at the same place the first pattern's, as marks finds it unit by
+ * unit. null when a unit of the value is not its code unit (fastFits), as the RegExp finds on its way, in a match or
+ * after it; marks then decodes the value.
+ */
+function alternationMarks(marked: Highlight, value: string): Mark[] | null {
+  const { expression, firstGroups, unfitGroup } = alternationOf(marked);
+  const found: Mark[] = [];
+  let from = 0;
+  while (from <= value.length) {
+    expression.lastIndex = from;
+    const match = expression.exec(value);
+    if (match === null) {
+      break;
+    }
+    const start = match.index;
+    const end = start + match[0].length;
+    if (match[unfitGroup] !== undefined || !fitsAround(value, start, end) || (end === start && !fitsAround(value, end, Math.min(end + 1, value.length)))) {
+      return null;
+    }
+    let which = 0;
+    while (match[firstGroups[which]] === undefined) {
+      which++;
+    }
+    const pattern = marked.patterns[which];
+    let at = start;
+    for (let piece = 0; piece < pattern.wildcards.length; piece++) {
+      const pieceEnd = at + match[firstGroups[which] + piece].length;
+      if (pieceEnd > at) {
+        found.push({ start: at, end: pieceEnd, wildcard: pattern.wildcards[piece] });
+      }
+      at = pieceEnd;
+    }
+    from = end > start ? end : end + 1;
+  }
+  return found;
+}
+
+/** The pattern's first match at or after `from` in a value fastMarksFit allows, a group per piece; null without one. */
+function fastMarkFrom(pattern: Pattern, value: string, from: number): RegExpExecArray | null {
+  if (from > value.length || (pattern.chains && chainOf(pattern, false).fixed && !chainFinds(chainOf(pattern, false), value, from))) {
+    return null;
+  }
+  const expression = fastPiecesOf(pattern);
+  expression.lastIndex = from;
+  return expression.exec(value);
+}
+
+/**
+ * marks by the RegExps, in a value whose positions are its units: each pattern's next match is kept, and the
+ * leftmost (at the same place, the first pattern's) is marked, as marks does unit by unit.
+ */
+function fastMarks(patterns: Pattern[], value: string): Mark[] {
+  const found: Mark[] = [];
+  const next: (RegExpExecArray | null)[] = [];
+  for (let index = 0; index < patterns.length; index++) {
+    next.push(fastMarkFrom(patterns[index], value, 0));
+  }
+  let from = 0;
+  while (from <= value.length) {
+    let best = -1;
+    for (let index = 0; index < patterns.length; index++) {
+      let match = next[index];
+      if (match !== null && match.index < from) {
+        match = fastMarkFrom(patterns[index], value, from);
+        next[index] = match;
+      }
+      if (match !== null && (best < 0 || match.index < next[best]!.index)) {
+        best = index;
+      }
+    }
+    if (best < 0) {
+      break;
+    }
+    const match = next[best]!;
+    const pattern = patterns[best];
+    let start = match.index;
+    for (let piece = 0; piece < pattern.wildcards.length; piece++) {
+      const end = start + match[piece + 1].length;
+      if (end > start) {
+        found.push({ start, end, wildcard: pattern.wildcards[piece] });
+      }
+      start = end;
+    }
+    const end = match.index + match[0].length;
+    from = end > match.index ? end : end + 1;
+  }
+  return found;
+}
+
+/** Whether the RegExps may search the row's value at `index` (not null): the pattern has them and the value fits. */
 function fastSearches(pattern: Pattern, row: Row, index: number, value: string): boolean {
-  return pattern.fastLongest > 0 && value.length <= pattern.fastLongest && fastFits(row, index, value);
+  return (pattern.fastLongest > 0 || pattern.chains) && fastFits(row, index, value);
 }
 
 /** A surrogate or a combining mark: where a string's units are not its code units. */
@@ -851,12 +1195,17 @@ const NOT_CODE_UNITS = /[\u0300-\u036f\ud800-\udfff]/;
 
 /** Whether the row's value at `index` (not null) is matched by the RegExps: its units are its UTF-16 code units. */
 function fastFits(row: Row, index: number, value: string): boolean {
-  let fits = row.fits[index];
-  if (fits === undefined) {
-    fits = !NOT_CODE_UNITS.test(value);
-    row.fits[index] = fits;
+  if (index >= FITS_REMEMBERED) {
+    return !NOT_CODE_UNITS.test(value);
   }
-  return fits;
+  const bit = 1 << index;
+  if ((row.fitsKnown & bit) === 0) {
+    row.fitsKnown |= bit;
+    if (!NOT_CODE_UNITS.test(value)) {
+      row.fits |= bit;
+    }
+  }
+  return (row.fits & bit) !== 0;
 }
 
 /** The first match of the RegExp at or after `from`, as its start and end; null without one. */
@@ -1434,7 +1783,7 @@ function emptyPiece(): Element[] {
 }
 
 function newPattern(searchType: SearchType, columns: number[] | null): Pattern {
-  return { elements: [], wildcards: [], text: [], searchType, columns, comparison: null, inverted: false, strict: [], required: "", plain: [], plainRuns: [], remembers: false, fastLongest: 0, fast: null, fastStrict: null };
+  return { elements: [], wildcards: [], text: [], searchType, columns, comparison: null, inverted: false, strict: [], required: "", plain: [], plainRuns: [], remembers: false, fastLongest: 0, fast: null, fastStrict: null, chains: false, chain: null, strictChain: null, fastPieces: null, fastOrUnfit: null, searched: [] };
 }
 
 /** A term's text (code points and markers) as a pattern in `columns`. */
@@ -1785,6 +2134,17 @@ function columnKeys(columns: readonly Column[]): string[] {
   return keys;
 }
 
+function newQuery(parts: Term[][], parsedColumns: ParsedColumn[], columns: readonly Column[], blank: boolean, options: Options | undefined): Query {
+  for (let part = 0; part < parts.length; part++) {
+    for (let term = 0; term < parts[part].length; term++) {
+      for (let index = 0; index < parts[part][term].patterns.length; index++) {
+        setSearched(parts[part][term].patterns[index], parsedColumns);
+      }
+    }
+  }
+  return { parts, columns: parsedColumns, columnKeys: columnKeys(columns), blank, looseWeight: options?.looseWeight ?? LOOSE_WEIGHT };
+}
+
 /** The query in the search syntax. `columns` describes a row's values in order. */
 export function compile(query: string, columns: readonly Column[], options?: Options): Query {
   const units = decode(query).raw;
@@ -1815,7 +2175,7 @@ export function compile(query: string, columns: readonly Column[], options?: Opt
       parts.push(terms);
     }
   }
-  return { parts, columns: parsedColumns, columnKeys: columnKeys(columns), blank: ranges.length === 0, looseWeight: options?.looseWeight ?? LOOSE_WEIGHT };
+  return newQuery(parts, parsedColumns, columns, ranges.length === 0, options);
 }
 
 /**
@@ -1863,7 +2223,7 @@ export function compileLiteral(query: string, searchType: LiteralSearchType, col
     setFast(pattern);
     parts.push([{ patterns: [pattern], negated: false, markOnly: false }]);
   }
-  return { parts, columns: parseColumns(columns), columnKeys: columnKeys(columns), blank: ranges.length === 0, looseWeight: options?.looseWeight ?? LOOSE_WEIGHT };
+  return newQuery(parts, parseColumns(columns), columns, ranges.length === 0, options);
 }
 
 /** The query's "|" parts as text: trimmed, without empty ones. */
@@ -1880,20 +2240,62 @@ export function splitQuery(query: string): string[] {
 // ---------------------------------------------------------------------------------------------------------------------
 // Matching and ranking a row.
 
-/** A row's values, each decoded (and lower-cased) once and only when a term needs it. */
-interface Row {
-  values: readonly (string | null | undefined)[];
-  texts: (Text | null | undefined)[];
-  lowers: (string | undefined)[];
-  /** fastFits of each value. */
-  fits: (boolean | undefined)[];
+/**
+ * A row's values, each read as text, decoded and lower-cased once and only when a term needs it. Most rows are
+ * decided by a RegExp on their values as they are, so the lists are made on first use.
+ */
+export interface Row {
+  /** The values in the columns' order; or, with `keys`, an item whose values are read by key. */
+  values: readonly unknown[] | Readonly<Record<string, unknown>>;
+  /** The keys of an item's values, in the columns' order; null when `values` is an array. */
+  keys: readonly string[] | null;
+  /** How many values the row has. */
+  count: number;
+  texts: (Text | null | undefined)[] | null;
+  lowers: (string | undefined)[] | null;
+  /** fastFits of the first FITS_REMEMBERED values: which are known, and which of those fit. */
+  fitsKnown: number;
+  fits: number;
 }
 
-function newRow(values: readonly (string | null | undefined)[]): Row {
-  return { values, texts: [], lowers: [], fits: [] };
+/** The values whose fastFits a row remembers, as bits. */
+const FITS_REMEMBERED = 30;
+
+export function newRow(values: readonly unknown[]): Row {
+  return { values, keys: null, count: values.length, texts: null, lowers: null, fitsKnown: 0, fits: 0 };
+}
+
+/** The row of an item, read by the keys; it is reused for the next item by `rowOf`. */
+export function itemRow(keys: readonly string[]): Row {
+  return { values: [], keys, count: keys.length, texts: null, lowers: null, fitsKnown: 0, fits: 0 };
+}
+
+/** The row, emptied, for this item. */
+export function rowOf(row: Row, item: Row["values"]): Row {
+  row.values = item;
+  row.texts = null;
+  row.lowers = null;
+  row.fitsKnown = 0;
+  row.fits = 0;
+  return row;
+}
+
+/** The row's value at `index` as text: null and undefined are missing, anything else is its String(). */
+function valueAt(row: Row, index: number): string | null {
+  let value: unknown = null;
+  if (index < row.count) {
+    value = row.keys === null ? (row.values as readonly unknown[])[index] : (row.values as Readonly<Record<string, unknown>>)[row.keys[index]];
+  }
+  if (typeof value === "string") {
+    return value;
+  }
+  return value === null || value === undefined ? null : String(value);
 }
 
 function lowerAt(row: Row, index: number, value: string): string {
+  if (row.lowers === null) {
+    row.lowers = [];
+  }
   let lower = row.lowers[index];
   if (lower === undefined) {
     lower = value.toLowerCase();
@@ -1903,28 +2305,40 @@ function lowerAt(row: Row, index: number, value: string): string {
 }
 
 function textAt(row: Row, index: number): Text | null {
-  if (index >= row.values.length) {
+  if (index >= row.count) {
     return null;
+  }
+  if (row.texts === null) {
+    row.texts = [];
   }
   let text = row.texts[index];
   if (text === undefined) {
-    const value = row.values[index];
-    text = value === null || value === undefined ? null : decode(value);
+    const value = valueAt(row, index);
+    text = value === null ? null : decode(value);
     row.texts[index] = text;
   }
   return text;
 }
 
-function searchesColumn(pattern: Pattern, query: Query, column: number): boolean {
-  if (pattern.columns !== null) {
-    for (let index = 0; index < pattern.columns.length; index++) {
-      if (pattern.columns[index] === column) {
-        return true;
+/** Pattern.searched: for each of the query's columns, whether the pattern searches it. */
+function setSearched(pattern: Pattern, columns: ParsedColumn[]): void {
+  pattern.searched = [];
+  for (let column = 0; column < columns.length; column++) {
+    let searched = false;
+    if (pattern.columns !== null) {
+      for (let index = 0; index < pattern.columns.length; index++) {
+        searched = searched || pattern.columns[index] === column;
       }
+    } else {
+      searched = !columns[column].namedOnly;
     }
-    return false;
+    pattern.searched.push(searched);
   }
-  return column >= query.columns.length || !query.columns[column].namedOnly;
+}
+
+/** Whether the pattern searches the column; a value beyond the query's columns is searched by a pattern for every column. */
+function searchesColumn(pattern: Pattern, column: number): boolean {
+  return column < pattern.searched.length ? pattern.searched[column] : pattern.columns === null;
 }
 
 const EMPTY: Text = { raw: [], folded: [], offsets: [0] };
@@ -1938,21 +2352,42 @@ function testPattern(pattern: Pattern, row: Row, column: number): boolean {
     const text = textAt(row, column);
     return holds(pattern.comparison, text === null ? EMPTY : text);
   }
-  const value = column < row.values.length ? row.values[column] : null;
-  if (value === null || value === undefined) {
+  const value = valueAt(row, column);
+  if (value === null) {
     return false;
   }
-  // A RegExp without a wildcard is faster than the check of the text a match needs; one with a wildcard is not, when
-  // the text is missing from a long value.
-  const fast = fastSearches(pattern, row, column, value);
-  const required = fast && pattern.fastLongest === Infinity ? REQUIRED_FOUND : requiredIn(value, lowerAt(row, column, value), pattern);
+  // One scan for the pattern or for a unit that would keep its RegExp from deciding (fastFits) decides most values:
+  // a value with neither has no match, and a match that comes first and is followed by no combining mark is one.
+  if (pattern.fastLongest === Infinity || (value.length <= pattern.fastLongest && value.length <= MOST_FUSED_WILDCARD_LENGTH)) {
+    const found = missingOrUnfitOf(pattern).exec(value);
+    if (found === null) {
+      return pattern.inverted;
+    }
+    if (found[1] === undefined && fitsAround(value, found.index, found.index + found[0].length)) {
+      return !pattern.inverted;
+    }
+  }
+  if (fastSearches(pattern, row, column, value)) {
+    // A pattern with wildcards: the chain rules most values out, and decides where its parts cover fixed lengths;
+    // beyond the RegExp's bounds, what it does not decide the elements do.
+    const chain = pattern.chains ? chainOf(pattern, false) : null;
+    if (chain !== null && (chain.fixed || value.length > pattern.fastLongest)) {
+      if (!chainFinds(chain, value, 0)) {
+        return pattern.inverted;
+      }
+      if (chain.fixed) {
+        return !pattern.inverted;
+      }
+    }
+    if (value.length <= pattern.fastLongest) {
+      const expression = fastOf(pattern);
+      expression.lastIndex = 0;
+      return expression.test(value) !== pattern.inverted;
+    }
+  }
+  const required = requiredIn(value, lowerAt(row, column, value), pattern);
   if (required === REQUIRED_MISSING) {
     return false;
-  }
-  if (fast) {
-    const expression = fastOf(pattern);
-    expression.lastIndex = 0;
-    return expression.test(value) !== pattern.inverted;
   }
   const text = textAt(row, column);
   if (text === null || (required === REQUIRED_IN_UNITS && !hasPlainUnits(text.folded, pattern))) {
@@ -1966,11 +2401,11 @@ function testPattern(pattern: Pattern, row: Row, column: number): boolean {
  * has missing values for the rest.
  */
 function termMatches(term: Term, query: Query, row: Row): boolean {
-  const count = Math.max(row.values.length, query.columns.length);
+  const count = Math.max(row.count, query.columns.length);
   for (let index = 0; index < term.patterns.length; index++) {
     const pattern = term.patterns[index];
     for (let column = 0; column < count; column++) {
-      if (searchesColumn(pattern, query, column) && testPattern(pattern, row, column)) {
+      if (searchesColumn(pattern, column) && testPattern(pattern, row, column)) {
         return !term.negated;
       }
     }
@@ -1983,11 +2418,15 @@ function termMatches(term: Term, query: Query, row: Row): boolean {
  * tested one by one, so a term never spans two values; a column without a value is missing. A query without terms
  * matches everything.
  */
-export function matches(query: Query, values: readonly (string | null | undefined)[]): boolean {
+export function matches(query: Query, values: readonly unknown[]): boolean {
+  return matchesRow(query, newRow(values));
+}
+
+/** matches, for a row made by itemRow and rowOf. */
+export function matchesRow(query: Query, row: Row): boolean {
   if (query.parts.length === 0) {
     return true;
   }
-  const row = newRow(values);
   for (let part = 0; part < query.parts.length; part++) {
     const terms = query.parts[part];
     let all = true;
@@ -2017,16 +2456,27 @@ function similarityOf(pattern: Pattern, row: Row, column: number, looseWeight: n
     return 1;
   }
   // The value through the pattern's RegExps when they fit it, else decoded (fastFits).
-  const value = column < row.values.length ? row.values[column] : null;
-  const fast = value !== null && value !== undefined && fastSearches(pattern, row, column, value) ? value : null;
+  const value = valueAt(row, column);
+  const fast = value !== null && fastSearches(pattern, row, column, value) ? value : null;
   const decoded = fast === null ? (textAt(row, column) ?? EMPTY) : EMPTY;
-  const findLoose = (from: number) => (fast !== null ? fastFind(fastOf(pattern), fast, from) : find(pattern.elements, decoded, from, pattern.remembers));
+  // In a value that fits, positions are the same in the string and in its units: what the RegExps cannot find within
+  // their bounds, the elements find in the decoded value.
+  const search = (strict: boolean, from: number): [number, number] | null => {
+    if (fast !== null) {
+      const found = fastFindIn(pattern, strict, fast, from);
+      if (found !== undefined) {
+        return found;
+      }
+    }
+    return find(strict ? pattern.strict : pattern.elements, fast !== null ? textAt(row, column)! : decoded, from, pattern.remembers);
+  };
+  const findLoose = (from: number) => search(false, from);
   const length = fast !== null ? fast.length : decoded.raw.length;
   const ratio = length === 0 ? 1 : Math.min(1, pattern.text.length / length);
   if (pattern.searchType === SearchType.notEquals) {
     return ratio;
   }
-  const direct = fast !== null ? fastFind(fastStrictOf(pattern), fast, 0) : find(pattern.strict, decoded, 0, pattern.remembers);
+  const direct = search(true, 0);
   let similarity = 1;
   if (pattern.searchType === SearchType.startsWith) {
     similarity = 0.95 + ratio * 0.05;
@@ -2080,7 +2530,7 @@ function scoreFilteringTerm(term: Term, query: Query, row: Row): Score | null {
   for (let index = 0; index < term.patterns.length; index++) {
     const pattern = term.patterns[index];
     for (let column = 0; column < query.columns.length; column++) {
-      if (!searchesColumn(pattern, query, column)) {
+      if (!searchesColumn(pattern, column)) {
         continue;
       }
       if (testPattern(pattern, row, column)) {
@@ -2098,11 +2548,15 @@ function scoreFilteringTerm(term: Term, query: Query, row: Row): Score | null {
  * first column, so the rows it found rank first. null when the row does not match; a blank
  * query ranks nothing, one without any terms (e.g. "^") everything, as a match of the first column.
  */
-export function score(query: Query, values: readonly (string | null | undefined)[]): Score | null {
+export function score(query: Query, values: readonly unknown[]): Score | null {
+  return scoreRow(query, newRow(values));
+}
+
+/** score, for a row made by itemRow and rowOf. */
+export function scoreRow(query: Query, row: Row): Score | null {
   if (query.parts.length === 0) {
     return query.blank || query.columns.length === 0 ? null : { column: 0, similarity: 1 };
   }
-  const row = newRow(values);
   let best: Score | null = null;
   for (let part = 0; part < query.parts.length; part++) {
     const terms = query.parts[part];
@@ -2131,6 +2585,10 @@ export function score(query: Query, values: readonly (string | null | undefined)
 export interface Highlight {
   patterns: Pattern[];
   comparisons: Comparison[];
+  /** JavaScript only: the patterns as one RegExp, made on first use. */
+  alternation?: Alternation;
+  /** JavaScript only: how many values have been marked with it. */
+  used?: number;
 }
 
 export interface Mark {
@@ -2163,7 +2621,7 @@ export function highlight(query: Query, columnKey: string | null | undefined): H
       const patterns = query.parts[part][term].patterns;
       for (let index = 0; index < patterns.length; index++) {
         const pattern = patterns[index];
-        const searched = pattern.columns !== null ? column >= 0 && searchesColumn(pattern, query, column) : column < 0 || !query.columns[column].namedOnly;
+        const searched = pattern.columns !== null ? column >= 0 && searchesColumn(pattern, column) : column < 0 || !query.columns[column].namedOnly;
         if (!searched) {
           continue;
         }
@@ -2207,6 +2665,18 @@ export function literalHighlight(query: string): Highlight | null {
  * the patterns, piece by piece, telling what a wildcard covered from the written text.
  */
 export function marks(marked: Highlight, value: string): Mark[] {
+  // A highlight used once (made for one value) is not worth its RegExps; from its second value on, they are.
+  marked.used = (marked.used ?? 0) + 1;
+  if (marked.comparisons.length === 0 && marked.used > 1) {
+    if (alternationFits(marked.patterns)) {
+      const found = alternationMarks(marked, value);
+      if (found !== null) {
+        return found;
+      }
+    } else if (fastMarksFit(marked.patterns, value)) {
+      return fastMarks(marked.patterns, value);
+    }
+  }
   const found: Mark[] = [];
   // Only the patterns whose required text the value has can match it.
   const patterns: Pattern[] = [];

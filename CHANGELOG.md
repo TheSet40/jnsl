@@ -2,6 +2,26 @@
 
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+JavaScript as fast as the regular-expression search it replaced, with the same answers (`docs/performance.md`).
+
+### Changed
+
+- **Values are read only when a term needs them.** `matches` and `score` take any values (each read as its
+  `String()`, as `toText` does) and `createMatcher` no longer copies a row; `searchItemsWithScoring` reads an item's
+  values by key as the search reaches them, and a row's decoded and lower-cased values are made on first use.
+- **One scan decides most values.** A pattern's `RegExp` is joined with a test for combining marks and surrogates,
+  so a value without a match is ruled out, and one with a match found, in the same scan.
+- **Wildcards are searched part by part** (a chain of one `RegExp` per part between wildcards): a value without
+  the parts in order costs one scan, and where each part covers a fixed number of units the chain gives the match
+  itself. Two or more wildcards no longer need the reference matcher, and one wildcard is no longer limited to
+  values of 1 000 characters, where the parts have no optional accent or spacing.
+- **Marks use `RegExp`s** (one for all patterns without a wildcard, else one per pattern) from a highlight's second
+  value on; they decoded every value before.
+- **`tests/fast-paths.mjs`** compares JavaScript's fast paths with its reference matcher on random queries and values
+  and on the places where a value's units are not its code units; it runs in CI.
+
 ## 3.1.0 (2026-12-10)
 
 Faster in JavaScript and a smaller JavaScript bundle, with the same answers (`docs/performance.md`).

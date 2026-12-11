@@ -81,6 +81,7 @@ npm install
 node tests/run-all.mjs               every version (needs php, cmake and a C/C++ compiler, cargo, go)
 node tests/run-all.mjs --available   only the versions whose toolchain is installed
 node tests/every-letter.mjs           every version against the reference on 1.7 million accent and case variants
+node tests/fast-paths.mjs            JavaScript's RegExp fast paths against its own reference matcher
 node tests/bench.mjs                 how fast each version is (docs/performance.md)
 node tests/run-all.mjs js php        only these
 ```

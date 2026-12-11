@@ -126,13 +126,52 @@ Compiling a query builds no `RegExp`: a pattern's is made the first time a value
 a query per value in the bench) costs what it did. The worst case of one wildcard, `a*b` in `b` and 999 `a`, costs
 0.14 ms a value through the `RegExp`, where the reference matcher with its memory of failures takes 3 ms.
 
+## JavaScript against the regular-expression search it replaced
+
+Logex's two lists used the search as regular expressions (1.3, grown into their own `SearchUtils.ts`) until they
+moved to this library. Measured in one process on Logex-like rows, best of 7 after 2 warm-ups, on one Windows 11
+laptop on 2026-12-11 that was not idle (runs varied by up to 30 %; compare the ratios): 20 000 rows of ten short
+columns (order number, customer, address, city, vehicle, status, priority, date, a hidden note) and 2 000 rows of a
+~600-character log message. `old` is Logex's `SearchUtils.ts`; the queries are words, the syntax, comparisons, a
+query typed letter by letter, and on the long rows words, `&`, `|`, one and two wildcards and an exclusion.
+
+| Workload (ms) | old | 3.1.0 | now | now / old |
+|---|---:|---:|---:|---:|
+| filter, 15 words | 68.8 | 103.6 | 57.8 | 0.84 |
+| filter, 12 queries with syntax | 76.8 | 122.3 | 66.7 | 0.87 |
+| filter, 4 comparisons | 27.4 | 30.9 | 21.8 | 0.80 |
+| filter, typing `göteborg & dhl` | 74.0 | 121.0 | 67.3 | 0.91 |
+| rank, 15 words | 87.4 | 146.2 | 96.0 | 1.10 |
+| rank, 12 queries with syntax | 104.2 | 144.2 | 96.0 | 0.92 |
+| mark 4 000 values, 27 queries | 14.6 | 28.0 | 5.7 | 0.39 |
+| long rows: filter, 9 queries | 7.0 | 42.6 | 9.5 | 1.35 |
+| long rows: rank | 27.1 | 80.2 | 20.6 | 0.76 |
+| long rows: mark | 17.9 | 258.0 | 16.7 | 0.93 |
+
+Through each list's own API (the control panel calls the library directly; TrafficView through an adapter that
+reads `renderValue` and hidden columns), the same workloads take 0.6–0.95 of the old time.
+
+What made the difference, in order of effect:
+
+- **Marks by `RegExp`** instead of decoding every value and matching unit by unit (10–20× on long values).
+- **Chains for wildcards**: `kolli*b12*pall` went through the reference matcher (23× the old time on long rows); a
+  chain of three `RegExp`s decides it, and gives the match where the parts have no optional accent or spacing.
+- **No copy of a row** (`toTexts` was a quarter of a filter's time on short rows) and values read by key only when
+  a term reaches them in ranking; a row's lists made on first use.
+- **One scan per value** for a pattern and for what keeps its `RegExp` from deciding (combining marks, surrogates),
+  where 3.1 tested each value for those first, then matched (a fifth of a filter's time).
+- **Columns a pattern searches** worked out when compiling, not per value.
+
+What is left: a value with a wildcard over 256 characters is still tested for combining marks before its `RegExp`
+runs (the long-row filter's 1.35), and a highlight's first value is decoded.
+
 ## Where it is still slow
 
 - **PHP** is 5–10× slower than the compiled versions: about 1 µs per row and query is calls, before any work, and
   decoding a value that passes the shortcuts costs several more.
-- **JavaScript** filters of short values are still 15–25 % behind 1.3 (see "JavaScript and RegExp" below): what is
-  left is the cost of each value, not of matching it. Patterns with an exclusion, two or more wildcards or many
-  optional parts still go through the reference matcher, as do values with combining marks or surrogates.
+- **JavaScript** patterns with an exclusion still go through the reference matcher, as do patterns with optional
+  parts and a wildcard on values over 1 000 characters (or two wildcards), and values with combining marks or
+  surrogates.
 - **Workload 2 in C, Rust and Go** is 2–5 % slower than in 2.1.0: a value with the strict text but not an accent-free
   run (`oslo` and a value with an `l`) costs a scan and an ASCII check where deciding it by matching was about as
   cheap, and the larger pattern costs a little everywhere. Skipping the check for short values was slower still.
