@@ -2,7 +2,7 @@
 
 Versions follow [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 3.2.0 (2026-12-11)
 
 JavaScript as fast as the regular-expression search it replaced, with the same answers (`docs/performance.md`).
 
