@@ -2,6 +2,20 @@
 
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## 3.3.1 (2026-12-13)
+
+JavaScript: exclusions as fast as wildcards. No answer changes.
+
+### Changed
+
+- **Exclusions are matched by `RegExp`s in JavaScript.** A pattern with an exclusion (`dhl*!export`) and no
+  wildcard is translated like one with a single wildcard, the exclusion as a lookahead, on values up to 1 000
+  characters; it went through the reference matcher before. Filtering with one is 7× faster on short rows and 20–25×
+  on rows of 600 characters (`docs/performance.md`). A pattern with both a wildcard and an exclusion still goes
+  through the reference matcher.
+- **`tests/fast-paths.mjs` tries exclusions**: random queries with one, and values with a combining mark after the
+  match, which an exclusion reads.
+
 ## 3.3.0 (2026-12-11)
 
 Ranking a list without sorting it yourself. No answer changes.
