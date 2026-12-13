@@ -2,6 +2,15 @@
 
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Changed
+
+- **PHP tests a value with a PCRE expression.** A pattern within the JavaScript fast path's limits is translated
+  into a PCRE expression, which tests a value that passes the required-text shortcuts without decoding it, where the
+  value is valid UTF-8 without combining marks; anything else is matched as before. Filtering takes about half the time (workload 1: 1 387 → 779 ms)
+  (`docs/performance.md`), with the same answers (`php/tests/fastPaths.php` checks them against the elements).
+
 ## 3.5.0 (2026-12-13)
 
 ### Changed

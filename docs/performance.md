@@ -246,13 +246,30 @@ Looked at the same day and left as they are:
   makes its folded units and offsets. Reading the code units of an ASCII value instead saved about 12 %; the rest is
   spread over the comparison and the row.
 - **PHP**: decoding and matching the values that pass the shortcuts is half of workload 1 (1 508 ms, or 842 with it
-  stubbed out); the other half is calls per row. What made JavaScript fast would make PHP fast too: patterns as
-  PCRE expressions, which have their own JIT.
+  stubbed out); the other half is calls per row. Taken up next (below).
+
+## After 3.5.0: PHP with PCRE
+
+PHP now tests a value that passes the shortcuts with the pattern as a PCRE expression (JavaScript's translation, in
+PCRE syntax), where the value is valid UTF-8 without combining marks and the pattern within the JavaScript limits.
+The bench on 2026-12-13 (best of 5; this PHP has no PCRE JIT):
+
+| Workload | php before | php now |
+|---|---:|---:|
+| 1-filter-words | 1 387 | 779 |
+| 2-filter-syntax | 1 656 | 887 |
+| 3-filter-compare | 934 | 956 |
+| 4-rank | 2 440 | 2 103 |
+| 5-mark | 306 | 321 |
+
+Comparisons and marks do not use it, and ranking still decodes a matching value for its similarity. The worst case
+of the bound, `a*!b` on 999 `a` and a `b`, costs 7 ms a value, where the elements take 173 ms.
+`php/tests/fastPaths.php` gave the elements' answers on 3.6 million checks (three seeds of 200 000 queries).
 
 ## Where it is still slow
 
-- **PHP** is 5–10× slower than the compiled versions: about 1 µs per row and query is calls, before any work, and
-  decoding a value that passes the shortcuts costs several more.
+- **PHP** is 6–14× slower than the compiled versions: about 1 µs per row and query is calls, before any work;
+  comparisons, ranking's similarity and marks still decode a value.
 - **JavaScript** patterns with optional parts and a wildcard (or an exclusion) on values over 1 000 characters, with
   two wildcards and optional parts, or with both a wildcard and an exclusion, still go through the reference matcher,
   as do values with combining marks or surrogates.

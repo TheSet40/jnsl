@@ -6,8 +6,9 @@ namespace Jnsl\Search;
 
 /**
  * The search, as spec/search.md defines it: the reference js/src/search/core.ts ported function by function, with
- * the same names and order. It uses no regular expressions, locale or multi-byte functions, only arrays of code
- * points and the tables of spec/tables.json. The public API is Query, Highlight and Search.
+ * the same names and order. It uses no locale or multi-byte functions, only arrays of code points and the tables of
+ * spec/tables.json; as the reference does, it searches a value with a pattern as a regular expression where that is
+ * exact and bounded. The public API is Query, Highlight and Search.
  *
  * @internal
  */
@@ -771,17 +772,25 @@ final class Core
             if ($current->kind === self::KIND_LAZY || $current->kind === self::KIND_GREEDY) {
                 return true;
             }
-            $varies = $current->kind === self::KIND_SPACES;
-            if ($current->kind === self::KIND_CHAR) {
-                foreach ($current->alternatives as $alternative) {
-                    if (count($alternative) !== count($current->alternatives[0])) {
-                        $varies = true;
-                    }
-                }
-            }
-            if ($varies) {
+            if (self::varies($current)) {
                 $varying++;
                 if ($varying >= self::MOST_VARYING) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** Whether the element may cover different lengths: optional whitespace, or alternatives of different lengths. */
+    private static function varies(Element $current): bool
+    {
+        if ($current->kind === self::KIND_SPACES) {
+            return true;
+        }
+        if ($current->kind === self::KIND_CHAR) {
+            foreach ($current->alternatives as $alternative) {
+                if (count($alternative) !== count($current->alternatives[0])) {
                     return true;
                 }
             }
@@ -793,6 +802,135 @@ final class Core
     {
         $pattern->required = self::requiredTexts($pattern->elements, false);
         $pattern->requiredPlain = self::requiredTexts($pattern->elements, true);
+    }
+
+    // -----------------------------------------------------------------------------------------------------------------
+    // PHP and JavaScript only, not in the compiled versions: a pattern as a regular expression. PCRE matches a string
+    // where it is, without decoding it into arrays, many times faster than the elements.
+    //
+    // The search's order of alternatives and of backtracking is a PCRE expression's, so the translation is exact: a
+    // written character is its alternatives in order, `(?:a|b|)`; a folded unit is the class of every code point that
+    // folds to it (Tables::FOLD); optional spacing is greedy whitespace; an exclusion is the lookahead `(?!.*?x)`. In
+    // UTF-8 mode PCRE reads code points, which are a value's units when it is valid UTF-8 (preg_match fails on any
+    // other) and has no combining mark to compose: testPattern tries no other value.
+    //
+    // PCRE does not remember where it failed, so an expression is used only where its backtracking stays bounded: a
+    // pattern without a wildcard or an exclusion and with fewer than MOST_VARYING varying elements, on any value; one
+    // with a single wildcard or a single exclusion, on values up to MOST_FAST_WILDCARD_LENGTH bytes. Past
+    // pcre.backtrack_limit preg_match fails too, and the elements search the value.
+
+    /** The most elements an expression is made of, as in JavaScript. */
+    private const MOST_FAST_ELEMENTS = 64;
+
+    /** The longest value, in bytes, a pattern with a wildcard or an exclusion is searched by its expression. */
+    private const MOST_FAST_WILDCARD_LENGTH = 1000;
+
+    /** @var array<int, string> unitSource of each unit asked for. */
+    private static array $unitSources = [];
+
+    /** @var array<int, int[]>|null The code points that fold to another, by what they fold to. */
+    private static ?array $foldClasses = null;
+
+    /** Pattern::$fastLongest: which values, if any, the pattern's expression searches. */
+    private static function setFast(Pattern $pattern): void
+    {
+        $elements = $pattern->elements;
+        $wildcards = 0;
+        $exclusions = 0;
+        // The elements, an exclusion's included: its lookahead backtracks through them from every place.
+        for ($index = 0; $index < count($elements) && count($elements) <= self::MOST_FAST_ELEMENTS; $index++) {
+            $current = $elements[$index];
+            if ($current->kind === self::KIND_NOT_AFTER) {
+                $exclusions++;
+                array_push($elements, ...$current->excluded);
+            } elseif ($current->kind === self::KIND_LAZY || $current->kind === self::KIND_GREEDY) {
+                $wildcards++;
+            }
+        }
+        if (count($elements) > self::MOST_FAST_ELEMENTS || $wildcards + $exclusions > 1) {
+            return;
+        }
+        $varying = 0;
+        foreach ($elements as $current) {
+            if (self::varies($current)) {
+                $varying++;
+            }
+        }
+        if ($varying < self::MOST_VARYING) {
+            $pattern->fastLongest = $wildcards + $exclusions === 0 ? PHP_INT_MAX : self::MOST_FAST_WILDCARD_LENGTH;
+        }
+    }
+
+    /** The pattern's expression, made on first use: compiling a query stays cheap. */
+    private static function fastOf(Pattern $pattern): string
+    {
+        return $pattern->fast ??= "/" . self::fastSource($pattern->elements) . "/su";
+    }
+
+    /**
+     * The PCRE source of the elements.
+     *
+     * @param Element[] $elements
+     */
+    private static function fastSource(array $elements): string
+    {
+        $source = "";
+        foreach ($elements as $current) {
+            if ($current->kind === self::KIND_CHAR) {
+                $alternatives = [];
+                foreach ($current->alternatives as $alternative) {
+                    $items = "";
+                    foreach ($alternative as $item) {
+                        $items .= self::unitSource($item);
+                    }
+                    $alternatives[] = $items;
+                }
+                $source .= count($alternatives) === 1 && count($current->alternatives[0]) === 1 ? $alternatives[0] : "(?:" . implode("|", $alternatives) . ")";
+            } elseif ($current->kind === self::KIND_SPACES) {
+                $source .= self::unitSource(self::ANY_WHITESPACE) . "*";
+            } elseif ($current->kind === self::KIND_LAZY) {
+                $source .= ".*?";
+            } elseif ($current->kind === self::KIND_GREEDY) {
+                $source .= ".*";
+            } elseif ($current->kind === self::KIND_NOT_AFTER) {
+                $source .= "(?!.*?" . self::fastSource($current->excluded) . ")";
+            } elseif ($current->kind === self::KIND_START) {
+                $source .= "\\A";
+            } else {
+                // Not `$`, which also matches before a final newline.
+                $source .= "\\z";
+            }
+        }
+        return $source;
+    }
+
+    /** The source matching one code point whose fold is `unit` (ANY_WHITESPACE: whitespace). */
+    private static function unitSource(int $unit): string
+    {
+        if (isset(self::$unitSources[$unit])) {
+            return self::$unitSources[$unit];
+        }
+        if (self::$foldClasses === null) {
+            self::$foldMap ??= self::pairMap(Tables::FOLD);
+            self::$foldClasses = [];
+            foreach (self::$foldMap as $codePoint => $folded) {
+                if ($codePoint !== $folded) {
+                    self::$foldClasses[$folded][] = $codePoint;
+                }
+            }
+        }
+        if ($unit === self::ANY_WHITESPACE) {
+            $members = Tables::WHITESPACE;
+        } else {
+            // A code point that folds to another is not found by itself.
+            $members = self::fold($unit) === $unit ? [$unit] : [];
+            array_push($members, ...(self::$foldClasses[$unit] ?? []));
+        }
+        $source = "";
+        foreach ($members as $member) {
+            $source .= sprintf("\\x{%x}", $member);
+        }
+        return self::$unitSources[$unit] = count($members) === 1 ? $source : "[" . $source . "]";
     }
 
     // -----------------------------------------------------------------------------------------------------------------
@@ -1505,6 +1643,7 @@ final class Core
         $pattern->searchType = self::termSearchType(count($markers) > 0, $startsWith, $endsWith);
         self::setRequired($pattern);
         $pattern->remembers = self::remembersFailures($pattern->elements);
+        self::setFast($pattern);
         return $pattern;
     }
 
@@ -1884,6 +2023,7 @@ final class Core
                 self::setRequired($pattern);
             }
             $pattern->remembers = self::remembersFailures($pattern->elements);
+            self::setFast($pattern);
             $parts[] = [new Term([$pattern], false)];
         }
         return new Query($parts, self::parseColumns($columns), self::columnKeys($columns), count($ranges) === 0, $looseWeight);
@@ -1986,6 +2126,14 @@ final class Core
         }
         if (!self::hasRequired($pattern, $value, self::lowerAt($row, $column, $value))) {
             return false;
+        }
+        // Without a combining mark (lead bytes 0xcc and 0xcd: U+0300–U+037F) and within the bounds, the expression
+        // decides, unless preg_match fails (not UTF-8, or past the backtrack limit).
+        if (strlen($value) <= $pattern->fastLongest && strpbrk($value, "\xcc\xcd") === false) {
+            $found = preg_match(self::fastOf($pattern), $value);
+            if ($found !== false) {
+                return ($found === 1) !== $pattern->inverted;
+            }
         }
         $text = self::textAt($row, $column);
         return $text !== null && (self::find($pattern->elements, $text, 0, $pattern->remembers) !== null) !== $pattern->inverted;
@@ -2243,6 +2391,7 @@ final class Core
             $pattern->elements[0]->piece = 0;
             self::setRequired($pattern);
             $pattern->remembers = self::remembersFailures($pattern->elements);
+            self::setFast($pattern);
             $markedPatterns[] = $pattern;
         }
         return count($markedPatterns) === 0 ? null : new Highlight($markedPatterns, []);

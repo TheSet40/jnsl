@@ -47,6 +47,12 @@ final class Pattern
     /** Whether a search remembers where it failed (Core::remembersFailures). */
     public bool $remembers = false;
 
+    /** The longest value, in bytes, the elements are searched as a PCRE expression (Core::setFast); 0: none. */
+    public int $fastLongest = 0;
+
+    /** The elements as a PCRE expression, made on first use (Core::fastOf); null before. */
+    public ?string $fast = null;
+
     /**
      * @param int[]|null $columns
      */

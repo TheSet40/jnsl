@@ -93,6 +93,7 @@ From the repository root:
 ```
 php php/tests/api.php                                             # the PHP API
 php php/tests/searchTerms.php                                     # SearchTerms
+php php/tests/fastPaths.php                                       # the PCRE fast path against the elements
 php php/tests/runner.php tests/compiled/cases.txt > answers.txt   # the shared suite ...
 node tests/compare.mjs answers.txt u                              # ... compared with the expected answers
 node tests/run-all.mjs php                                        # all of the above
