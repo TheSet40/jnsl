@@ -2,9 +2,10 @@
 
 Versions follow [Semantic Versioning](https://semver.org/).
 
-## 3.3.1 (2026-12-13)
+## 3.4.0 (2026-12-13)
 
-JavaScript: exclusions as fast as wildcards. No answer changes.
+JavaScript: exclusions as fast as wildcards. No answer changes. (Released at first as 3.3.1, which is withdrawn: a
+faster path is a feature, not a fix.)
 
 ### Changed
 

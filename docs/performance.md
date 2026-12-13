@@ -190,7 +190,7 @@ measure as in 2.2; JavaScript's are those of 3.2. Workloads 5 and 6 are now meas
 Workload 5 compiles a query for each of its 4 000 values, so it measures compiling (3–4 µs a query in Rust and Go)
 as much as marking; Rust is the slowest compiled version there.
 
-## 3.3.1: exclusions in JavaScript
+## 3.4.0: exclusions in JavaScript
 
 A pattern with an exclusion (`dhl*!export`) went through the reference matcher in JavaScript, decoding every value.
 It is now a `RegExp` with the exclusion as a lookahead, `(?![^]*?export)`, bounded like one wildcard (values up to

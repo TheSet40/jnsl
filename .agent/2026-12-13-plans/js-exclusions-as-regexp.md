@@ -38,6 +38,6 @@ gain little, and a RegExp of two wildcards can backtrack cubically.
     random ones alone do not find the fused-scan hole (the mark must fall between two parts of the excluded text); the
     boundary cases do.
   - Validation: it passes and reports how many checks had an exclusion.
-- [x] 4. Documents and version: ARCHITECTURE (caveat row, fast-path contract), `docs/performance.md`, CHANGELOG 3.3.1,
+- [x] 4. Documents and version: ARCHITECTURE (caveat row, fast-path contract), `docs/performance.md`, CHANGELOG 3.4.0,
   version numbers of every package.
   - Validation: `node tests/run-all.mjs --available` passes.
