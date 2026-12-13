@@ -12,6 +12,6 @@ paths are features).
 - [x] 2. ✅ Keep the chosen setting in `wasm/Cargo.toml`, rebuild the module, record the figures in
   `docs/performance.md`, the CHANGELOG's "Unreleased" and ARCHITECTURE.md if it names the setting.
   - Validation: `node tests/run-all.mjs --available`; `node tests/every-letter.mjs js wasm`.
-- [ ] 3. ✅ Release 3.5.0: version commit, tags `v3.5.0` and `go/v3.5.0`, push, GitHub release with the npm tarball.
+- [x] 3. ✅ Release 3.5.0: version commit, tags `v3.5.0` and `go/v3.5.0`, push, GitHub release with the npm tarball.
   - Validation: `git fetch --all --prune` before; after, the remote tags point at the version commit and the release's
     tarball has that commit's files.

@@ -2,7 +2,7 @@
 
 Versions follow [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 3.5.0 (2026-12-13)
 
 ### Changed
 
