@@ -256,6 +256,8 @@ interface Pattern {
   strictChain: Chain | null;
   /** JavaScript only: the elements as a RegExp with a group per piece, for marks; made on first use. */
   fastPieces: RegExp | null;
+  /** JavaScript only: whether a match of `fast` reads the value only up to its end (no exclusion), so missingOrUnfitOf may decide. */
+  fastReadsToEnd: boolean;
   /** JavaScript only: `fast` or NOT_CODE_UNITS, made on first use (missingOrUnfitOf). */
   fastOrUnfit: RegExp | null;
   /** For each of the query's columns, whether the pattern searches it (setSearched). */
@@ -735,8 +737,9 @@ function setPlain(pattern: Pattern): void {
 // V8 does not remember where it failed, so a RegExp is used only where its backtracking stays bounded, and only on
 // values whose units are their UTF-16 code units (no surrogate, no combining mark: fastFits):
 // - a pattern without a wildcard or an exclusion and with fewer than MOST_VARYING varying elements, on any value;
-// - one with a single wildcard, on values up to MOST_FAST_WILDCARD_LENGTH: each start may scan the rest of the value,
-//   so a value costs at most its length squared. Two wildcards could cost the length cubed.
+// - one with a single wildcard or a single exclusion, on values up to MOST_FAST_WILDCARD_LENGTH: each start may scan
+//   the rest of the value, so a value costs at most its length squared. Two could cost the length cubed.
+// An exclusion is written text only, so it is the lookahead (?![^]*?x): x at no position from here to the end.
 
 let foldClasses: Map<number, number[]> | null = null;
 
@@ -793,7 +796,7 @@ function unitSourceOf(unit: number): string {
 /** The most elements a RegExp is made of: V8 compiles a regular expression recursively, and a long query overflows it. */
 const MOST_FAST_ELEMENTS = 64;
 
-/** The elements as a global RegExp. They have no exclusion (setFast). */
+/** The elements as a global RegExp. */
 function fastRegExpOf(elements: Element[]): RegExp {
   return new RegExp(fastSource(elements, 0, elements.length), "g");
 }
@@ -819,6 +822,8 @@ function fastSource(elements: Element[], from: number, to: number): string {
       source += "[^]*?";
     } else if (current.kind === KIND_GREEDY) {
       source += "[^]*";
+    } else if (current.kind === KIND_NOT_AFTER) {
+      source += "(?![^]*?" + fastSource(current.excluded, 0, current.excluded.length) + ")";
     } else if (current.kind === KIND_START) {
       source += "^";
     } else {
@@ -837,22 +842,34 @@ function setFast(pattern: Pattern): void {
     return;
   }
   let wildcards = 0;
-  let varying = 0;
-  for (let index = 0; index < pattern.elements.length; index++) {
-    const current = pattern.elements[index];
+  let exclusions = 0;
+  // The elements, an exclusion's included: its lookahead backtracks through them from every place.
+  const elements = [...pattern.elements];
+  for (let index = 0; index < elements.length; index++) {
+    const current = elements[index];
     if (current.kind === KIND_NOT_AFTER) {
-      return;
-    }
-    if (current.kind === KIND_LAZY || current.kind === KIND_GREEDY) {
+      exclusions++;
+      elements.push(...current.excluded);
+    } else if (current.kind === KIND_LAZY || current.kind === KIND_GREEDY) {
       wildcards++;
-    } else if (current.kind === KIND_SPACES || (current.kind === KIND_CHAR && current.alternatives.some((alternative) => alternative.length !== current.alternatives[0].length))) {
+    }
+  }
+  if (elements.length > MOST_FAST_ELEMENTS) {
+    return;
+  }
+  let varying = 0;
+  for (let index = 0; index < elements.length; index++) {
+    const current = elements[index];
+    if (current.kind === KIND_SPACES || (current.kind === KIND_CHAR && current.alternatives.some((alternative) => alternative.length !== current.alternatives[0].length))) {
       varying++;
     }
   }
-  if (wildcards <= 1 && varying < MOST_VARYING) {
-    pattern.fastLongest = wildcards === 0 ? Infinity : MOST_FAST_WILDCARD_LENGTH;
+  if (wildcards + exclusions <= 1 && varying < MOST_VARYING) {
+    pattern.fastLongest = wildcards + exclusions === 0 ? Infinity : MOST_FAST_WILDCARD_LENGTH;
   }
-  pattern.chains = wildcards > 0;
+  pattern.fastReadsToEnd = exclusions === 0;
+  // A chain is searched on values of any length, where an exclusion's lookahead would read the rest from every place.
+  pattern.chains = wildcards > 0 && exclusions === 0;
 }
 
 /** The pattern's RegExp (and its strict one), made on first use: compiling a query stays cheap. */
@@ -1783,7 +1800,7 @@ function emptyPiece(): Element[] {
 }
 
 function newPattern(searchType: SearchType, columns: number[] | null): Pattern {
-  return { elements: [], wildcards: [], text: [], searchType, columns, comparison: null, inverted: false, strict: [], required: "", plain: [], plainRuns: [], remembers: false, fastLongest: 0, fast: null, fastStrict: null, chains: false, chain: null, strictChain: null, fastPieces: null, fastOrUnfit: null, searched: [] };
+  return { elements: [], wildcards: [], text: [], searchType, columns, comparison: null, inverted: false, strict: [], required: "", plain: [], plainRuns: [], remembers: false, fastLongest: 0, fast: null, fastStrict: null, chains: false, chain: null, strictChain: null, fastPieces: null, fastReadsToEnd: true, fastOrUnfit: null, searched: [] };
 }
 
 /** A term's text (code points and markers) as a pattern in `columns`. */
@@ -2358,7 +2375,7 @@ function testPattern(pattern: Pattern, row: Row, column: number): boolean {
   }
   // One scan for the pattern or for a unit that would keep its RegExp from deciding (fastFits) decides most values:
   // a value with neither has no match, and a match that comes first and is followed by no combining mark is one.
-  if (pattern.fastLongest === Infinity || (value.length <= pattern.fastLongest && value.length <= MOST_FUSED_WILDCARD_LENGTH)) {
+  if (pattern.fastReadsToEnd && (pattern.fastLongest === Infinity || (value.length <= pattern.fastLongest && value.length <= MOST_FUSED_WILDCARD_LENGTH))) {
     const found = missingOrUnfitOf(pattern).exec(value);
     if (found === null) {
       return pattern.inverted;

@@ -190,13 +190,33 @@ measure as in 2.2; JavaScript's are those of 3.2. Workloads 5 and 6 are now meas
 Workload 5 compiles a query for each of its 4 000 values, so it measures compiling (3–4 µs a query in Rust and Go)
 as much as marking; Rust is the slowest compiled version there.
 
+## 3.3.1: exclusions in JavaScript
+
+A pattern with an exclusion (`dhl*!export`) went through the reference matcher in JavaScript, decoding every value.
+It is now a `RegExp` with the exclusion as a lookahead, `(?![^]*?export)`, bounded like one wildcard (values up to
+1 000 characters). Filtering in one process, two columns (a title of 20 characters and a text of Swedish words), four
+exclusion queries, best of 7, on the same laptop on 2026-12-13, against the same code with the `RegExp`s turned off:
+
+| Rows | before (reference matcher) | now |
+|---|---:|---:|
+| 20 000, text of 60 characters | 68 ms | 10 ms |
+| 2 000, text of 600 characters | 101 ms | 4 ms |
+
+The worst case of the bound, `a*!b` on 999 `a` and a `b`, costs 0.3 ms a value, where the reference matcher takes
+7 ms. The bench does not move: one of workload 2's 20 queries has an exclusion (143 ms, against 141 ms in 3.3.0).
+
+The other leftovers were measured the same way and left as they are: `göteborg*dhl*pall` (two wildcards, an optional
+accent) on 600 characters takes 74 ms against the reference matcher's 106, through the chain that rules values out;
+one wildcard with accents on 2 000 characters 43 against 33; values with combining marks 32 against 32. A `RegExp` of
+two wildcards could backtrack the length cubed, and values with combining marks need decoding.
+
 ## Where it is still slow
 
 - **PHP** is 5–10× slower than the compiled versions: about 1 µs per row and query is calls, before any work, and
   decoding a value that passes the shortcuts costs several more.
-- **JavaScript** patterns with an exclusion still go through the reference matcher, as do patterns with optional
-  parts and a wildcard on values over 1 000 characters (or two wildcards), and values with combining marks or
-  surrogates.
+- **JavaScript** patterns with optional parts and a wildcard (or an exclusion) on values over 1 000 characters, with
+  two wildcards and optional parts, or with both a wildcard and an exclusion, still go through the reference matcher,
+  as do values with combining marks or surrogates.
 - **Workload 2 in C, Rust and Go** is 2–5 % slower than in 2.1.0: a value with the strict text but not an accent-free
   run (`oslo` and a value with an `l`) costs a scan and an ASCII check where deciding it by matching was about as
   cheap, and the larger pattern costs a little everywhere. Skipping the check for short values was slower still.

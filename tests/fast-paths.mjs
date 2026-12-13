@@ -43,6 +43,12 @@ const value = () => {
   return random() < 0.05 ? text.repeat(40 + Math.floor(random() * 40)) : text;
 };
 const query = (wildcards) => {
+  // Some text, an exclusion of more text: a combining mark or a surrogate in the value after the match changes what the
+  // exclusion finds, which the RegExp reads with a lookahead.
+  if (random() < 0.2) {
+    const words = () => pick(atoms) + (random() < 0.5 ? pick(["", " ", "  "]) + pick(atoms) : "");
+    return (random() < 0.5 ? words() : "") + pick(["*!", "%!", "**!"]) + words() + (random() < 0.2 ? pick(["$", "*", " x"]) : "");
+  }
   let text = "";
   for (let count = 1 + Math.floor(random() * 5); count > 0; count--) {
     text += wildcards && random() < 0.35 ? pick(["*", "*", "**", "%"]) : random() < 0.6 ? pick(atoms) : pick(markers);
@@ -59,6 +65,7 @@ const bits = (number) => {
 const scoreText = (scored) => (scored === null ? "null" : `${scored.column}:${bits(scored.similarity)}`);
 let differences = 0;
 let checks = 0;
+let exclusionChecks = 0;
 const differ = (what, ...details) => {
   differences++;
   console.log(`differs: ${what}`, ...details.map((detail) => JSON.stringify(detail)));
@@ -70,6 +77,9 @@ const compare = (text, rows, options) => {
   const referenceQuery = reference.compile(text, columns, options);
   for (const row of rows) {
     checks += 2;
+    if (/[*%]!/.test(text)) {
+      exclusionChecks += 2;
+    }
     if (fast.matches(fastQuery, row) !== reference.matches(referenceQuery, row)) {
       differ("matches", text, row);
     }
@@ -107,6 +117,8 @@ const boundaries = [
   ["x", "\ud800x"], ["x", "x\udc00"], ["x*y", "x\ud83d\ude00y"], ["\ufffd", "\ud800"], ["x", "x\u0308"], ["ab|b", "a\u0301b"],
   // A mark the RegExp itself finds: written in the query, or one that folds to a letter (U+0345 is \u03b9).
   ["x\u0308", "x\u0308"], ["\u03b1\u03b9", "\u03b1\u0345"], ["\u03b9", "\u0345"], ["x\u0308y", "x\u0308y"],
+  // An exclusion reads the value after the match: a mark there joins what it excludes.
+  ["dhl*!e x", "dhl e\u0301 x"], ["dhl*!ex", "dhl e\u0301x"], ["a*!b", "a\u0301b"], ["a*!xy", "a x\u0301y"], ["a*!x", "a \ud83d\ude00x"],
 ];
 for (const [text, marked] of boundaries) {
   compare(text, [[marked, null, null], [null, marked, marked]], undefined);
@@ -116,5 +128,5 @@ for (let iteration = 0; iteration < iterations && differences < 10; iteration++)
   const options = random() < 0.5 ? undefined : { looseWeight: 1 };
   compare(text, [[value(), value(), value()], [value(), value(), value()], [value(), value(), value()]], options);
 }
-console.log(differences === 0 ? `The fast paths give the reference's answers: ${checks} checks.` : `${differences} differences.`);
+console.log(differences === 0 ? `The fast paths give the reference's answers: ${checks} checks, ${exclusionChecks} of matches and scores with an exclusion.` : `${differences} differences.`);
 process.exitCode = differences === 0 ? 0 : 1;
