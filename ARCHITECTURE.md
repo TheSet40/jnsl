@@ -130,7 +130,8 @@ the history is in one place (see `CHANGELOG.md`). 0.x was a set of search types 
 1.x was the syntax, on JavaScript regular expressions; 2.0 is the syntax without regular expressions, in seven
 languages; 2.1 ranks direct matches first and is several times faster (`docs/performance.md`); 3.0 adds terms that
 mark without filtering (`~`); 3.1 matches most patterns with a `RegExp` in JavaScript, and 3.2 makes
-JavaScript as fast as the regular-expression search it replaced; 3.3 ranks a whole list in one call; 3.4 matches exclusions with a `RegExp` in JavaScript.
+JavaScript as fast as the regular-expression search it replaced; 3.3 ranks a whole list in one call; 3.4 matches
+exclusions with a `RegExp` in JavaScript; 3.6 matches most patterns with a PCRE expression in PHP.
 
 ## 7. Caveats
 
