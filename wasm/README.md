@@ -11,7 +11,8 @@ wasm/js/index.mjs    the wrapper: an ES module with JSDoc types
 wasm/build.mjs       builds wasm/pkg/jnsl_search.wasm (not committed)
 ```
 
-The module is 96 066 bytes (41 658 gzipped), of which about 35 000 are the tables of `spec/tables.json`.
+The module is 127 913 bytes (49 757 gzipped), of which about 35 000 are the tables of `spec/tables.json`. It is built
+for speed (`opt-level = 3`): `docs/performance.md` compares the settings.
 
 ## Build
 

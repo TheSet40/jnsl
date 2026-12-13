@@ -9,6 +9,8 @@ Versions follow [Semantic Versioning](https://semver.org/).
 - **C++ checks a row without allocating.** `Query::matches` and `Query::score` converted a row's values into a
   `std::vector` grown value by value for every row; they now convert up to 32 values on the stack (a vector beyond
   that). C++ now searches as fast as the C core it wraps, where it took up to twice as long (`docs/performance.md`).
+- **WebAssembly is built for speed.** The module is compiled with `opt-level = 3` instead of `"s"`: 8–18 % faster,
+  for a module of 128 KB instead of 100 KB (50 KB gzipped instead of 43). Rebuild it with `node wasm/build.mjs`.
 
 ## 3.4.0 (2026-12-13)
 

@@ -223,12 +223,25 @@ every check, growing it value by value; it now converts them on the stack (up to
 | 3-filter-compare | 21 | 67 | 22 |
 | 4-rank | 156 | 237 | 146 |
 
+WebAssembly is now built for speed (`opt-level = 3`, it was `"s"`), in 3.5.0. Best of 10 runs, with the module's
+size and its size gzipped:
+
+| Build | bytes | gzip | 1-filter-words | 2-filter-syntax | 3-filter-compare | 4-rank | 5-mark |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `"s"` (until 3.4) | 99 754 | 43 421 | 256 | 335 | 103 | 369 | 85 |
+| `"s"`, the `jnsl` crate `3` | 114 191 | 45 613 | 244 | 316 | 90 | 350 | 79 |
+| `3` (3.5.0) | 127 913 | 49 757 | 236 | 306 | 84 | 340 | 77 |
+| `"s"`, both crates `3` | 137 194 | 52 447 | 233 | 301 | 80 | 333 | 77 |
+| `2` | 122 985 | 48 483 | 245 | 320 | 91 | 355 | 75 |
+
+`3` for the whole module is about as fast as the largest build and the simplest setting: 6 KB more gzipped for
+8–18 % less time. Only the search crate at `3` keeps half the gain for 2 KB. `wasm-opt` (Binaryen) was not tried: it
+would add a tool to the build.
+
 Looked at the same day and left as they are:
 
-- **WebAssembly** costs about twice its Rust core. The wrapper already hands over only the values that have the text
-  a query needs; what is left is copying them in as UTF-8 (about 80 of workload 1's 252 ms) and the module itself.
-  Building the module with `opt-level = 3` instead of `"s"` is 8–18 % faster (workload 1: 258 → 232 ms) for a module
-  28 % larger (gzip 43.7 → 50.0 KB).
+- **The WebAssembly wrapper** already hands over only the values that have the text a query needs; what is left is
+  copying them in as UTF-8 (about 80 of workload 1's 252 ms) and the module itself.
 - **JavaScript comparisons** (workload 3: 99 ms against C's 21) read only a value's code points, but `decode` also
   makes its folded units and offsets. Reading the code units of an ASCII value instead saved about 12 %; the rest is
   spread over the comparison and the row.
