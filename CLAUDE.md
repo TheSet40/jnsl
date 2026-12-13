@@ -1,1 +1,1 @@
-Read "AGENTS.md" for instructions that should not be deviated from unless told otherwise.
+Read "Instructions.md" for instructions that should not be deviated from unless told otherwise.
