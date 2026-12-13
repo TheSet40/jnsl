@@ -154,6 +154,22 @@ void testValues() {
   CHECK(!search::Query(std::string_view(buffer).substr(0, 3)).matches({std::string_view(buffer).substr(3)}));
   CHECK(search::Query("a\0b"sv).matches({"xa\0by"sv}));
   CHECK(!search::Query("a\0b"sv).matches({"xaby"sv}));
+
+  // A row longer than the values kept on the stack: every value is still read, in its place.
+  std::vector<search::Column> wideColumns;
+  for (int index = 0; index < 40; index++) {
+    wideColumns.push_back(search::Column{"c" + std::to_string(index)});
+  }
+  const search::Query wideDhl("dhl", wideColumns);
+  std::vector<std::string> wide(40, "Bring");
+  CHECK(!wideDhl.matches(wide));
+  wide[31] = "DHL";
+  CHECK(wideDhl.matches(wide));
+  CHECK(wideDhl.score(wide).has_value() && wideDhl.score(wide)->column == 31);
+  wide[31] = "Bring";
+  wide[39] = "DHL";
+  CHECK(wideDhl.matches(wide));
+  CHECK(wideDhl.score(wide).has_value() && wideDhl.score(wide)->column == 39);
 }
 
 void testRank() {

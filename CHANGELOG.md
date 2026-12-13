@@ -2,6 +2,14 @@
 
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Changed
+
+- **C++ checks a row without allocating.** `Query::matches` and `Query::score` converted a row's values into a
+  `std::vector` grown value by value for every row; they now convert up to 32 values on the stack (a vector beyond
+  that). C++ now searches as fast as the C core it wraps, where it took up to twice as long (`docs/performance.md`).
+
 ## 3.4.0 (2026-12-13)
 
 JavaScript: exclusions as fast as wildcards. No answer changes. (Released at first as 3.3.1, which is withdrawn: a

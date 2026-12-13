@@ -86,14 +86,39 @@ template <typename Text>
   return text.has_value() ? toValue(std::string_view(*text)) : toValue(std::nullopt);
 }
 
-template <typename Values>
-std::vector<::jnsl_search_value> toValues(const Values &values) {
-  std::vector<::jnsl_search_value> converted;
-  for (const auto &value : values) {
-    converted.push_back(toValue(value));
+/// A row's values as the core takes them: on the stack for a row of up to `inPlace` values, so checking a row does
+/// not allocate.
+class RowValues {
+ public:
+  template <typename Values>
+  explicit RowValues(const Values &values) {
+    for (const auto &value : values) {
+      if (count < inPlace) {
+        local[count] = toValue(value);
+      } else {
+        if (count == inPlace) {
+          spilled.assign(local, local + inPlace);
+        }
+        spilled.push_back(toValue(value));
+      }
+      count++;
+    }
   }
-  return converted;
-}
+
+  const ::jnsl_search_value *data() const noexcept {
+    return count <= inPlace ? local : spilled.data();
+  }
+
+  std::size_t size() const noexcept {
+    return count;
+  }
+
+ private:
+  static constexpr std::size_t inPlace = 32;
+  ::jnsl_search_value local[inPlace];
+  std::vector<::jnsl_search_value> spilled;
+  std::size_t count = 0;
+};
 
 inline std::vector<::jnsl_search_column> toColumns(const std::vector<Column> &columns) {
   std::vector<::jnsl_search_column> converted;
@@ -212,7 +237,7 @@ class Query {
   /// std::string_view, const char *) or an optional of text.
   template <typename Values>
   bool matches(const Values &values) const {
-    const std::vector<::jnsl_search_value> converted = detail::toValues(values);
+    const detail::RowValues converted(values);
     return ::jnsl_search_matches(handle.get(), converted.data(), converted.size());
   }
 
@@ -226,7 +251,7 @@ class Query {
   /// score also matches). A blank query scores nothing; one without any terms (e.g. "^") every row.
   template <typename Values>
   std::optional<Score> score(const Values &values) const {
-    const std::vector<::jnsl_search_value> converted = detail::toValues(values);
+    const detail::RowValues converted(values);
     Score scored{0, 0.0};
     if (!::jnsl_search_score(handle.get(), converted.data(), converted.size(), &scored.column, &scored.similarity)) {
       return std::nullopt;

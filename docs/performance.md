@@ -210,6 +210,32 @@ accent) on 600 characters takes 74 ms against the reference matcher's 106, throu
 one wildcard with accents on 2 000 characters 43 against 33; values with combining marks 32 against 32. A `RegExp` of
 two wildcards could backtrack the length cubed, and values with combining marks need decoding.
 
+## After 3.4.0: the wrappers
+
+The bench on 2026-12-13 (best of 5): C++ took up to twice C's time in workloads 1–4 (209 ms against 114 in
+workload 1), though it is the C core behind a header. The header converted a row's values into a `std::vector` for
+every check, growing it value by value; it now converts them on the stack (up to 32 values, a vector beyond that):
+
+| Workload | c | cpp before | cpp now |
+|---|---:|---:|---:|
+| 1-filter-words | 117 | 209 | 110 |
+| 2-filter-syntax | 145 | 236 | 142 |
+| 3-filter-compare | 21 | 67 | 22 |
+| 4-rank | 156 | 237 | 146 |
+
+Looked at the same day and left as they are:
+
+- **WebAssembly** costs about twice its Rust core. The wrapper already hands over only the values that have the text
+  a query needs; what is left is copying them in as UTF-8 (about 80 of workload 1's 252 ms) and the module itself.
+  Building the module with `opt-level = 3` instead of `"s"` is 8–18 % faster (workload 1: 258 → 232 ms) for a module
+  28 % larger (gzip 43.7 → 50.0 KB).
+- **JavaScript comparisons** (workload 3: 99 ms against C's 21) read only a value's code points, but `decode` also
+  makes its folded units and offsets. Reading the code units of an ASCII value instead saved about 12 %; the rest is
+  spread over the comparison and the row.
+- **PHP**: decoding and matching the values that pass the shortcuts is half of workload 1 (1 508 ms, or 842 with it
+  stubbed out); the other half is calls per row. What made JavaScript fast would make PHP fast too: patterns as
+  PCRE expressions, which have their own JIT.
+
 ## Where it is still slow
 
 - **PHP** is 5–10× slower than the compiled versions: about 1 µs per row and query is calls, before any work, and
