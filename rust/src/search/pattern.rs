@@ -1,10 +1,12 @@
 //! Patterns: what a term matches in one value.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use super::comparison::Comparison;
 use super::tables::ACCENTS;
 use super::text::{fold, is_whitespace};
+use super::typos::TypoText;
 use super::SearchType;
 
 /// In an alternative: one whitespace character.
@@ -191,6 +193,8 @@ pub(crate) struct Pattern {
     pub(crate) plain: Vec<PlainRun>,
     /// Whether a search remembers where it failed: as its elements say.
     pub(crate) remembers: bool,
+    /// What a match with typos is found by.
+    pub(crate) typo_text: TypoText,
 }
 
 /// A run of elements that are one plain letter each: what a value has, one unit for each, when they match.
@@ -216,6 +220,7 @@ impl Pattern {
             required: Vec::new(),
             plain: Vec::new(),
             remembers: false,
+            typo_text: TypoText::default(),
         }
     }
 
@@ -239,6 +244,7 @@ impl Pattern {
         // A value without the text matches an inverted pattern, so nothing can be required of it.
         self.required = if self.inverted { Vec::new() } else { required_text(&self.elements) };
         self.plain = if self.inverted { Vec::new() } else { plain_runs(&self.elements, &self.required) };
+        self.typo_text = TypoText::of(self);
     }
 }
 
@@ -249,6 +255,18 @@ pub(crate) struct Term {
     pub(crate) negated: bool,
     /// Written with a leading "~" (or in a query that begins with "~~"): marked and ranked, but never removes a row.
     pub(crate) mark_only: bool,
+    /// Written with a name ("cty:oslo", "cty < 5") that is not one of the columns, so searched as text.
+    pub(crate) unknown_column: bool,
+    /// Where the term is in the query, in bytes.
+    pub(crate) source: Range<usize>,
+}
+
+impl Term {
+    /// A term of these patterns; `mark_only` and `source` are set where the query is compiled.
+    pub(crate) fn new(patterns: Vec<Pattern>, negated: bool) -> Term {
+        let patterns = patterns.into_iter().map(Arc::new).collect();
+        Term { patterns, negated, mark_only: false, unknown_column: false, source: 0..0 }
+    }
 }
 
 /// The alternatives the accents table gives a written character, as the table has them: each its length and items.

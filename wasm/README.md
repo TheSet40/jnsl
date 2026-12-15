@@ -11,7 +11,7 @@ wasm/js/index.mjs    the wrapper: an ES module with JSDoc types
 wasm/build.mjs       builds wasm/pkg/jnsl_search.wasm (not committed)
 ```
 
-The module is 127 913 bytes (49 757 gzipped), of which about 35 000 are the tables of `spec/tables.json`. It is built
+The module is 154 177 bytes (60 585 gzipped), of which about 35 000 are the tables of `spec/tables.json`. It is built
 for speed (`opt-level = 3`): `docs/performance.md` compares the settings.
 
 ## Build
@@ -57,8 +57,9 @@ current browser; in a bundler a build target of ES2022).
 
 `compile`, `compileLiteral`, `highlight`, `matchHighlight` and `literalHighlight` return objects that hold memory of
 the module. It is freed when the object is garbage collected (a `FinalizationRegistry`); call `free()` to free it at
-once, after which the object throws when used. `createMatcher`, `searchItems` and `searchItemsWithScoring` need no
-care: the last two free what they compile before they return, and a matcher's query goes with the matcher.
+once, after which the object throws when used. `withTypos` gives one too, and so do `forRows` (when it is not the query it
+was given) and `searchList` (its `query`). `createMatcher`, `searchItems`, `searchItemsWithScoring` and `rankItems` need
+no care: the last three free what they compile before they return, and a matcher's query goes with the matcher.
 
 ```js
 const query = compile("dhl", columns);
@@ -83,8 +84,10 @@ over only the values that pass; a row without any is answered without a call. Th
 
 ### Differences from the JavaScript version
 
-- A compiled query and a highlight are opaque: of the JavaScript version's fields a query has only `blank` and
-  `columnKeys` (its other fields are the wrapper's own).
+- A compiled query and a highlight are opaque: of the JavaScript version's fields a query has only `blank`,
+  `columnKeys` and `findsTypos` (its other fields are the wrapper's own).
+- `matches`, `score`, `rank`, `forRows` and `explain` take values that are strings, null or undefined; the JavaScript
+  version takes any.
 - Importing is asynchronous (top-level await), and the module file has to be reachable.
 
 ## Test

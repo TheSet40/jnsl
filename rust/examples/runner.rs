@@ -3,7 +3,7 @@
 
 use std::fmt::Write;
 
-use jnsl::search::{compare_text, split_query, Column, Highlight, Options, Query, SearchType};
+use jnsl::search::{compare_text, split_query, Column, Highlight, Match, Options, Query, SearchType, TermKind, Typos};
 
 /// A token as bytes: "N" is missing, "S<hex>" bytes that should be UTF-8.
 fn value(token: &str) -> Option<Vec<u8>> {
@@ -40,6 +40,59 @@ fn search_type(name: &str) -> SearchType {
         "endsWith" => SearchType::EndsWith,
         _ => panic!("Unknown search type: {name}"),
     }
+}
+
+fn typos(name: &str) -> Typos {
+    match name {
+        "fallback" => Typos::Fallback,
+        "always" => Typos::Always,
+        "off" => Typos::Off,
+        _ => panic!("Unknown typos: {name}"),
+    }
+}
+
+fn indexes(indexes: &[usize]) -> String {
+    if indexes.is_empty() {
+        return "-".to_string();
+    }
+    indexes.iter().map(usize::to_string).collect::<Vec<_>>().join(".")
+}
+
+/// What the query searches: its terms.
+fn described(query: &Query, text: &[u8]) -> String {
+    let terms = query.describe().into_iter().map(|term| {
+        let kind = match term.kind {
+            TermKind::Filter => "filter",
+            TermKind::Exclude => "exclude",
+            TermKind::Mark => "mark",
+        };
+        format!(
+            "{}:{}:{kind}:{}:{}:{}:{}",
+            term.part,
+            hex(&text[term.range]),
+            indexes(&term.columns),
+            indexes(&term.named_columns),
+            u8::from(term.unknown_column),
+            term.typos
+        )
+    });
+    list(terms.collect())
+}
+
+/// What matched in each row.
+fn explained(query: &Query, rows: &[Vec<Option<Vec<u8>>>]) -> String {
+    let used = query.for_rows(rows);
+    let hits = rows.iter().enumerate().flat_map(|(index, row)| {
+        used.explain(row).into_iter().map(move |hit| {
+            let (kind, typos) = match hit.kind {
+                Match::Direct => ("direct", 0),
+                Match::Loose => ("loose", 0),
+                Match::Typo(typos) => ("typo", typos),
+            };
+            format!("{index}:{}:{}:{kind}:{typos}", hit.term, hit.column)
+        })
+    });
+    list(hits.collect())
 }
 
 /// The text as plain (p), written (m) and wildcard (w) segments, each as the hex of its bytes.
@@ -93,6 +146,10 @@ fn main() {
                     f64::from_bits(u64::from_str_radix(fields[1], 16).expect("a weight as 16 hex digits"));
                 continue;
             }
+            "T" => {
+                options.typos = typos(fields[1]);
+                continue;
+            }
             "C" => {
                 let weight = f64::from_bits(u64::from_str_radix(fields[4], 16).expect("a weight as 16 hex digits"));
                 columns.push(Column {
@@ -115,24 +172,40 @@ fn main() {
             continue;
         }
         let answer = match kind {
-            "M" | "LM" | "X" | "LX" => {
+            "M" | "LM" | "X" | "LX" | "K" | "LK" | "D" | "LD" | "E" | "LE" => {
+                let query_text = text(fields[if kind.starts_with('L') { 3 } else { 2 }]);
                 let query = if kind.starts_with('L') {
-                    Query::compile_literal_with(text(fields[3]), search_type(fields[2]), &columns, &options)
+                    Query::compile_literal_with(&query_text, search_type(fields[2]), &columns, &options)
                 } else {
-                    Query::compile_with(text(fields[2]), &columns, &options)
+                    Query::compile_with(&query_text, &columns, &options)
                 };
-                let found = rows.iter().enumerate().filter_map(|(index, row)| {
-                    if kind.ends_with('M') {
-                        query.matches(row).then(|| index.to_string())
-                    } else {
-                        query
-                            .score(row)
-                            .map(|scored| format!("{index}:{}:{:016x}", scored.column, scored.similarity.to_bits()))
+                let numbered = rows.iter().enumerate();
+                let item = |row: usize, column: usize, similarity: f64| {
+                    format!("{row}:{column}:{:016x}", similarity.to_bits())
+                };
+                match kind.trim_start_matches('L') {
+                    "M" => list(
+                        numbered.filter(|(_, row)| query.matches(row)).map(|(index, _)| index.to_string()).collect(),
+                    ),
+                    "X" => list(
+                        numbered
+                            .filter_map(|(index, row)| {
+                                query.score(row).map(|scored| item(index, scored.column, scored.similarity))
+                            })
+                            .collect(),
+                    ),
+                    "K" => {
+                        let ranked = query.rank(&rows).into_iter().map(|row| item(row.row, row.column, row.similarity));
+                        format!("{} {}", u8::from(query.for_rows(&rows).finds_typos()), list(ranked.collect()))
                     }
-                });
-                list(found.collect())
+                    "D" => described(&query, &query_text),
+                    _ => explained(&query, &rows),
+                }
             }
-            "H" => segments(&text(fields[4]), Query::compile(text(fields[2]), &columns).highlight(value(fields[3]))),
+            "H" => {
+                let query = Query::compile_with(text(fields[2]), &columns, &options);
+                segments(&text(fields[4]), query.highlight(value(fields[3])))
+            }
             "I" => segments(&text(fields[3]), Highlight::literal(text(fields[2]))),
             "P" => {
                 let query = text(fields[2]);

@@ -68,7 +68,10 @@ function segments(text, highlight, encoding) {
 
 let columns = [];
 let rows = [];
-let options;
+let options = {};
+/** The answer's items, or "=" for none. */
+const joined = (items) => items.length === 0 ? "=" : items.join(",");
+const indexes = (list) => list.length === 0 ? "-" : list.join(".");
 const output = [];
 for (const line of readFileSync(casesPath, "utf8").split("\n")) {
   const fields = line.trim().split(" ");
@@ -79,11 +82,15 @@ for (const line of readFileSync(casesPath, "utf8").split("\n")) {
   if (kind === "G") {
     columns = [];
     rows = [];
-    options = undefined;
+    options = {};
     continue;
   }
   if (kind === "W") {
-    options = { looseWeight: Buffer.from(fields[1], "hex").readDoubleBE(0) };
+    options.looseWeight = Buffer.from(fields[1], "hex").readDoubleBE(0);
+    continue;
+  }
+  if (kind === "T") {
+    options.typos = fields[1];
     continue;
   }
   if (kind === "C") {
@@ -106,10 +113,23 @@ for (const line of readFileSync(casesPath, "utf8").split("\n")) {
     output.push("SKIP");
     continue;
   }
-  const literal = kind === "LM" || kind === "LX";
-  if (kind === "M" || kind === "LM" || kind === "X" || kind === "LX") {
+  const literal = kind[0] === "L";
+  const check = literal ? kind.slice(1) : kind;
+  if ("MXKDE".includes(check)) {
     const query = literal ? search.compileLiteral(value(fields[3]), fields[2], columns, options) : search.compile(value(fields[2]), columns, options);
-    if (kind === "M" || kind === "LM") {
+    if (check === "K") {
+      const ranked = search.rank(query, rows).map(({ row, column, similarity }) => `${row}:${column}:${bits(similarity)}`);
+      output.push(`${kind} ${search.forRows(query, rows).findsTypos ? 1 : 0} ${joined(ranked)}`);
+    } else if (check === "D") {
+      const text = value(fields[literal ? 3 : 2]);
+      const terms = search.describe(query).map((term) => [term.part, hex(encoder.encode(text.slice(term.start, term.end))), term.kind,
+        indexes(term.columns), indexes(term.namedColumns), term.unknownColumn ? 1 : 0, term.typos].join(":"));
+      output.push(`${kind} ${joined(terms)}`);
+    } else if (check === "E") {
+      const used = search.forRows(query, rows);
+      const hits = rows.flatMap((row, index) => search.explain(used, row).map((hit) => [index, hit.term, hit.column, hit.match, hit.typos].join(":")));
+      output.push(`${kind} ${joined(hits)}`);
+    } else if (check === "M") {
       const found = rows.flatMap((row, index) => search.matches(query, row) ? [index] : []);
       output.push(`${kind} ${found.length === 0 ? "=" : found.join(",")}`);
     } else {
@@ -120,7 +140,7 @@ for (const line of readFileSync(casesPath, "utf8").split("\n")) {
       output.push(`${kind} ${scores.length === 0 ? "=" : scores.join(",")}`);
     }
   } else if (kind === "H") {
-    output.push("H " + segments(value(fields[4]), search.matchHighlight(value(fields[2]), columns, value(fields[3])), fields[1]));
+    output.push("H " + segments(value(fields[4]), search.matchHighlight(value(fields[2]), columns, value(fields[3]), options), fields[1]));
   } else if (kind === "I") {
     output.push("I " + segments(value(fields[3]), search.literalHighlight(value(fields[2])), fields[1]));
   } else if (kind === "P") {

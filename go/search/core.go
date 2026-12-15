@@ -274,6 +274,10 @@ type termPattern struct {
 	// What find knows of the elements, and of the strict ones, before it tries a start.
 	plan       searchPlan
 	strictPlan searchPlan
+	// What a typo match compares (setTypos): the plain form of each written character, and optionalSpace.
+	typoUnits []rune
+	// The most typos a match may have; 0 for a pattern that is only matched as written.
+	mostTypos int
 }
 
 // finish works out what a search needs of the pattern's elements, once they are all there.
@@ -289,6 +293,7 @@ func (pattern *termPattern) finish() {
 	pattern.remembers = remembersFailures(pattern.elements)
 	pattern.plan = planOf(pattern.elements)
 	pattern.strictPlan = planOf(pattern.strict)
+	pattern.setTypos()
 }
 
 // queryTerm matches when any of its patterns matches one of its columns, or, negated, when none does.
@@ -297,6 +302,11 @@ type queryTerm struct {
 	negated  bool
 	// markOnly is set by a leading "~" (or a query that begins with "~~"): marked and ranked, but never removes a row.
 	markOnly bool
+	// unknownColumn: written with a name ("cty:oslo", "cty < 5") that is not one of the columns, so searched as text.
+	unknownColumn bool
+	// Where the term is in the query, as byte offsets.
+	start int
+	end   int
 }
 
 // The accents table as a map, read once: nothing writes to it afterwards.
@@ -1739,6 +1749,16 @@ func comparisonFrom(body []rune, from int) *comparisonTerm {
 	return nil
 }
 
+// canName tells whether this can be the name of a column: text without markers that is more than whitespace.
+func canName(name []rune) bool {
+	for index := 0; index < len(name); index++ {
+		if name[index] < 0 {
+			return false
+		}
+	}
+	return len(normalizeName(name)) > 0
+}
+
 // parseTerm returns nil for a term that asks for nothing (yet), e.g. "^" or "prio:".
 func parseTerm(source []rune, columns []parsedColumn) *queryTerm {
 	// A leading "-" is "^"; a trailing "@", "£" or "€" is "$".
@@ -1832,6 +1852,7 @@ func parseTerm(source []rune, columns []parsedColumn) *queryTerm {
 	}
 
 	// A comparison: only when the name before the operator is a column.
+	unknownColumn := false
 	hasMarker := false
 	for unit := 0; unit < len(body); unit++ {
 		if body[unit] < 0 {
@@ -1856,6 +1877,7 @@ func parseTerm(source []rune, columns []parsedColumn) *queryTerm {
 				pattern := &termPattern{searchType: Equals, columns: named, comparison: comparisonOf(comparison.operator, operand)}
 				return &queryTerm{patterns: []*termPattern{pattern}, negated: negated}
 			}
+			unknownColumn = canName(comparison.name)
 		}
 	}
 
@@ -1867,16 +1889,17 @@ func parseTerm(source []rune, columns []parsedColumn) *queryTerm {
 		}
 	}
 	if colon < 0 {
-		return &queryTerm{patterns: []*termPattern{anywhere}, negated: negated}
+		return &queryTerm{patterns: []*termPattern{anywhere}, negated: negated, unknownColumn: unknownColumn}
 	}
 	columnsOnly := body[0] == '\\'
 	nameStart := 0
 	if columnsOnly {
 		nameStart = 1
 	}
-	named := namedColumns(body[nameStart:colon], columns)
+	name := body[nameStart:colon]
+	named := namedColumns(name, columns)
 	if len(named) == 0 {
-		return &queryTerm{patterns: []*termPattern{anywhere}, negated: negated}
+		return &queryTerm{patterns: []*termPattern{anywhere}, negated: negated, unknownColumn: unknownColumn || canName(name)}
 	}
 	value := trimMarked(body[colon+1:])
 	valueNegated := len(value) > 0 && value[0] == markNotAfter
@@ -1926,28 +1949,24 @@ func splitParts(units []rune) [][2]int {
 	return parts
 }
 
-// splitTerms returns the terms between unescaped "&" (so "&&" too); "\&" is the character.
-func splitTerms(part []rune) [][]rune {
-	terms := [][]rune{}
-	term := []rune{}
-	index := 0
-	for index < len(part) {
-		if part[index] == '\\' && index+1 < len(part) && part[index+1] == '&' {
-			term = append(term, '\\', '&')
-			index += 2
-		} else if part[index] == '&' {
-			if len(term) > 0 {
-				terms = append(terms, term)
+// splitTerms returns [start, end) of the terms between unescaped "&" (so "&&" too) in a part, without empty ones; "\&"
+// is the character.
+func splitTerms(units []rune, part [2]int) [][2]int {
+	terms := [][2]int{}
+	start := part[0]
+	index := part[0]
+	for index <= part[1] {
+		if index == part[1] || units[index] == '&' {
+			if start < index {
+				terms = append(terms, [2]int{start, index})
 			}
-			term = []rune{}
+			start = index + 1
 			index++
+		} else if units[index] == '\\' && index+1 < part[1] && units[index+1] == '&' {
+			index += 2
 		} else {
-			term = append(term, part[index])
 			index++
 		}
-	}
-	if len(term) > 0 {
-		terms = append(terms, term)
 	}
 	return terms
 }
@@ -1962,14 +1981,31 @@ type Query struct {
 	blank bool
 	// See Options.
 	looseWeight float64
+	typos       Typos
+	// Whether the query finds typos now: compiled with TyposAlways, or made by WithTypos.
+	findsTypos bool
 }
 
-// Options is how a query ranks. The zero value is the defaults.
+// Typos is when a search also finds values that are written almost as the query ("skelelf" for Skellefteå).
+type Typos int
+
+const (
+	// TyposFallback finds them when no row of a list matches (Rank, ForRows). A search of one row finds none.
+	TyposFallback Typos = iota
+	// TyposAlways finds them in every search; such matches rank below the others.
+	TyposAlways
+	// TyposOff never does.
+	TyposOff
+)
+
+// Options is how a query searches and ranks. The zero value is the defaults.
 type Options struct {
 	// LooseWeight multiplies the similarity of a match that is not direct: found only through an optional accent,
 	// optional spacing or another alternative of what was written. nil is the default, 0.9; 1 ranks such matches
 	// as direct ones. It is a pointer because 0 is a weight of its own: Options{LooseWeight: search.Weight(1)}.
 	LooseWeight *float64
+	// Typos is when typos are found: TyposFallback, the default, TyposAlways or TyposOff.
+	Typos Typos
 }
 
 const defaultLooseWeight = 0.9
@@ -2016,18 +2052,28 @@ func Compile(query string, columns []Column) *Query {
 	return CompileWith(query, columns, Options{})
 }
 
-// CompileWith is Compile with Options.
+// newQuery panics when options.Typos is not one of the three constants.
+func newQuery(parts [][]*queryTerm, parsedColumns []parsedColumn, columns []Column, blank bool, options Options) *Query {
+	if options.Typos < TyposFallback || options.Typos > TyposOff {
+		panic(fmt.Sprintf("search: not a way to find typos: %d", int(options.Typos)))
+	}
+	return &Query{parts: parts, columns: parsedColumns, columnKeys: columnKeys(columns), blank: blank, looseWeight: looseWeightOf(options), typos: options.Typos, findsTypos: options.Typos == TyposAlways}
+}
+
+// CompileWith is Compile with Options. It panics when options.Typos is not one of the three constants.
 func CompileWith(query string, columns []Column, options Options) *Query {
-	units := decode(query, false).raw
+	text := decode(query, true)
+	units := text.raw
 	parsedColumns := parseColumns(columns)
 	ranges := splitParts(units)
 	parts := [][]*queryTerm{}
 	everyTermMarksOnly := false
 	for index := 0; index < len(ranges); index++ {
 		terms := []*queryTerm{}
-		sources := splitTerms(units[ranges[index][0]:ranges[index][1]])
+		sources := splitTerms(units, ranges[index])
 		for source := 0; source < len(sources); source++ {
-			trimmed := trimUnits(sources[source])
+			start, end := trimmedRange(units, sources[source][0], sources[source][1])
+			trimmed := units[start:end]
 			// A leading "~" marks the term without filtering; "~~" at the start of the query does so for every term.
 			tildes := 0
 			for tildes < len(trimmed) && trimmed[tildes] == '~' {
@@ -2039,6 +2085,8 @@ func CompileWith(query string, columns []Column, options Options) *Query {
 			term := parseTerm(trimUnits(trimmed[tildes:]), parsedColumns)
 			if term != nil {
 				term.markOnly = everyTermMarksOnly || tildes > 0
+				term.start = text.offsets[start]
+				term.end = text.offsets[end]
 				terms = append(terms, term)
 			}
 		}
@@ -2046,7 +2094,7 @@ func CompileWith(query string, columns []Column, options Options) *Query {
 			parts = append(parts, terms)
 		}
 	}
-	return &Query{parts: parts, columns: parsedColumns, columnKeys: columnKeys(columns), blank: len(ranges) == 0, looseWeight: looseWeightOf(options)}
+	return newQuery(parts, parsedColumns, columns, len(ranges) == 0, options)
 }
 
 // CompileLiteral compiles a query as plain text, for a search box with its own "contains / equals / …" choice: each
@@ -2058,12 +2106,13 @@ func CompileLiteral(query string, searchType SearchType, columns []Column) *Quer
 	return CompileLiteralWith(query, searchType, columns, Options{})
 }
 
-// CompileLiteralWith is CompileLiteral with Options.
+// CompileLiteralWith is CompileLiteral with Options; see CompileWith.
 func CompileLiteralWith(query string, searchType SearchType, columns []Column, options Options) *Query {
 	if searchType < Contains || searchType > EndsWith {
 		panic(fmt.Sprintf("search: not a search type for plain text: %d", int(searchType)))
 	}
-	units := decode(query, false).raw
+	text := decode(query, true)
+	units := text.raw
 	ranges := splitParts(units)
 	parts := [][]*queryTerm{}
 	for index := 0; index < len(ranges); index++ {
@@ -2083,9 +2132,9 @@ func CompileLiteralWith(query string, searchType SearchType, columns []Column, o
 		}
 		pattern.elements[0].piece = 0
 		pattern.finish()
-		parts = append(parts, []*queryTerm{{patterns: []*termPattern{pattern}}})
+		parts = append(parts, []*queryTerm{{patterns: []*termPattern{pattern}, start: text.offsets[ranges[index][0]], end: text.offsets[ranges[index][1]]}})
 	}
-	return &Query{parts: parts, columns: parseColumns(columns), columnKeys: columnKeys(columns), blank: len(ranges) == 0, looseWeight: looseWeightOf(options)}
+	return newQuery(parts, parseColumns(columns), columns, len(ranges) == 0, options)
 }
 
 // SplitQuery returns the query's "|" parts as text: trimmed, without empty ones.
@@ -2129,6 +2178,7 @@ type rowMemory struct {
 	units  []rune
 	free   []rune
 	failed failureMemory
+	typos  typoTable
 }
 
 var rowMemories = sync.Pool{New: func() any { return &rowMemory{} }}
@@ -2158,7 +2208,7 @@ func releaseMemory(row *searchedRow) {
 	}
 	row.memory = nil
 	memory.failed = row.failed
-	if cap(memory.units) > mostKeptUnits || cap(memory.failed.places) > mostRemembered || cap(memory.failed.excluded) > mostRemembered {
+	if cap(memory.units) > mostKeptUnits || cap(memory.failed.places) > mostRemembered || cap(memory.failed.excluded) > mostRemembered || cap(memory.typos.last) > mostKeptUnits {
 		return
 	}
 	rowMemories.Put(memory)
@@ -2260,7 +2310,11 @@ func termMatches(term *queryTerm, query *Query, row *searchedRow) bool {
 			}
 		}
 	}
-	return term.negated
+	if term.negated || !query.findsTypos {
+		return term.negated
+	}
+	pattern, _, _ := termTypos(term, query, row, count)
+	return pattern != nil
 }
 
 func rowMatches(query *Query, row *searchedRow) bool {
@@ -2360,22 +2414,31 @@ func similarityOf(pattern *termPattern, text *decodedText, looseWeight float64, 
 			similarity = 0.3
 			break
 		}
-		matched := float64(end-start) / float64(length)
-		if start == 0 {
-			similarity = 0.9 + float64(matched*0.1)
-		} else if text.raw[start-1] == ' ' {
-			similarity = 0.8 + float64(matched*0.2)
-		} else {
-			base := 0.7 + float64(matched*0.3)
-			penalty := float64((float64(start) / float64(length)) * 0.5)
-			similarity = math.Max(0.3, base*(1-penalty))
-		}
+		similarity = spanSimilarity(text, start, end)
 	}
 	if direct {
 		return similarity
 	}
 	return similarity * looseWeight
 }
+
+// spanSimilarity tells how alike the value and a match in it, from unit start up to end, are.
+func spanSimilarity(text *decodedText, start int, end int) float64 {
+	length := float64(len(text.raw))
+	matched := float64(end-start) / length
+	if start == 0 {
+		return 0.9 + float64(matched*0.1)
+	}
+	if text.raw[start-1] == ' ' {
+		return 0.8 + float64(matched*0.2)
+	}
+	base := 0.7 + float64(matched*0.3)
+	penalty := float64((float64(start) / length) * 0.5)
+	return math.Max(0.3, base*(1-penalty))
+}
+
+// Below the lowest similarity of any other match (0.3 times the default loose weight).
+const typoWeight = 0.25
 
 func scoreTerm(term *queryTerm, query *Query, row *searchedRow) (Score, bool) {
 	scored, matched := scoreFilteringTerm(term, query, row)
@@ -2410,7 +2473,17 @@ func scoreFilteringTerm(term *queryTerm, query *Query, row *searchedRow) (Score,
 			}
 		}
 	}
-	return Score{}, false
+	if !query.findsTypos {
+		return Score{}, false
+	}
+	pattern, column, found := termTypos(term, query, row, len(query.columns))
+	if pattern == nil {
+		return Score{}, false
+	}
+	// As another match at its place, less the larger a share of the text is typos.
+	right := 1 - float64(found.typos)/float64(len(pattern.text))
+	similarity := spanSimilarity(textAt(row, column), found.start, found.end) * right * typoWeight
+	return Score{Column: column, Similarity: similarity * query.columns[column].weight}, true
 }
 
 // Score returns the row's match with its similarity: of the first matching column, the weakest of a part's "&"
@@ -2463,12 +2536,18 @@ type Ranked struct {
 }
 
 // Rank returns the rows that match, best first: by similarity, highest first, rows of equal similarity in their
-// given order. Each comes with its index and its score, as Score gives it; a blank query ranks nothing.
+// given order. Each comes with its index and its score, as Score gives it; a blank query ranks nothing. When no row
+// matches and typos are the fallback, the rows are searched again with typos (ForRows gives the query used).
 func (query *Query) Rank(rows [][]*string) []Ranked {
 	ranked := []Ranked{}
 	for index, values := range rows {
 		if scored, matched := query.Score(values); matched {
 			ranked = append(ranked, Ranked{Row: index, Column: scored.Column, Similarity: scored.Similarity})
+		}
+	}
+	if len(ranked) == 0 {
+		if tolerant := query.WithTypos(); tolerant != nil {
+			return tolerant.Rank(rows)
 		}
 	}
 	slices.SortStableFunc(ranked, func(a Ranked, b Ranked) int {
@@ -2490,6 +2569,8 @@ func (query *Query) Rank(rows [][]*string) []Ranked {
 type Highlight struct {
 	patterns    []*termPattern
 	comparisons []*valueComparison
+	// Whether a pattern that a text does not have is marked where the text has it with typos.
+	findsTypos bool
 }
 
 // Mark is one marked piece of a text.
@@ -2513,7 +2594,7 @@ func (query *Query) Highlight(columnKey *string) *Highlight {
 			column = index
 		}
 	}
-	marked := &Highlight{}
+	marked := &Highlight{findsTypos: query.findsTypos}
 	for part := 0; part < len(query.parts); part++ {
 		for term := 0; term < len(query.parts[part]); term++ {
 			if query.parts[part][term].negated {
@@ -2576,12 +2657,38 @@ type markSearch struct {
 }
 
 // Marks returns the marked pieces of a text, in order. A comparison that holds marks the whole value; otherwise
-// every match of the patterns, piece by piece, telling what a wildcard covered from the written text. A nil
-// Highlight marks nothing.
+// every match of the patterns, piece by piece, telling what a wildcard covered from the written text. With typos,
+// also the place of each pattern that matches nowhere in the text but does with typos, unless something there is
+// marked already. A nil Highlight marks nothing.
 func (marked *Highlight) Marks(value string) []Mark {
 	if marked == nil {
 		return nil
 	}
+	found := marked.exactMarks(value)
+	if !marked.findsTypos {
+		return found
+	}
+	text := decode(value, true)
+	var reused failureMemory
+	var table typoTable
+	for _, pattern := range marked.patterns {
+		if _, _, written := find(pattern.elements, &pattern.plan, &text, 0, pattern.remembers, &reused); written {
+			continue
+		}
+		place, matched := findTypos(pattern, &text, &table)
+		if !matched {
+			continue
+		}
+		start, end := text.offsets[place.start], text.offsets[place.end]
+		if !slices.ContainsFunc(found, func(mark Mark) bool { return mark.End > start && mark.Start < end }) {
+			found = append(found, Mark{Start: start, End: end})
+		}
+	}
+	slices.SortFunc(found, func(a Mark, b Mark) int { return a.Start - b.Start })
+	return found
+}
+
+func (marked *Highlight) exactMarks(value string) []Mark {
 	// Only the patterns whose required text the value has can match it.
 	var searches []markSearch
 	for index := 0; index < len(marked.patterns); index++ {

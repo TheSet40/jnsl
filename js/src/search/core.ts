@@ -262,6 +262,10 @@ interface Pattern {
   fastOrUnfit: RegExp | null;
   /** For each of the query's columns, whether the pattern searches it (setSearched). */
   searched: boolean[];
+  /** What a typo match compares (setTypos): the plain form of each written character, and OPTIONAL_SPACE. */
+  typoUnits: number[];
+  /** The most typos a match may have; 0 for a pattern that is only matched as written. */
+  mostTypos: number;
 }
 
 /** A term matches when any of its patterns matches one of its columns, or, `negated`, when none does. */
@@ -270,6 +274,11 @@ interface Term {
   negated: boolean;
   /** Written with a leading "~" (or in a query that begins with "~~"): marked and ranked, but never removes a row. */
   markOnly: boolean;
+  /** Written with a name ("cty:oslo", "cty < 5") that is not one of the columns, so searched as text. */
+  unknownColumn: boolean;
+  /** Where the term is in the query, in the string's own positions. */
+  start: number;
+  end: number;
 }
 
 let accents: Map<number, number[][]> | null = null;
@@ -1800,7 +1809,7 @@ function emptyPiece(): Element[] {
 }
 
 function newPattern(searchType: SearchType, columns: number[] | null): Pattern {
-  return { elements: [], wildcards: [], text: [], searchType, columns, comparison: null, inverted: false, strict: [], required: "", plain: [], plainRuns: [], remembers: false, fastLongest: 0, fast: null, fastStrict: null, chains: false, chain: null, strictChain: null, fastPieces: null, fastReadsToEnd: true, fastOrUnfit: null, searched: [] };
+  return { elements: [], wildcards: [], text: [], searchType, columns, comparison: null, inverted: false, strict: [], required: "", plain: [], plainRuns: [], remembers: false, fastLongest: 0, fast: null, fastStrict: null, chains: false, chain: null, strictChain: null, fastPieces: null, fastReadsToEnd: true, fastOrUnfit: null, searched: [], typoUnits: [], mostTypos: 0 };
 }
 
 /** A term's text (code points and markers) as a pattern in `columns`. */
@@ -1868,6 +1877,7 @@ function buildPattern(text: number[], startsWith: boolean, endsWith: boolean, co
   pattern.required = requiredText(pattern.elements);
   setPlain(pattern);
   pattern.remembers = remembersFailures(pattern.elements);
+  setTypos(pattern);
   setFast(pattern);
   return pattern;
 }
@@ -1921,6 +1931,16 @@ function comparisonFrom(body: number[], from: number): ComparisonTerm | null {
     }
   }
   return null;
+}
+
+/** Whether this can be the name of a column: text without markers that is more than whitespace. */
+function canName(name: number[]): boolean {
+  return name.every((unit) => unit >= 0) && normalizeName(name).length > 0;
+}
+
+/** A parsed term; compile sets the rest. */
+function newTerm(patterns: Pattern[], negated: boolean, unknownColumn: boolean): Term {
+  return { patterns, negated, markOnly: false, unknownColumn, start: 0, end: 0 };
 }
 
 /** null for a term that asks for nothing (yet), e.g. "^" or "prio:". */
@@ -2005,6 +2025,7 @@ function parseTerm(source: number[], columns: ParsedColumn[]): Term | null {
       hasMarker = true;
     }
   }
+  let unknownColumn = false;
   if (!hasMarker) {
     let comparison = body[0] === 0x5c ? comparisonFrom(body, 1) : null;
     if (comparison === null) {
@@ -2019,8 +2040,9 @@ function parseTerm(source: number[], columns: ParsedColumn[]): Term | null {
         }
         const pattern = newPattern(SearchType.equals, named);
         pattern.comparison = comparisonOf(comparison.operator, operand);
-        return { patterns: [pattern], negated, markOnly: false };
+        return newTerm([pattern], negated, false);
       }
+      unknownColumn = canName(comparison.name);
     }
   }
 
@@ -2032,12 +2054,13 @@ function parseTerm(source: number[], columns: ParsedColumn[]): Term | null {
     }
   }
   if (colon < 0) {
-    return { patterns: [anywhere], negated, markOnly: false };
+    return newTerm([anywhere], negated, unknownColumn);
   }
   const columnsOnly = body[0] === 0x5c;
-  const named = namedColumns(body.slice(columnsOnly ? 1 : 0, colon), columns);
+  const name = body.slice(columnsOnly ? 1 : 0, colon);
+  const named = namedColumns(name, columns);
   if (named.length === 0) {
-    return { patterns: [anywhere], negated, markOnly: false };
+    return newTerm([anywhere], negated, unknownColumn || canName(name));
   }
   const value = trimMarked(body.slice(colon + 1));
   const valueNegated = value.length > 0 && value[0] === MARK_NOT_AFTER;
@@ -2047,9 +2070,9 @@ function parseTerm(source: number[], columns: ParsedColumn[]): Term | null {
   }
   const inColumns = buildPattern(excluded, startsWith, endsWith, named);
   if (valueNegated) {
-    return { patterns: [inColumns], negated: !negated, markOnly: false };
+    return newTerm([inColumns], !negated, false);
   }
-  return { patterns: columnsOnly ? [inColumns] : [inColumns, anywhere], negated, markOnly: false };
+  return newTerm(columnsOnly ? [inColumns] : [inColumns, anywhere], negated, false);
 }
 
 /** Without the whitespace around it; a marker is not whitespace. */
@@ -2081,28 +2104,21 @@ function splitParts(units: number[]): [number, number][] {
   return parts;
 }
 
-/** The terms between unescaped "&" (so "&&" too); "\&" is the character. */
-function splitTerms(part: number[]): number[][] {
-  const terms: number[][] = [];
-  let term: number[] = [];
-  let index = 0;
-  while (index < part.length) {
-    if (part[index] === 0x5c && index + 1 < part.length && part[index + 1] === 0x26) {
-      term.push(0x5c, 0x26);
-      index += 2;
-    } else if (part[index] === 0x26) {
-      if (term.length > 0) {
-        terms.push(term);
+/** [start, end) of the terms between unescaped "&" (so "&&" too) in a part, without empty ones; "\&" is the character. */
+function splitTerms(units: number[], part: [number, number]): [number, number][] {
+  const terms: [number, number][] = [];
+  let start = part[0];
+  let index = part[0];
+  while (index <= part[1]) {
+    if (index === part[1] || units[index] === 0x26) {
+      if (start < index) {
+        terms.push([start, index]);
       }
-      term = [];
+      start = index + 1;
       index++;
     } else {
-      term.push(part[index]);
-      index++;
+      index += units[index] === 0x5c && index + 1 < part[1] && units[index + 1] === 0x26 ? 2 : 1;
     }
-  }
-  if (term.length > 0) {
-    terms.push(term);
   }
   return terms;
 }
@@ -2116,10 +2132,27 @@ export interface Query {
   blank: boolean;
   /** See Options. */
   looseWeight: number;
+  /** See Options. */
+  typos: Typos;
+  /** Whether the query finds typos now: compiled with `always`, or made by withTypos. */
+  findsTypos: boolean;
 }
 
-/** How a query ranks. */
+/** When a search also finds values that are written almost as the query. */
+export const Typos = {
+  /** When no row of a list matches. A search of one row (matches, score) finds no typos. */
+  fallback: "fallback",
+  /** In every search; such matches rank below the others. */
+  always: "always",
+  /** Never. */
+  off: "off",
+} as const;
+export type Typos = (typeof Typos)[keyof typeof Typos];
+
+/** How a query searches and ranks. */
 export interface Options {
+  /** When typos are found: `fallback` (when not given), `always` or `off`. */
+  typos?: Typos;
   /**
    * Multiplies the similarity of a match that is not direct: found only through an optional accent, optional
    * spacing or another alternative of what was written. 0.9 when not given; 1 ranks such matches as direct ones.
@@ -2152,6 +2185,10 @@ function columnKeys(columns: readonly Column[]): string[] {
 }
 
 function newQuery(parts: Term[][], parsedColumns: ParsedColumn[], columns: readonly Column[], blank: boolean, options: Options | undefined): Query {
+  const typos = options?.typos ?? Typos.fallback;
+  if (!Object.prototype.hasOwnProperty.call(Typos, typos)) {
+    throw new RangeError(`Not a way to find typos: ${String(typos)}`);
+  }
   for (let part = 0; part < parts.length; part++) {
     for (let term = 0; term < parts[part].length; term++) {
       for (let index = 0; index < parts[part][term].patterns.length; index++) {
@@ -2159,21 +2196,23 @@ function newQuery(parts: Term[][], parsedColumns: ParsedColumn[], columns: reado
       }
     }
   }
-  return { parts, columns: parsedColumns, columnKeys: columnKeys(columns), blank, looseWeight: options?.looseWeight ?? LOOSE_WEIGHT };
+  return { parts, columns: parsedColumns, columnKeys: columnKeys(columns), blank, looseWeight: options?.looseWeight ?? LOOSE_WEIGHT, typos, findsTypos: typos === Typos.always };
 }
 
 /** The query in the search syntax. `columns` describes a row's values in order. */
 export function compile(query: string, columns: readonly Column[], options?: Options): Query {
-  const units = decode(query).raw;
+  const text = decode(query);
+  const units = text.raw;
   const parsedColumns = parseColumns(columns);
   const ranges = splitParts(units);
   const parts: Term[][] = [];
   let everyTermMarksOnly = false;
   for (let index = 0; index < ranges.length; index++) {
     const terms: Term[] = [];
-    const sources = splitTerms(units.slice(ranges[index][0], ranges[index][1]));
+    const sources = splitTerms(units, ranges[index]);
     for (let source = 0; source < sources.length; source++) {
-      const trimmed = trimUnits(sources[source]);
+      const [start, end] = trimmedRange(units, sources[source][0], sources[source][1]);
+      const trimmed = units.slice(start, end);
       // A leading "~" marks the term without filtering; "~~" at the start of the query does so for every term.
       let tildes = 0;
       while (tildes < trimmed.length && trimmed[tildes] === 0x7e) {
@@ -2185,6 +2224,8 @@ export function compile(query: string, columns: readonly Column[], options?: Opt
       const term = parseTerm(trimUnits(trimmed.slice(tildes)), parsedColumns);
       if (term !== null) {
         term.markOnly = everyTermMarksOnly || tildes > 0;
+        term.start = text.offsets[start];
+        term.end = text.offsets[end];
         terms.push(term);
       }
     }
@@ -2203,7 +2244,8 @@ export function compileLiteral(query: string, searchType: LiteralSearchType, col
   if ((searchType as SearchType) === SearchType.regex || !Object.prototype.hasOwnProperty.call(SearchType, searchType)) {
     throw new RangeError(`Not a search type for plain text: ${String(searchType)}`);
   }
-  const units = decode(query).raw;
+  const text = decode(query);
+  const units = text.raw;
   const ranges = splitParts(units);
   const parts: Term[][] = [];
   for (let index = 0; index < ranges.length; index++) {
@@ -2237,8 +2279,9 @@ export function compileLiteral(query: string, searchType: LiteralSearchType, col
       setPlain(pattern);
     }
     pattern.remembers = remembersFailures(pattern.elements);
+    setTypos(pattern);
     setFast(pattern);
-    parts.push([{ patterns: [pattern], negated: false, markOnly: false }]);
+    parts.push([{ patterns: [pattern], negated: false, markOnly: false, unknownColumn: false, start: text.offsets[ranges[index][0]], end: text.offsets[ranges[index][1]] }]);
   }
   return newQuery(parts, parseColumns(columns), columns, ranges.length === 0, options);
 }
@@ -2252,6 +2295,176 @@ export function splitQuery(query: string): string[] {
     parts.push(query.slice(text.offsets[ranges[index][0]], text.offsets[ranges[index][1]]));
   }
   return parts;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Typos: a value that has almost what was written.
+
+/** In Pattern.typoUnits: whitespace the value may have here, or not. */
+const OPTIONAL_SPACE = -1;
+/** The fewest written characters a match may have one typo in, and two. */
+const ONE_TYPO_FROM = 4;
+const TWO_TYPOS_FROM = 8;
+
+/** A unit as typos are counted: without case and accent. */
+function plainUnit(folded: number): number {
+  return folded < 0x80 ? folded : fold(stripAccents(folded));
+}
+
+/**
+ * Pattern.typoUnits and Pattern.mostTypos. Only plain text has typos: an anchor, a wildcard or a search type asks for
+ * exactly what is written, and one digit more or less is another number.
+ */
+function setTypos(pattern: Pattern): void {
+  if (pattern.searchType !== SearchType.contains) {
+    return;
+  }
+  // The text's characters, with the optional spaces of the elements between them.
+  const units: number[] = [];
+  let written = 0;
+  let at = 0;
+  for (let index = 0; index < pattern.elements.length; index++) {
+    if (pattern.elements[index].kind === KIND_SPACES) {
+      units.push(OPTIONAL_SPACE);
+      continue;
+    }
+    while (at < pattern.text.length && isWhitespace(pattern.text[at])) {
+      at++;
+    }
+    if (at === pattern.text.length || (pattern.text[at] >= 0x30 && pattern.text[at] <= 0x39)) {
+      return;
+    }
+    units.push(plainUnit(pattern.text[at]));
+    written++;
+    at++;
+  }
+  pattern.typoUnits = units;
+  pattern.mostTypos = written >= TWO_TYPOS_FROM ? 2 : written >= ONE_TYPO_FROM ? 1 : 0;
+}
+
+/** A bit for each letter a–z; 0 for any other unit. */
+function letterBit(unit: number): number {
+  return unit >= 0x61 && unit <= 0x7a ? 1 << (unit - 0x61) : 0;
+}
+
+interface TypoMatch {
+  typos: number;
+  start: number;
+  end: number;
+}
+
+/**
+ * The part of the value that is the pattern's text with the fewest typos, at most mostTypos; null without one. Of
+ * those with as few, the one that starts first, and of those the longest. A typo is a character missing, added,
+ * replaced by another that is not whitespace, or swapped with the one after it.
+ *
+ * A table with a row per written character and a column per position: the fewest typos, then the first start, of the
+ * text so far ending there. Both are one number, typos * width + start, so the lower number is the better match.
+ */
+function typoMatch(pattern: Pattern, text: Text): TypoMatch | null {
+  const most = pattern.mostTypos;
+  if (most === 0) {
+    return null;
+  }
+  const length = text.folded.length;
+  const units = pattern.typoUnits;
+  const width = length + 1;
+  const tooMany = (most + 1) * width;
+  const value: number[] = new Array(length);
+  let letters = 0;
+  for (let index = 0; index < length; index++) {
+    value[index] = plainUnit(text.folded[index]);
+    letters |= letterBit(value[index]);
+  }
+  // Every written letter that the value does not have anywhere is a typo of its own: this rules most values out.
+  let missing = 0;
+  for (let index = 0; index < units.length; index++) {
+    if ((letterBit(units[index]) & ~letters) !== 0) {
+      missing++;
+    }
+  }
+  if (missing > most) {
+    return null;
+  }
+  let beforeLast: number[] = new Array(width);
+  let last: number[] = new Array(width);
+  let current: number[] = new Array(width);
+  for (let position = 0; position <= length; position++) {
+    last[position] = position;
+  }
+  let lastFits = true;
+  for (let index = 0; index < units.length; index++) {
+    const unit = units[index];
+    const before = index > 0 ? units[index - 1] : OPTIONAL_SPACE;
+    let fits = false;
+    current[0] = unit === OPTIONAL_SPACE ? last[0] : last[0] + width;
+    if (current[0] < tooMany) {
+      fits = true;
+    }
+    for (let position = 1; position <= length; position++) {
+      const found = value[position - 1];
+      let best = last[position];
+      if (unit === OPTIONAL_SPACE) {
+        if (current[position - 1] < best && isWhitespace(found)) {
+          best = current[position - 1];
+        }
+      } else {
+        // The character missing in the value, or one added there.
+        best = Math.min(best, current[position - 1]) + width;
+        if (found === unit) {
+          best = Math.min(best, last[position - 1]);
+        } else if (last[position - 1] + width < best && !isWhitespace(found)) {
+          best = last[position - 1] + width;
+        }
+        if (position > 1 && before !== OPTIONAL_SPACE && found === before && value[position - 2] === unit) {
+          best = Math.min(best, beforeLast[position - 2] + width);
+        }
+      }
+      current[position] = best;
+      if (best < tooMany) {
+        fits = true;
+      }
+    }
+    // A row comes from the two before it, so nothing fits after two that do not.
+    if (!fits && !lastFits) {
+      return null;
+    }
+    lastFits = fits;
+    const reused = beforeLast;
+    beforeLast = last;
+    last = current;
+    current = reused;
+  }
+  let best = tooMany;
+  let end = -1;
+  for (let position = 0; position <= length; position++) {
+    if (last[position] < tooMany && last[position] <= best) {
+      best = last[position];
+      end = position;
+    }
+  }
+  return end < 0 ? null : { typos: Math.floor(best / width), start: best % width, end };
+}
+
+/**
+ * The query as it also finds typos; null when that would find nothing more: typos are off, the query finds them
+ * already, or no term of it can have one. For a caller that searches a list itself: search with this when no row matched.
+ */
+export function withTypos(query: Query): Query | null {
+  if (query.typos === Typos.off || query.findsTypos) {
+    return null;
+  }
+  const canHaveTypos = query.parts.some((terms) => terms.some((term) => !term.negated && term.patterns.some((pattern) => pattern.mostTypos > 0)));
+  return canHaveTypos ? { ...query, findsTypos: true } : null;
+}
+
+/**
+ * The query to search these rows with: itself, or withTypos' when typos are the fallback and no row matches. Matches,
+ * scores, marks and explanations of the rows with it agree; its `findsTypos` says which one it is.
+ */
+export function forRows(query: Query, rows: readonly (readonly unknown[])[]): Query {
+  const tolerant = withTypos(query);
+  return tolerant === null || rows.some((values) => matches(query, values)) ? query : tolerant;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -2427,7 +2640,22 @@ function termMatches(term: Term, query: Query, row: Row): boolean {
       }
     }
   }
-  return term.negated;
+  return term.negated || (query.findsTypos && termTypos(term, row, count) !== null);
+}
+
+/** The first pattern and column where a term that is not negated matches with typos; null without one. */
+function termTypos(term: Term, row: Row, columnCount: number): { pattern: Pattern; column: number; match: TypoMatch } | null {
+  for (let index = 0; index < term.patterns.length; index++) {
+    const pattern = term.patterns[index];
+    for (let column = 0; pattern.mostTypos > 0 && column < columnCount; column++) {
+      const text = searchesColumn(pattern, column) ? textAt(row, column) : null;
+      const match = text === null ? null : typoMatch(pattern, text);
+      if (match !== null) {
+        return { pattern, column, match };
+      }
+    }
+  }
+  return null;
 }
 
 /**
@@ -2514,20 +2742,35 @@ function similarityOf(pattern: Pattern, row: Row, column: number, looseWeight: n
     if (span === null) {
       similarity = 0.3;
     } else {
-      const start = span[0];
-      const matched = (span[1] - start) / length;
-      if (start === 0) {
-        similarity = 0.9 + matched * 0.1;
-      } else if ((fast !== null ? fast.charCodeAt(start - 1) : decoded.raw[start - 1]) === 0x20) {
-        similarity = 0.8 + matched * 0.2;
-      } else {
-        const base = 0.7 + matched * 0.3;
-        const penalty = (start / length) * 0.5;
-        similarity = Math.max(0.3, base * (1 - penalty));
-      }
+      const before = span[0] === 0 ? 0 : fast !== null ? fast.charCodeAt(span[0] - 1) : decoded.raw[span[0] - 1];
+      similarity = spanSimilarity(span[0], span[1], length, before);
     }
   }
   return direct !== null ? similarity : similarity * looseWeight;
+}
+
+/** How alike a value of this length and a match in it are; `before` is the unit before the match. */
+function spanSimilarity(start: number, end: number, length: number, before: number): number {
+  const matched = (end - start) / length;
+  if (start === 0) {
+    return 0.9 + matched * 0.1;
+  }
+  if (before === 0x20) {
+    return 0.8 + matched * 0.2;
+  }
+  const base = 0.7 + matched * 0.3;
+  const penalty = (start / length) * 0.5;
+  return Math.max(0.3, base * (1 - penalty));
+}
+
+/** Below the lowest similarity of any other match (0.3 times the default loose weight). */
+const TYPO_WEIGHT = 0.25;
+
+/** The similarity of a match with typos: as another match at its place, less the larger a share of the text is typos. */
+function typoSimilarity(pattern: Pattern, match: TypoMatch, text: Text): number {
+  const before = match.start === 0 ? 0 : text.raw[match.start - 1];
+  const right = 1 - match.typos / pattern.text.length;
+  return spanSimilarity(match.start, match.end, text.raw.length, before) * right * TYPO_WEIGHT;
 }
 
 function scoreTerm(term: Term, query: Query, row: Row): Score | null {
@@ -2555,7 +2798,12 @@ function scoreFilteringTerm(term: Term, query: Query, row: Row): Score | null {
       }
     }
   }
-  return null;
+  const typos = query.findsTypos ? termTypos(term, row, query.columns.length) : null;
+  if (typos === null) {
+    return null;
+  }
+  const similarity = typoSimilarity(typos.pattern, typos.match, textAt(row, typos.column)!);
+  return { column: typos.column, similarity: similarity * query.columns[typos.column].weight };
 }
 
 /**
@@ -2602,7 +2850,8 @@ export interface Ranked extends Score {
 
 /**
  * The rows that match, best first: by similarity, highest first, rows of equal similarity in their given order. Each
- * comes with its index and its score, as score() gives it; a blank query ranks nothing.
+ * comes with its index and its score, as score() gives it; a blank query ranks nothing. When no row matches and typos
+ * are the fallback, the rows are searched again with typos (forRows gives the query that was used).
  */
 export function rank(query: Query, rows: readonly (readonly (string | null | undefined)[])[]): Ranked[] {
   const ranked: Ranked[] = [];
@@ -2612,8 +2861,119 @@ export function rank(query: Query, rows: readonly (readonly (string | null | und
       ranked.push({ row, column: scored.column, similarity: scored.similarity });
     }
   }
+  const tolerant = ranked.length === 0 ? withTypos(query) : null;
+  if (tolerant !== null) {
+    return rank(tolerant, rows);
+  }
   ranked.sort((a, b) => b.similarity - a.similarity || a.row - b.row);
   return ranked;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Telling what a query searches, and what it found in a row.
+
+/** What a term does with the rows. */
+export type TermKind = "filter" | "exclude" | "mark";
+
+/** A term of a query, as the search understood it. */
+export interface TermDescription {
+  /** Which "|" part it is in, counted without the parts that ask for nothing. */
+  part: number;
+  /** Where the term is in the query string. */
+  start: number;
+  end: number;
+  /** Whether rows need it (`filter`), must not have it (`exclude`), or are only marked and ranked by it (`mark`). */
+  kind: TermKind;
+  /** The indexes of every column it searches. */
+  columns: number[];
+  /** Those of them the term names ("prio:8"); empty when it names none. */
+  namedColumns: number[];
+  /** It is written with a name before ":" or a comparison that no column has (or several begin with), so it is searched as text. */
+  unknownColumn: boolean;
+  /** How many typos a match may have with this query; 0 for none. */
+  typos: number;
+}
+
+/** The query's terms, in order; one that asks for nothing (yet), as "prio:", is left out. */
+export function describe(query: Query): TermDescription[] {
+  const described: TermDescription[] = [];
+  for (let part = 0; part < query.parts.length; part++) {
+    for (const term of query.parts[part]) {
+      const columns: number[] = [];
+      for (let column = 0; column < query.columns.length; column++) {
+        if (term.patterns.some((pattern) => searchesColumn(pattern, column))) {
+          columns.push(column);
+        }
+      }
+      described.push({
+        part,
+        start: term.start,
+        end: term.end,
+        kind: term.markOnly ? "mark" : term.negated ? "exclude" : "filter",
+        columns,
+        // Only a term's first pattern can be for named columns.
+        namedColumns: term.patterns[0].columns?.slice() ?? [],
+        unknownColumn: term.unknownColumn,
+        typos: query.findsTypos && !term.negated ? Math.max(...term.patterns.map((pattern) => pattern.mostTypos)) : 0,
+      });
+    }
+  }
+  return described;
+}
+
+/** How a value matches: `direct` as written, whatever the case; `loose` by an optional accent or spacing; or with a `typo`. */
+export type MatchKind = "direct" | "loose" | "typo";
+
+/** A column of a row that a term matches. */
+export interface Hit {
+  /** The term's index in describe()'s list. */
+  term: number;
+  /** The column's index. */
+  column: number;
+  match: MatchKind;
+  /** How many typos: 0 unless `match` is "typo". */
+  typos: number;
+}
+
+/**
+ * Every column of the row that a term matches, by term and then by column; also for a row that does not match, and
+ * for the terms of a "|" part that does not. An excluded term has no hits. To explain the rows of a list that typos
+ * may have been needed for, give the query of forRows.
+ */
+export function explain(query: Query, values: readonly unknown[]): Hit[] {
+  const row = newRow(values);
+  const hits: Hit[] = [];
+  let index = -1;
+  for (const terms of query.parts) {
+    for (const term of terms) {
+      index++;
+      for (let column = 0; !term.negated && column < query.columns.length; column++) {
+        const hit = hitOf(term, query, row, column);
+        if (hit !== null) {
+          hits.push({ term: index, column, ...hit });
+        }
+      }
+    }
+  }
+  return hits;
+}
+
+/** How the term matches the row's value in this column: its first pattern that does; null when none does. */
+function hitOf(term: Term, query: Query, row: Row, column: number): { match: MatchKind; typos: number } | null {
+  for (const pattern of term.patterns) {
+    if (searchesColumn(pattern, column) && testPattern(pattern, row, column)) {
+      const direct = pattern.comparison !== null || pattern.inverted || find(pattern.strict, textAt(row, column)!, 0, pattern.remembers) !== null;
+      return { match: direct ? "direct" : "loose", typos: 0 };
+    }
+  }
+  const text = query.findsTypos ? textAt(row, column) : null;
+  for (const pattern of term.patterns) {
+    const match = text !== null && searchesColumn(pattern, column) ? typoMatch(pattern, text) : null;
+    if (match !== null) {
+      return { match: "typo", typos: match.typos };
+    }
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -2623,6 +2983,8 @@ export function rank(query: Query, rows: readonly (readonly (string | null | und
 export interface Highlight {
   patterns: Pattern[];
   comparisons: Comparison[];
+  /** Whether a pattern that a text does not have is marked where the text has it with typos. */
+  findsTypos: boolean;
   /** JavaScript only: the patterns as one RegExp, made on first use. */
   alternation?: Alternation;
   /** JavaScript only: how many values have been marked with it. */
@@ -2650,7 +3012,7 @@ export function highlight(query: Query, columnKey: string | null | undefined): H
       column = index;
     }
   }
-  const marked: Highlight = { patterns: [], comparisons: [] };
+  const marked: Highlight = { patterns: [], comparisons: [], findsTypos: query.findsTypos };
   for (let part = 0; part < query.parts.length; part++) {
     for (let term = 0; term < query.parts[part].length; term++) {
       if (query.parts[part][term].negated) {
@@ -2678,7 +3040,7 @@ export function highlight(query: Query, columnKey: string | null | undefined): H
 export function literalHighlight(query: string): Highlight | null {
   const units = decode(query).raw;
   const ranges = splitParts(units);
-  const marked: Highlight = { patterns: [], comparisons: [] };
+  const marked: Highlight = { patterns: [], comparisons: [], findsTypos: false };
   for (let index = 0; index < ranges.length; index++) {
     const written = units.slice(ranges[index][0], ranges[index][1]);
     if (written.length < MIN_MARKED_LENGTH) {
@@ -2700,9 +3062,30 @@ export function literalHighlight(query: string): Highlight | null {
 
 /**
  * The marked pieces of a text, in order. A comparison that holds marks the whole value; otherwise every match of
- * the patterns, piece by piece, telling what a wildcard covered from the written text.
+ * the patterns, piece by piece, telling what a wildcard covered from the written text. With typos, also the place of
+ * each pattern that matches nowhere in the text but does with typos, unless something there is marked already.
  */
 export function marks(marked: Highlight, value: string): Mark[] {
+  const found = exactMarks(marked, value);
+  if (!marked.findsTypos) {
+    return found;
+  }
+  const text = decode(value);
+  for (let index = 0; index < marked.patterns.length; index++) {
+    const pattern = marked.patterns[index];
+    const match = find(pattern.elements, text, 0, pattern.remembers) === null ? typoMatch(pattern, text) : null;
+    if (match !== null) {
+      const start = text.offsets[match.start];
+      const end = text.offsets[match.end];
+      if (found.every((mark) => mark.end <= start || mark.start >= end)) {
+        found.push({ start, end, wildcard: false });
+      }
+    }
+  }
+  return found.sort((a, b) => a.start - b.start);
+}
+
+function exactMarks(marked: Highlight, value: string): Mark[] {
   // A highlight used once (made for one value) is not worth its RegExps; from its second value on, they are.
   marked.used = (marked.used ?? 0) + 1;
   if (marked.comparisons.length === 0 && marked.used > 1) {

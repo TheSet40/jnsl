@@ -18,6 +18,9 @@ Accents, case and spacing are optional: `goteborg` finds Göteborg, `post nord` 
 text exactly as written (whatever its case) ranks above one found only through them: `goteborg` ranks Goteborg above
 Göteborg, and `göteborg` the other way around. Compile with a loose weight of 1 to rank them the same.
 
+When nothing in a list matches, the list is searched again for what is written *almost* as the query: `skelelf` finds
+Skellefteå (see [Typos](#typos)).
+
 ## The syntax
 
 | Syntax | Meaning |
@@ -39,6 +42,32 @@ Göteborg, and `göteborg` the other way around. Compile with a loose weight of 
 
 [`spec/search.md`](spec/search.md) defines every answer exactly.
 
+## Typos
+
+From 4 letters a match may have one typo (a letter missing, added, wrong, or swapped with the next), from 8 two. When
+that happens is up to the code that compiles the query, in every language:
+
+| `typos` | |
+|---|---|
+| `fallback` (the default) | only when no row of the list matches as written |
+| `always` | in every search, also of a single row; such matches rank below the others |
+| `off` | never |
+
+A term asks for exactly what is written when it has a digit (`12354` never finds 12345), a wildcard, a comparison, `^` or
+`$`, or when it excludes (`!oslo`). So `^skelelf` or `skelelf$` is how a user turns typos off.
+
+The fallback needs a list, so what searches one does it by itself (`rank`, and JavaScript's item functions), while
+`matches` and `score`, which see one row, do not. For a loop of your own, `forRows(query, rows)` gives the query to use, and
+`withTypos(query)` the tolerant one to try when you found nothing. Use that same query for marks, so that they agree with
+the rows.
+
+## Showing what was searched
+
+- `describe(query)` tells, for every term, which columns it searches, whether it filters, excludes or only marks, and
+  whether it names a column that does not exist (`cty:oslo`, which is searched as plain text).
+- `explain(query, row)` tells which columns of a row each term matched, hidden ones included, and how: directly, through an
+  accent or spacing, or with how many typos. `score` gives only the first column that matched, which need not be the best.
+
 ## Using it
 
 Every version has the same shape: compile a query for a list's columns once, then ask it about rows.
@@ -50,13 +79,13 @@ Every version has the same shape: compile a query for a list's columns once, the
 | C | `c/` (`jnsl/search.h`) | [c/README.md](c/README.md) |
 | C++ | `cpp/` (`jnsl/search.hpp`, over the C core) | [cpp/README.md](cpp/README.md) |
 | Rust | `rust/` (crate `jnsl`, module `search`) | [rust/README.md](rust/README.md) |
-| Go | `go/` (`github.com/TheSet40/jnsl/go/v3/search`) | [go/README.md](go/README.md) |
+| Go | `go/` (`github.com/TheSet40/jnsl/go/v4/search`) | [go/README.md](go/README.md) |
 | WebAssembly | `wasm/` (the Rust core with the JavaScript API) | [wasm/README.md](wasm/README.md) |
 
 In JavaScript:
 
 ```ts
-import { createMatcher, searchItemsWithScoring, matchHighlight, findMarks } from "jnsl/search";
+import { createMatcher, rankItems, matchHighlight, findMarks } from "jnsl/search";
 
 const columns = [{ key: "name", name: "Namn" }, { key: "created", name: "Skapad" }];
 
@@ -71,7 +100,7 @@ findMarks(text, matchHighlight("dhl*oslo", columns, "name"));     // [{ start, e
 
 ## One answer everywhere
 
-The versions are held together by one suite of about 5 700 checks ([tests/](tests/README.md)): each version's runner
+The versions are held together by one suite of about 7 000 checks ([tests/](tests/README.md)): each version's runner
 answers every check through its public API, and any difference from the expected answer, down to the last bit of a
 similarity or the last byte of a mark, fails.
 

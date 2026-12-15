@@ -1643,8 +1643,19 @@ final class Core
         $pattern->searchType = self::termSearchType(count($markers) > 0, $startsWith, $endsWith);
         self::setRequired($pattern);
         $pattern->remembers = self::remembersFailures($pattern->elements);
+        self::setTypos($pattern);
         self::setFast($pattern);
         return $pattern;
+    }
+
+    /**
+     * Whether this can be the name of a column: text without markers that is more than whitespace.
+     *
+     * @param int[] $name
+     */
+    private static function canName(array $name): bool
+    {
+        return count($name) > 0 && min($name) >= 0 && count(self::normalizeName($name)) > 0;
     }
 
     private const OPERATORS = ["<=", ">=", "=<", "=>", "<", ">"];
@@ -1790,6 +1801,7 @@ final class Core
                 $hasMarker = true;
             }
         }
+        $unknownColumn = false;
         if (!$hasMarker) {
             $comparison = $body[0] === 0x5c ? self::comparisonFrom($body, 1) : null;
             if ($comparison === null) {
@@ -1806,6 +1818,7 @@ final class Core
                     $pattern->comparison = self::comparisonOf($comparison->operator, $operand);
                     return new Term([$pattern], $negated);
                 }
+                $unknownColumn = self::canName($comparison->name);
             }
         }
 
@@ -1817,13 +1830,14 @@ final class Core
             }
         }
         if ($colon < 0) {
-            return new Term([$anywhere], $negated);
+            return new Term([$anywhere], $negated, $unknownColumn);
         }
         $columnsOnly = $body[0] === 0x5c;
         $nameStart = $columnsOnly ? 1 : 0;
-        $named = self::namedColumns(array_slice($body, $nameStart, $colon - $nameStart), $columns);
+        $name = array_slice($body, $nameStart, $colon - $nameStart);
+        $named = self::namedColumns($name, $columns);
         if (count($named) === 0) {
-            return new Term([$anywhere], $negated);
+            return new Term([$anywhere], $negated, $unknownColumn || self::canName($name));
         }
         $value = self::trimMarked(array_slice($body, $colon + 1));
         $valueNegated = count($value) > 0 && $value[0] === self::MARK_NOT_AFTER;
@@ -1880,34 +1894,27 @@ final class Core
     }
 
     /**
-     * The terms between unescaped "&" (so "&&" too); "\&" is the character.
+     * [start, end) of the terms between unescaped "&" (so "&&" too) in a part, without empty ones; "\&" is the character.
      *
-     * @param int[] $part
-     * @return int[][]
+     * @param int[] $units
+     * @param array{0: int, 1: int} $part
+     * @return array<int, array{0: int, 1: int}>
      */
-    private static function splitTerms(array $part): array
+    private static function splitTerms(array $units, array $part): array
     {
         $terms = [];
-        $term = [];
-        $index = 0;
-        while ($index < count($part)) {
-            if ($part[$index] === 0x5c && $index + 1 < count($part) && $part[$index + 1] === 0x26) {
-                $term[] = 0x5c;
-                $term[] = 0x26;
-                $index += 2;
-            } elseif ($part[$index] === 0x26) {
-                if (count($term) > 0) {
-                    $terms[] = $term;
+        $start = $part[0];
+        $index = $part[0];
+        while ($index <= $part[1]) {
+            if ($index === $part[1] || $units[$index] === 0x26) {
+                if ($start < $index) {
+                    $terms[] = [$start, $index];
                 }
-                $term = [];
+                $start = $index + 1;
                 $index++;
             } else {
-                $term[] = $part[$index];
-                $index++;
+                $index += $units[$index] === 0x5c && $index + 1 < $part[1] && $units[$index + 1] === 0x26 ? 2 : 1;
             }
-        }
-        if (count($term) > 0) {
-            $terms[] = $term;
         }
         return $terms;
     }
@@ -1949,18 +1956,20 @@ final class Core
      *
      * @param Column[] $columns
      */
-    public static function compile(string $query, array $columns, float $looseWeight): Query
+    public static function compile(string $query, array $columns, float $looseWeight, string $typos): Query
     {
-        $units = self::decode($query, false)->raw;
+        $text = self::decode($query);
+        $units = $text->raw;
         $parsedColumns = self::parseColumns($columns);
         $ranges = self::splitParts($units);
         $parts = [];
         $everyTermMarksOnly = false;
         for ($index = 0; $index < count($ranges); $index++) {
             $terms = [];
-            $sources = self::splitTerms(array_slice($units, $ranges[$index][0], $ranges[$index][1] - $ranges[$index][0]));
+            $sources = self::splitTerms($units, $ranges[$index]);
             for ($source = 0; $source < count($sources); $source++) {
-                $trimmed = self::trimUnits($sources[$source]);
+                [$start, $end] = self::trimmedRange($units, $sources[$source][0], $sources[$source][1]);
+                $trimmed = array_slice($units, $start, $end - $start);
                 // A leading "~" marks the term without filtering; "~~" at the start of the query does so for every term.
                 $tildes = 0;
                 while ($tildes < count($trimmed) && $trimmed[$tildes] === 0x7e) {
@@ -1972,6 +1981,8 @@ final class Core
                 $term = self::parseTerm(self::trimUnits(array_slice($trimmed, $tildes)), $parsedColumns);
                 if ($term !== null) {
                     $term->markOnly = $everyTermMarksOnly || $tildes > 0;
+                    $term->start = $text->offsets[$start];
+                    $term->end = $text->offsets[$end];
                     $terms[] = $term;
                 }
             }
@@ -1979,7 +1990,7 @@ final class Core
                 $parts[] = $terms;
             }
         }
-        return new Query($parts, $parsedColumns, self::columnKeys($columns), count($ranges) === 0, $looseWeight);
+        return new Query($parts, $parsedColumns, self::columnKeys($columns), count($ranges) === 0, $looseWeight, $typos, $typos === Typos::ALWAYS);
     }
 
     /**
@@ -1988,9 +1999,10 @@ final class Core
      *
      * @param Column[] $columns
      */
-    public static function compileLiteral(string $query, string $searchType, array $columns, float $looseWeight): Query
+    public static function compileLiteral(string $query, string $searchType, array $columns, float $looseWeight, string $typos): Query
     {
-        $units = self::decode($query, false)->raw;
+        $text = self::decode($query);
+        $units = $text->raw;
         $ranges = self::splitParts($units);
         $parts = [];
         for ($index = 0; $index < count($ranges); $index++) {
@@ -2023,10 +2035,14 @@ final class Core
                 self::setRequired($pattern);
             }
             $pattern->remembers = self::remembersFailures($pattern->elements);
+            self::setTypos($pattern);
             self::setFast($pattern);
-            $parts[] = [new Term([$pattern], false)];
+            $term = new Term([$pattern], false);
+            $term->start = $text->offsets[$ranges[$index][0]];
+            $term->end = $text->offsets[$ranges[$index][1]];
+            $parts[] = [$term];
         }
-        return new Query($parts, self::parseColumns($columns), self::columnKeys($columns), count($ranges) === 0, $looseWeight);
+        return new Query($parts, self::parseColumns($columns), self::columnKeys($columns), count($ranges) === 0, $looseWeight, $typos, $typos === Typos::ALWAYS);
     }
 
     /**
@@ -2044,6 +2060,294 @@ final class Core
             $parts[] = substr($query, $start, $text->offsets[$ranges[$index][1]] - $start);
         }
         return $parts;
+    }
+
+    // -----------------------------------------------------------------------------------------------------------------
+    // Typos: a value that has almost what was written.
+
+    /** In Pattern::$typoUnits: whitespace the value may have here, or not. */
+    private const OPTIONAL_SPACE = -1;
+    /** The fewest written characters a match may have one typo in, and two. */
+    private const ONE_TYPO_FROM = 4;
+    private const TWO_TYPOS_FROM = 8;
+
+    /** A unit as typos are counted: without case and accent. */
+    private static function plainUnit(int $folded): int
+    {
+        return $folded < 0x80 ? $folded : self::fold(self::stripAccents($folded));
+    }
+
+    /**
+     * Pattern::$typoUnits and Pattern::$mostTypos. Only plain text has typos: an anchor, a wildcard or a search type
+     * asks for exactly what is written, and one digit more or less is another number.
+     */
+    private static function setTypos(Pattern $pattern): void
+    {
+        if ($pattern->searchType !== SearchType::CONTAINS) {
+            return;
+        }
+        // The text's characters, with the optional spaces of the elements between them.
+        $units = [];
+        $written = 0;
+        $at = 0;
+        $length = count($pattern->text);
+        foreach ($pattern->elements as $element) {
+            if ($element->kind === self::KIND_SPACES) {
+                $units[] = self::OPTIONAL_SPACE;
+                continue;
+            }
+            while ($at < $length && self::isWhitespace($pattern->text[$at])) {
+                $at++;
+            }
+            if ($at === $length || ($pattern->text[$at] >= 0x30 && $pattern->text[$at] <= 0x39)) {
+                return;
+            }
+            $units[] = self::plainUnit($pattern->text[$at]);
+            $written++;
+            $at++;
+        }
+        $pattern->typoUnits = $units;
+        $pattern->mostTypos = $written >= self::TWO_TYPOS_FROM ? 2 : ($written >= self::ONE_TYPO_FROM ? 1 : 0);
+        $pattern->typoPieces = $pattern->mostTypos > 0 ? self::typoPieces($units, $pattern->mostTypos) : null;
+    }
+
+    /**
+     * Pattern::$typoPieces: the text cut into one piece more than there may be typos, with one character left out
+     * between them. A typo is in one character or in two next to each other, so it changes at most one of the pieces,
+     * and one of them is in every match as it is. Of a piece with an optional space, its longest part without one.
+     *
+     * @param int[] $units
+     * @return array<int, array{0: string, 1: int}>|null
+     */
+    private static function typoPieces(array $units, int $mostTypos): ?array
+    {
+        if (max($units) >= 0x80) {
+            return null;
+        }
+        $pieces = [];
+        $left = count($units) - $mostTypos;
+        $at = 0;
+        for ($count = $mostTypos + 1; $count > 0; $count--) {
+            $length = intdiv($left + $count - 1, $count);
+            $piece = "";
+            foreach (array_slice($units, $at, $length) as $unit) {
+                $piece .= $unit === self::OPTIONAL_SPACE ? " " : chr($unit);
+            }
+            $longest = "";
+            foreach (explode(" ", $piece) as $part) {
+                $longest = strlen($part) > strlen($longest) ? $part : $longest;
+            }
+            if ($longest === "") {
+                return null;
+            }
+            $pieces[] = [$longest, $at];
+            $left -= $length;
+            $at += $length + 1;
+        }
+        return $pieces;
+    }
+
+    /** @var array<string, string>|null Every character whose plain form is another one in ASCII, with that. */
+    private static ?array $plainCharacters = null;
+
+    /** The value in its plain form, one byte for each unit; null when some unit's is not ASCII. */
+    private static function plainText(string $value): ?string
+    {
+        if (preg_match('/[\x80-\xff]/', $value) === 1) {
+            // A combining mark (lead bytes 0xcc and 0xcd) may be one unit with the character before it.
+            if (strpbrk($value, "\xcc\xcd") !== false) {
+                return null;
+            }
+            if (self::$plainCharacters === null) {
+                self::$plainCharacters = [];
+                foreach ([Tables::FOLD, Tables::STRIP] as $table) {
+                    for ($index = 0; $index < count($table); $index += 2) {
+                        $plain = self::plainUnit(self::fold($table[$index]));
+                        if ($table[$index] >= 0x80 && $plain < 0x80) {
+                            self::$plainCharacters[self::encode($table[$index])] = chr($plain);
+                        }
+                    }
+                }
+            }
+            $value = strtr($value, self::$plainCharacters);
+            if (preg_match('/[\x80-\xff]/', $value) === 1) {
+                return null;
+            }
+        }
+        return strtr($value, self::ASCII_UPPER, self::ASCII_LOWER);
+    }
+
+    /**
+     * typoMatch for the row's value at `column`, which it decodes only when its plain form, or the pattern's, is not ASCII: the
+     * pieces of the pattern are looked for in the plain form as a string, and the table is made only for what is around them.
+     *
+     * @return array{0: int, 1: int, 2: int}|null
+     */
+    private static function typosAt(Pattern $pattern, Row $row, int $column): ?array
+    {
+        $value = $row->values[$column] ?? null;
+        if ($value === null || $pattern->mostTypos === 0) {
+            return null;
+        }
+        if ($pattern->typoPieces !== null && !array_key_exists($column, $row->plains)) {
+            $row->plains[$column] = self::plainText($value);
+        }
+        $plain = $pattern->typoPieces === null ? null : $row->plains[$column];
+        if ($plain === null) {
+            return self::typoMatch($pattern, self::textAt($row, $column));
+        }
+        $places = [];
+        foreach ($pattern->typoPieces as [$piece, $offset]) {
+            for ($at = strpos($plain, $piece); $at !== false; $at = strpos($plain, $piece, $at + 1)) {
+                $places[] = $at - $offset;
+            }
+        }
+        if ($places === []) {
+            return null;
+        }
+        if (in_array(self::OPTIONAL_SPACE, $pattern->typoUnits, true)) {
+            // The value may have any amount of whitespace there, so a match may be of any length.
+            return self::typoTable($pattern, self::bytes($plain));
+        }
+        // A match with a piece at its place begins and ends this near to where one without typos would.
+        sort($places);
+        $length = strlen($plain);
+        $reach = count($pattern->typoUnits) + $pattern->mostTypos;
+        $best = null;
+        $count = count($places);
+        for ($index = 0; $index < $count; $index++) {
+            $from = max(0, $places[$index] - $pattern->mostTypos);
+            $to = min($length, $places[$index] + $reach);
+            while ($index + 1 < $count && $places[$index + 1] - $pattern->mostTypos <= $to) {
+                $index++;
+                $to = min($length, $places[$index] + $reach);
+            }
+            $found = self::typoTable($pattern, self::bytes(substr($plain, $from, $to - $from)));
+            // The places are in order, so the first of those with as few typos starts first.
+            if ($found !== null && ($best === null || $found[0] < $best[0])) {
+                $best = [$found[0], $found[1] + $from, $found[2] + $from];
+            }
+        }
+        return $best;
+    }
+
+    /** @return int[] */
+    private static function bytes(string $text): array
+    {
+        return $text === "" ? [] : array_values(unpack("C*", $text));
+    }
+
+    /**
+     * The part of the value that is the pattern's text with the fewest typos, at most mostTypos, as the typos, its
+     * start and its end; null without one. Of those with as few, the one that starts first, and of those the longest.
+     * A typo is a character missing, added, replaced by another that is not whitespace, or swapped with the one after it.
+     *
+     * @return array{0: int, 1: int, 2: int}|null
+     */
+    private static function typoMatch(Pattern $pattern, Text $text): ?array
+    {
+        return $pattern->mostTypos === 0 ? null : self::typoTable($pattern, array_map(self::plainUnit(...), $text->folded));
+    }
+
+    /**
+     * typoMatch in a value given as its plain units.
+     *
+     * A table with a row per written character and a column per position: the fewest typos, then the first start, of
+     * the text so far ending there. Both are one number, typos * width + start, so the lower number is the better match.
+     *
+     * @param int[] $value
+     * @return array{0: int, 1: int, 2: int}|null
+     */
+    private static function typoTable(Pattern $pattern, array $value): ?array
+    {
+        $most = $pattern->mostTypos;
+        $length = count($value);
+        $units = $pattern->typoUnits;
+        $width = $length + 1;
+        $tooMany = ($most + 1) * $width;
+        $has = array_flip($value);
+        // Every written character that the value does not have anywhere is a typo of its own: this rules most values out.
+        $missing = 0;
+        foreach ($units as $unit) {
+            if ($unit !== self::OPTIONAL_SPACE && !isset($has[$unit]) && ++$missing > $most) {
+                return null;
+            }
+        }
+        $beforeLast = [];
+        $last = range(0, $length);
+        $lastFits = true;
+        $before = self::OPTIONAL_SPACE;
+        foreach ($units as $unit) {
+            $isSpace = $unit === self::OPTIONAL_SPACE;
+            $previous = $isSpace ? $last[0] : $last[0] + $width;
+            $current = [$previous];
+            $fits = $previous < $tooMany;
+            for ($position = 1; $position <= $length; $position++) {
+                $found = $value[$position - 1];
+                $best = $last[$position];
+                if ($isSpace) {
+                    if ($previous < $best && self::isWhitespace($found)) {
+                        $best = $previous;
+                    }
+                } else {
+                    // The character missing in the value, or one added there.
+                    if ($previous < $best) {
+                        $best = $previous;
+                    }
+                    $best += $width;
+                    $replaced = $last[$position - 1];
+                    if ($found === $unit) {
+                        if ($replaced < $best) {
+                            $best = $replaced;
+                        }
+                    } elseif ($replaced + $width < $best && !self::isWhitespace($found)) {
+                        $best = $replaced + $width;
+                    }
+                    if ($found === $before && $position > 1 && $value[$position - 2] === $unit && $beforeLast[$position - 2] + $width < $best) {
+                        $best = $beforeLast[$position - 2] + $width;
+                    }
+                }
+                $current[] = $previous = $best;
+                if ($best < $tooMany) {
+                    $fits = true;
+                }
+            }
+            // A row comes from the two before it, so nothing fits after two that do not.
+            if (!$fits && !$lastFits) {
+                return null;
+            }
+            $lastFits = $fits;
+            $beforeLast = $last;
+            $last = $current;
+            $before = $unit;
+        }
+        $best = $tooMany;
+        $end = -1;
+        for ($position = 0; $position <= $length; $position++) {
+            if ($last[$position] < $tooMany && $last[$position] <= $best) {
+                $best = $last[$position];
+                $end = $position;
+            }
+        }
+        return $end < 0 ? null : [intdiv($best, $width), $best % $width, $end];
+    }
+
+    /** See Query::withTypos(). */
+    public static function withTypos(Query $query): ?Query
+    {
+        if ($query->typos === Typos::OFF || $query->findsTypos) {
+            return null;
+        }
+        foreach ($query->parts as $terms) {
+            foreach ($terms as $term) {
+                foreach ($term->patterns as $pattern) {
+                    if (!$term->negated && $pattern->mostTypos > 0) {
+                        return new Query($query->parts, $query->columns, $query->columnKeys, $query->blank, $query->looseWeight, $query->typos, true);
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     // -----------------------------------------------------------------------------------------------------------------
@@ -2174,7 +2478,26 @@ final class Core
                 }
             }
         }
-        return $term->negated;
+        return $term->negated || ($query->findsTypos && self::termTypos($term, $query, $row, $count) !== null);
+    }
+
+    /**
+     * The first pattern and column where a term that is not negated matches with typos, and typoMatch's match there;
+     * null without one.
+     *
+     * @return array{0: Pattern, 1: int, 2: array{0: int, 1: int, 2: int}}|null
+     */
+    private static function termTypos(Term $term, Query $query, Row $row, int $columnCount): ?array
+    {
+        foreach ($term->patterns as $pattern) {
+            for ($column = 0; $pattern->mostTypos > 0 && $column < $columnCount; $column++) {
+                $match = self::searchesColumn($pattern, $query, $column) ? self::typosAt($pattern, $row, $column) : null;
+                if ($match !== null) {
+                    return [$pattern, $column, $match];
+                }
+            }
+        }
+        return null;
     }
 
     /**
@@ -2239,21 +2562,30 @@ final class Core
             if ($span === null) {
                 $similarity = 0.3;
             } else {
-                $start = $span[0];
-                $matched = (float) (($span[1] - $start) / $length);
-                if ($start === 0) {
-                    $similarity = 0.9 + $matched * 0.1;
-                } elseif ($text->raw[$start - 1] === 0x20) {
-                    $similarity = 0.8 + $matched * 0.2;
-                } else {
-                    $base = 0.7 + $matched * 0.3;
-                    $penalty = (float) ($start / $length) * 0.5;
-                    $similarity = max(0.3, $base * (1 - $penalty));
-                }
+                $similarity = self::spanSimilarity($span[0], $span[1], $text);
             }
         }
         return $direct !== null ? $similarity : $similarity * $looseWeight;
     }
+
+    /** How alike the value and a match in it, from unit `start` up to `end`, are. */
+    private static function spanSimilarity(int $start, int $end, Text $text): float
+    {
+        $length = count($text->raw);
+        $matched = (float) (($end - $start) / $length);
+        if ($start === 0) {
+            return 0.9 + $matched * 0.1;
+        }
+        if ($text->raw[$start - 1] === 0x20) {
+            return 0.8 + $matched * 0.2;
+        }
+        $base = 0.7 + $matched * 0.3;
+        $penalty = (float) ($start / $length) * 0.5;
+        return max(0.3, $base * (1 - $penalty));
+    }
+
+    /** Below the lowest similarity of any other match (0.3 times the default loose weight). */
+    private const TYPO_WEIGHT = 0.25;
 
     private static function scoreTerm(Term $term, Query $query, Row $row): ?Score
     {
@@ -2290,7 +2622,15 @@ final class Core
                 }
             }
         }
-        return null;
+        $typos = $query->findsTypos ? self::termTypos($term, $query, $row, count($query->columns)) : null;
+        if ($typos === null) {
+            return null;
+        }
+        // As another match at its place, less the larger a share of the text is typos.
+        [$pattern, $column, [$count, $start, $end]] = $typos;
+        $right = 1.0 - (float) ($count / count($pattern->text));
+        $similarity = self::spanSimilarity($start, $end, self::textAt($row, $column)) * $right * self::TYPO_WEIGHT;
+        return new Score($column, $similarity * $query->columns[$column]->weight);
     }
 
     /**
@@ -2326,6 +2666,90 @@ final class Core
             }
         }
         return $best;
+    }
+
+    // -----------------------------------------------------------------------------------------------------------------
+    // Telling what a query searches, and what it found in a row.
+
+    /**
+     * See Query::describe().
+     *
+     * @return TermDescription[]
+     */
+    public static function describe(Query $query): array
+    {
+        $described = [];
+        foreach ($query->parts as $part => $terms) {
+            foreach ($terms as $term) {
+                $columns = [];
+                $typos = 0;
+                foreach ($term->patterns as $pattern) {
+                    for ($column = 0; $column < count($query->columns); $column++) {
+                        if (self::searchesColumn($pattern, $query, $column)) {
+                            $columns[$column] = $column;
+                        }
+                    }
+                    $typos = max($typos, $pattern->mostTypos);
+                }
+                sort($columns);
+                $described[] = new TermDescription(
+                    $part,
+                    $term->start,
+                    $term->end,
+                    $term->markOnly ? TermDescription::MARK : ($term->negated ? TermDescription::EXCLUDE : TermDescription::FILTER),
+                    $columns,
+                    // Only a term's first pattern can be for named columns.
+                    $term->patterns[0]->columns ?? [],
+                    $term->unknownColumn,
+                    $query->findsTypos && !$term->negated ? $typos : 0,
+                );
+            }
+        }
+        return $described;
+    }
+
+    /**
+     * See Query::explain().
+     *
+     * @param array<int, string|null> $values
+     * @return Hit[]
+     */
+    public static function explain(Query $query, array $values): array
+    {
+        $row = new Row($values);
+        $hits = [];
+        $index = -1;
+        foreach ($query->parts as $terms) {
+            foreach ($terms as $term) {
+                $index++;
+                for ($column = 0; !$term->negated && $column < count($query->columns); $column++) {
+                    $hit = self::hitOf($term, $index, $query, $row, $column);
+                    if ($hit !== null) {
+                        $hits[] = $hit;
+                    }
+                }
+            }
+        }
+        return $hits;
+    }
+
+    /** How the term matches the row's value in this column: its first pattern that does; null when none does. */
+    private static function hitOf(Term $term, int $index, Query $query, Row $row, int $column): ?Hit
+    {
+        foreach ($term->patterns as $pattern) {
+            if (self::searchesColumn($pattern, $query, $column) && self::testPattern($pattern, $row, $column)) {
+                $direct = $pattern->comparison !== null || $pattern->inverted
+                    || self::find($pattern->strict, self::textAt($row, $column), 0, $pattern->remembers) !== null;
+                return new Hit($index, $column, $direct ? Hit::DIRECT : Hit::LOOSE, 0);
+            }
+        }
+        foreach ($term->patterns as $pattern) {
+            $match = $query->findsTypos && self::searchesColumn($pattern, $query, $column) ? self::typosAt($pattern, $row, $column) : null;
+            if ($match !== null) {
+                return new Hit($index, $column, Hit::TYPO, $match[0]);
+            }
+        }
+        return null;
     }
 
     // -----------------------------------------------------------------------------------------------------------------
@@ -2369,7 +2793,7 @@ final class Core
                 }
             }
         }
-        return count($markedPatterns) === 0 && count($markedComparisons) === 0 ? null : new Highlight($markedPatterns, $markedComparisons);
+        return count($markedPatterns) === 0 && count($markedComparisons) === 0 ? null : new Highlight($markedPatterns, $markedComparisons, $query->findsTypos);
     }
 
     /** Marks the "|" parts of two or more characters as plain text, as a search without the syntax finds them; null when there are none. */
@@ -2399,11 +2823,38 @@ final class Core
 
     /**
      * The marked pieces of a text, in order. A comparison that holds marks the whole value; otherwise every match of
-     * the patterns, piece by piece, telling what a wildcard covered from the written text.
+     * the patterns, piece by piece, telling what a wildcard covered from the written text. With typos, also the place
+     * of each pattern that matches nowhere in the text but does with typos, unless something there is marked already.
      *
      * @return Mark[]
      */
     public static function marks(Highlight $marked, string $value): array
+    {
+        $found = self::exactMarks($marked, $value);
+        if (!$marked->findsTypos) {
+            return $found;
+        }
+        $text = self::decode($value);
+        foreach ($marked->patterns as $pattern) {
+            $match = self::find($pattern->elements, $text, 0, $pattern->remembers) === null ? self::typoMatch($pattern, $text) : null;
+            if ($match === null) {
+                continue;
+            }
+            $start = $text->offsets[$match[1]];
+            $end = $text->offsets[$match[2]];
+            foreach ($found as $mark) {
+                if ($mark->end > $start && $mark->start < $end) {
+                    continue 2;
+                }
+            }
+            $found[] = new Mark($start, $end, false);
+        }
+        usort($found, static fn (Mark $a, Mark $b): int => $a->start <=> $b->start);
+        return $found;
+    }
+
+    /** @return Mark[] */
+    private static function exactMarks(Highlight $marked, string $value): array
     {
         $found = [];
         // Only the patterns whose required text the value has can match it.

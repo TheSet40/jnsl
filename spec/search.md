@@ -32,6 +32,8 @@ literal except:
 
 There is no way to write a literal `|`.
 
+When no row of a list matches, the list is searched again with **typos** (section 12): `skelelf` finds Skellefteå.
+
 ## 2. Text
 
 All work is done on **units**: Unicode code points, with one adjustment.
@@ -265,6 +267,9 @@ marks(highlight, text):
    when it is a wildcard piece. Continue from the match's end, or from one position after it when the match covered
    nothing. Stop when no pattern matches.
 
+For a query that finds typos (section 12), each kept pattern, in order, that matches nowhere in the text but has a typo
+match in it then adds that match as one more mark, unless it overlaps a mark there already. Marks are in text order.
+
 literalHighlight(query) marks plain text: every part of the query (split at `|`, trimmed) with at least 2 units is a
 pattern of that written text alone, with no syntax.
 
@@ -283,3 +288,52 @@ The core takes text or a missing value. A language whose values have types conve
 (null, undefined, nil, None) stays missing; a boolean is `true` or `false`; an integer is its decimal digits; any
 other number is written as JavaScript writes it (the shortest decimal that reads back as the same number: `0.5`,
 `-0.25`, `1e+25`); anything else is the language's own string of it. An empty string is a value, not a missing one.
+
+## 12. Typos
+
+A query is compiled with one of three ways to find typos: `fallback` (the default), `always` and `off`. A query either
+**finds typos** or not: `always` does; `fallback` and `off` do not.
+
+- **withTypos(query)** is the same query finding typos; nothing when typos are `off`, when the query finds them already,
+  or when no pattern of a term that is not negated may have any (below).
+- **forRows(query, rows)** is withTypos(query) when there is one and no row matches the query; else the query itself.
+- Everything that searches a list at once searches it again with withTypos(query), when there is one, if it found no row
+  the first time. (The fallback is for the list and the whole query: not for one row, nor for one `|` part.)
+
+**Which patterns.** Only a pattern of search type `contains` without an ASCII digit in its text may have typos. Its
+written characters are its text's units that are not whitespace; with 4–7 of them it may have **1** typo, from 8 **2**,
+with fewer none. Each is compared in its plain form, `fold(strip(fold(c)))`, with the value's units in theirs. Where the
+pattern has *optional whitespace*, also an implied one, the value may have any whitespace.
+
+**A typo** is one of: a written character that the value lacks; a unit of the value that is not written (whitespace too);
+a written character in place of which the value has another unit that is not whitespace; two written characters next to
+each other, without optional whitespace between them, that the value has next to each other the other way round (neither
+is part of another typo).
+
+The **typo match** of a pattern in a value is the part of the value that is the text with the fewest typos, if those are
+no more than the pattern may have; of several such parts the one that starts first, and of those the longest.
+
+**Matching.** In a query that finds typos, a term that is not negated and does not match as in section 3 also matches
+when a pattern of it has a typo match in a value it searches. A negated term is always judged as written.
+
+**Ranking.** A term that has no score as in section 8 (before `markOnly` gives it 0) then goes through its patterns and
+the columns in the same order; the first that has a typo match gives `s × right × 0.25 × weight(column)`, where `s` is
+what step 2 of similarity gives `contains` for a match with this `start` and `end`, and `right = 1 − typos / T`. With the
+default loose weight and equal column weights this is below every other match.
+
+## 13. What a query searches, and what a row matched
+
+**describe(query)** lists the terms in order, without those that ask for nothing. For each:
+
+- the index of its part (of the parts that have terms), and its place in the query string: its trimmed source, `~` included;
+- its kind: `mark` when `markOnly`; else `exclude` when `negated`; else `filter`;
+- the columns some pattern of it searches, and those of its first pattern's column list, if it has one (the columns it names);
+- whether it has an **unknown column**: it was parsed with a name that names no column, either of a comparison (step 4 of
+  section 4) or before the first colon (step 6), where the name has no marker and is not empty when normalized. It
+  is searched as text, as `12:30` is meant to be and `cty:oslo` is not;
+- how many typos it may have: the most any of its patterns may have when the query finds typos and it is not negated; else 0.
+
+**explain(query, row)** lists, for each term that is not negated and each column in order, whether the term matches the
+row's value there, whether or not the row matches. The first pattern that searches the column and matches the value tells how:
+**direct** when the value has a direct match, and always for a comparison and `notEquals`; else **loose**. Without one, in a
+query that finds typos, the first pattern that has a typo match there: **typo**, with how many typos.

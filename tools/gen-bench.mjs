@@ -51,6 +51,7 @@ for (let id = 1; id <= rowCount; id++) {
 
 const head = ["G", ...columns.map(([key, name]) => `C ${token(key)} ${token(name)} 0 ${one}`), ...rows.map((row) => ["R", row.length, ...row.map(token)].join(" "))];
 const matches = (queries) => queries.map((query) => `M a ${token(query)}`);
+const ranked = (queries) => queries.map((query) => `K a ${token(query)}`);
 const scores = (queries) => queries.map((query) => `X a ${token(query)}`);
 
 // A short list with long values, where a search that backtracks blindly has the most to redo.
@@ -85,6 +86,7 @@ const workloads = {
   "4-rank": ["rows", scores(["dhl", "oslo", "express", "göteborg", "goteborg", "dhl & oslo", "name:dhl", "d*l", "^dhl", "transport|frakt", "pall", "o", "ö", "kund terminal", "prio:8", "åkeri", "bring", "leverans", "ej", "2026"])],
   "5-mark": ["columns", marked],
   "6-wildcards-on-long-values": ["long", matches(["order*vikt*pall*kund*zz", "*a*e*i*o*u*y*zz", "leverans**retur**avvikelse**zz", "o*o*o*o*o*o*q", "pall & kund & order*zz", "ring * innan * leverera * qq"])],
+  "7-typos": ["rows", ranked(["gotebrog", "stokholm", "expresss", "terminla", "leverasn", "xqzwk", "helsinborg & exprses", "name:schenkre", "norrkpöing frakt", "avikelse"])],
 };
 
 mkdirSync(join(directory, "baselines"), { recursive: true });

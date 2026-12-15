@@ -38,6 +38,8 @@ final class Query
      * @param string[] $columnKeys
      * @param bool $blank Nothing but whitespace and "|".
      * @param float $looseWeight See compile().
+     * @param string $typos See compile().
+     * @param bool $findsTypos Whether the query finds typos now: compiled with Typos::ALWAYS, or from withTypos().
      */
     public function __construct(
         public readonly array $parts,
@@ -45,6 +47,8 @@ final class Query
         public readonly array $columnKeys,
         public readonly bool $blank,
         public readonly float $looseWeight = self::LOOSE_WEIGHT,
+        public readonly string $typos = Typos::FALLBACK,
+        public readonly bool $findsTypos = false,
     ) {
     }
 
@@ -58,25 +62,118 @@ final class Query
      * `looseWeight` multiplies the similarity (score()) of a match that is not direct: found only through an optional
      * accent, optional spacing or another alternative of what was written. 1 ranks such matches as direct ones.
      *
+     * `typos` is when the search also finds values that are written almost as the query ("skelelf" for Skellefteå):
+     * Typos::FALLBACK, when no row of a list matches (rank(), forRows()), ALWAYS or OFF.
+     *
      * @param array<int, Column|array{key: string, name?: string|null, namedOnly?: bool, weight?: int|float}> $columns
      */
-    public static function compile(string $query, array $columns = [], float $looseWeight = self::LOOSE_WEIGHT): Query
+    public static function compile(string $query, array $columns = [], float $looseWeight = self::LOOSE_WEIGHT, string $typos = Typos::FALLBACK): Query
     {
-        return Core::compile($query, self::columnsOf($columns), $looseWeight);
+        return Core::compile($query, self::columnsOf($columns), $looseWeight, self::checkedTypos($typos));
     }
 
     /**
      * The query as plain text: each "|" part is searched as it is written, by one search type (SearchType::CONTAINS,
-     * EQUALS, NOT_EQUALS, STARTS_WITH or ENDS_WITH) in the columns that are not `namedOnly`. `looseWeight`: see compile().
+     * EQUALS, NOT_EQUALS, STARTS_WITH or ENDS_WITH) in the columns that are not `namedOnly`. `looseWeight` and `typos`: see compile().
      *
      * @param array<int, Column|array{key: string, name?: string|null, namedOnly?: bool, weight?: int|float}> $columns
      */
-    public static function compileLiteral(string $query, string $searchType, array $columns = [], float $looseWeight = self::LOOSE_WEIGHT): Query
+    public static function compileLiteral(string $query, string $searchType, array $columns = [], float $looseWeight = self::LOOSE_WEIGHT, string $typos = Typos::FALLBACK): Query
     {
         if (!in_array($searchType, SearchType::LITERAL, true)) {
             throw new InvalidArgumentException("Not a search type for plain text: " . $searchType);
         }
-        return Core::compileLiteral($query, $searchType, self::columnsOf($columns), $looseWeight);
+        return Core::compileLiteral($query, $searchType, self::columnsOf($columns), $looseWeight, self::checkedTypos($typos));
+    }
+
+    private static function checkedTypos(string $typos): string
+    {
+        if (!in_array($typos, Typos::ALL, true)) {
+            throw new InvalidArgumentException("Not a way to find typos: " . $typos);
+        }
+        return $typos;
+    }
+
+    /**
+     * The query as it also finds typos; null when that would find nothing more: typos are off, the query finds them
+     * already, or no term of it can have one. For a caller that goes through a list itself: search with this when no
+     * row matched.
+     */
+    public function withTypos(): ?Query
+    {
+        return Core::withTypos($this);
+    }
+
+    /**
+     * The query to search these rows with: itself, or withTypos() when typos are the fallback and no row matches.
+     * Matches, scores, marks and explanations of the rows with it agree; its `findsTypos` says which one it is.
+     *
+     * @param array<array-key, array<int, string|null>> $rows Each row's values in column order, as a list.
+     */
+    public function forRows(array $rows): Query
+    {
+        $tolerant = $this->withTypos();
+        if ($tolerant !== null) {
+            foreach ($rows as $values) {
+                if ($this->matches($values)) {
+                    return $this;
+                }
+            }
+        }
+        return $tolerant ?? $this;
+    }
+
+    /**
+     * As forRows(), for values of any type (see Search::toText()).
+     *
+     * @param array<array-key, array<int, mixed>> $rows
+     */
+    public function forRowsValues(array $rows): Query
+    {
+        $tolerant = $this->withTypos();
+        if ($tolerant !== null) {
+            foreach ($rows as $values) {
+                if ($this->matchesValues($values)) {
+                    return $this;
+                }
+            }
+        }
+        return $tolerant ?? $this;
+    }
+
+    /**
+     * The query's terms as the search understood them, in order: the columns each searches, what it does with the
+     * rows, whether it names a column there is not. One that asks for nothing (yet), as "prio:", is left out.
+     *
+     * @return TermDescription[]
+     */
+    public function describe(): array
+    {
+        return Core::describe($this);
+    }
+
+    /**
+     * Every column of the row that a term matches, by term and then by column; also for a row that does not match, and
+     * for the terms of a "|" part that does not. An excluded term has no hits. To explain the rows of a list that
+     * typos may have been needed for, use the query of forRows().
+     *
+     * @param array<int, string|null> $values The row's values in column order, as a list.
+     * @return Hit[]
+     */
+    public function explain(array $values): array
+    {
+        return Core::explain($this, $values);
+    }
+
+    /**
+     * As explain(), for values of any type (see Search::toText()).
+     *
+     * @param array<int, mixed> $values
+     * @return Hit[]
+     */
+    public function explainValues(array $values): array
+    {
+        return Core::explain($this, Search::toTexts($values));
     }
 
     /**
@@ -127,6 +224,7 @@ final class Query
     /**
      * The rows that match, best first: by similarity, highest first, rows of equal similarity in their given order.
      * Keyed by the row's key in `rows`, each with its score as score() gives it; a blank query ranks nothing.
+     * When no row matches and typos are the fallback, the rows are searched again with typos (forRows() gives the query used).
      *
      * @param array<array-key, array<int, string|null>> $rows Each row's values in column order, as a list.
      * @return array<array-key, Score>
@@ -140,7 +238,8 @@ final class Query
                 $ranked[$key] = $scored;
             }
         }
-        return self::bestFirst($ranked);
+        $tolerant = $ranked === [] ? $this->withTypos() : null;
+        return $tolerant === null ? self::bestFirst($ranked) : $tolerant->rank($rows);
     }
 
     /**
@@ -158,7 +257,8 @@ final class Query
                 $ranked[$key] = $scored;
             }
         }
-        return self::bestFirst($ranked);
+        $tolerant = $ranked === [] ? $this->withTypos() : null;
+        return $tolerant === null ? self::bestFirst($ranked) : $tolerant->rankValues($rows);
     }
 
     /**

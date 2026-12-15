@@ -17,6 +17,9 @@ final class Row
     /** @var array<int, string> The values with ASCII letters in lower case so far, by index. */
     public array $lowers = [];
 
+    /** @var array<int, string|null> The values' plain forms (Core::plainText), by column. */
+    public array $plains = [];
+
     /** Every value, joined, as it is and with ASCII letters in lower case: once a term needs them. */
     public ?string $joined = null;
 

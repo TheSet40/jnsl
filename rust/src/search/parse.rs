@@ -1,7 +1,6 @@
 //! Parsing: a query as the terms that must match.
 
 use std::ops::Range;
-use std::sync::Arc;
 
 use super::comparison::{skip_whitespace, Comparison, Operator};
 use super::pattern::{Elements, Kind, Pattern, PatternType, Term};
@@ -181,6 +180,11 @@ fn comparison_from(body: &[i32], from: usize) -> Option<ComparisonTerm<'_>> {
     None
 }
 
+/// Whether this can be the name of a column: text without markers that is more than whitespace.
+fn can_name(name: &[i32]) -> bool {
+    name.iter().all(|&unit| unit >= 0) && !normalize_name(name).is_empty()
+}
+
 /// `None` for a term that asks for nothing (yet), e.g. "^" or "prio:".
 pub(crate) fn parse_term(source: &[i32], columns: &[ParsedColumn]) -> Option<Term> {
     // A leading "-" is "^"; a trailing "@", "£" or "€" is "$".
@@ -258,6 +262,7 @@ pub(crate) fn parse_term(source: &[i32], columns: &[ParsedColumn]) -> Option<Ter
     }
 
     // A comparison: only when the name before the operator is a column.
+    let mut unknown_column = false;
     let has_marker = body.iter().any(|&unit| unit < 0);
     if !has_marker {
         let after_backslash = if body[0] == 0x5c { comparison_from(body, 1) } else { None };
@@ -270,19 +275,22 @@ pub(crate) fn parse_term(source: &[i32], columns: &[ParsedColumn]) -> Option<Ter
                 }
                 let mut pattern = Pattern::new(PatternType::Equals, Some(named));
                 pattern.comparison = Some(Comparison::new(comparison.operator, operand));
-                return Some(Term { patterns: vec![Arc::new(pattern)], negated, mark_only: false });
+                return Some(Term::new(vec![pattern], negated));
             }
+            unknown_column = can_name(comparison.name);
         }
     }
 
     let anywhere = build_pattern(body, starts_with, ends_with, None);
     let Some(colon) = body.iter().position(|&unit| unit == 0x3a) else {
-        return Some(Term { patterns: vec![Arc::new(anywhere)], negated, mark_only: false });
+        return Some(Term { unknown_column, ..Term::new(vec![anywhere], negated) });
     };
     let columns_only = body[0] == 0x5c;
-    let named = named_columns(&body[usize::from(columns_only)..colon], columns);
+    let name = &body[usize::from(columns_only)..colon];
+    let named = named_columns(name, columns);
     if named.is_empty() {
-        return Some(Term { patterns: vec![Arc::new(anywhere)], negated, mark_only: false });
+        let unknown_column = unknown_column || can_name(name);
+        return Some(Term { unknown_column, ..Term::new(vec![anywhere], negated) });
     }
     let value = trim_marked(&body[colon + 1..]);
     let value_negated = value.first() == Some(&MARK_NOT_AFTER);
@@ -292,17 +300,9 @@ pub(crate) fn parse_term(source: &[i32], columns: &[ParsedColumn]) -> Option<Ter
     }
     let in_columns = build_pattern(excluded, starts_with, ends_with, Some(named));
     if value_negated {
-        return Some(Term { patterns: vec![Arc::new(in_columns)], negated: !negated, mark_only: false });
+        return Some(Term::new(vec![in_columns], !negated));
     }
-    Some(Term {
-        patterns: if columns_only {
-            vec![Arc::new(in_columns)]
-        } else {
-            vec![Arc::new(in_columns), Arc::new(anywhere)]
-        },
-        negated,
-        mark_only: false,
-    })
+    Some(Term::new(if columns_only { vec![in_columns] } else { vec![in_columns, anywhere] }, negated))
 }
 
 /// Without the whitespace around it; a marker is not whitespace.
@@ -327,27 +327,23 @@ pub(crate) fn split_parts(units: &[i32]) -> Vec<Range<usize>> {
     parts
 }
 
-/// The terms between unescaped "&" (so "&&" too); "\&" is the character.
-pub(crate) fn split_terms(part: &[i32]) -> Vec<Vec<i32>> {
+/// `[start, end)` of the terms between unescaped "&" (so "&&" too) in a part, without empty ones; "\&" is the character.
+pub(crate) fn split_terms(units: &[i32], part: Range<usize>) -> Vec<Range<usize>> {
     let mut terms = Vec::new();
-    let mut term = Vec::new();
-    let mut index = 0;
-    while index < part.len() {
-        if part[index] == 0x5c && part.get(index + 1) == Some(&0x26) {
-            term.extend([0x5c, 0x26]);
-            index += 2;
-        } else if part[index] == 0x26 {
-            if !term.is_empty() {
-                terms.push(std::mem::take(&mut term));
+    let mut start = part.start;
+    let mut index = part.start;
+    while index <= part.end {
+        if index == part.end || units[index] == 0x26 {
+            if start < index {
+                terms.push(start..index);
             }
+            start = index + 1;
             index += 1;
+        } else if units[index] == 0x5c && index + 1 < part.end && units[index + 1] == 0x26 {
+            index += 2;
         } else {
-            term.push(part[index]);
             index += 1;
         }
-    }
-    if !term.is_empty() {
-        terms.push(term);
     }
     terms
 }

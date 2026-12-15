@@ -16,13 +16,16 @@
  *   ranks 0, so sorting by similarity puts the rows it found first.
  * - `\^ \$ \* \% \& \! \~` are the characters themselves.
  *
+ * A list where nothing matches is searched again for what is written almost as the query ("skelelf" finds Skellefteå);
+ * `options.typos` makes that always or never so.
+ *
  * spec/search.md has the details; every other language of this library gives the same answers.
  */
 import * as core from "./core.ts";
 
-export { SearchType } from "./core.ts";
-export type { Column, Highlight, LiteralSearchType, Mark, Options, Query, Ranked, Score } from "./core.ts";
-export { compile, compileLiteral, highlight, marks, matches, rank, score } from "./core.ts";
+export { SearchType, Typos } from "./core.ts";
+export type { Column, Highlight, Hit, LiteralSearchType, Mark, MatchKind, Options, Query, Ranked, Score, TermDescription, TermKind } from "./core.ts";
+export { compile, compileLiteral, describe, explain, forRows, highlight, marks, matches, rank, score, withTypos } from "./core.ts";
 
 export interface SearchColumn {
   key: string;
@@ -44,6 +47,15 @@ export interface ScoredSearchResult<T> {
   similarity: number;
 }
 
+export interface ListSearch<T> {
+  /** As searchItemsWithScoring gives them: in the items' order. */
+  results: ScoredSearchResult<T>[];
+  /** The query that found them: give it to highlight() and explain(), so they agree with the results. */
+  query: core.Query;
+  /** Nothing matched as written: the results are written almost as the query. False when there are none. */
+  onlyTypos: boolean;
+}
+
 /** What a search marks in a text: pass it to findMarks. */
 export type SearchHighlight = core.Highlight;
 export type SearchMark = core.Mark;
@@ -63,21 +75,28 @@ export function splitQuery(query: string): string[] {
  * The query as a predicate over a row's values. Values are tested one by one, so a term never spans two values;
  * null and undefined match no text. An empty query matches everything. `columns` describes the values in order
  * and is only needed for column terms. The query is compiled here: create the matcher once per search, not per row.
+ * It sees one row at a time, so it finds typos only with `options.typos` "always".
  */
-export function createMatcher(query: string, columns: readonly SearchColumn[] = []): ValuesMatcher {
-  const compiled = core.compile(query, columns);
+export function createMatcher(query: string, columns: readonly SearchColumn[] = [], options?: core.Options): ValuesMatcher {
+  const compiled = core.compile(query, columns, options);
   return (values) => core.matches(compiled, values);
 }
 
 /**
  * The items matching the query, in their given order; every item for a blank query. `value` reads an item's value
- * for a column key.
+ * for a column key. When no item matches, those that match with typos (`options.typos`).
  */
-export function searchItems<T>(items: T[], query: string, columns: readonly SearchColumn[], value: (item: T, key: string) => unknown): T[] {
-  const compiled = core.compile(query, columns);
+export function searchItems<T>(items: T[], query: string, columns: readonly SearchColumn[], value: (item: T, key: string) => unknown, options?: core.Options): T[] {
+  const compiled = core.compile(query, columns, options);
   if (compiled.blank) {
     return items;
   }
+  const found = matchingItems(items, compiled, columns, value);
+  const tolerant = found.length === 0 ? core.withTypos(compiled) : null;
+  return tolerant === null ? found : matchingItems(items, tolerant, columns, value);
+}
+
+function matchingItems<T>(items: T[], compiled: core.Query, columns: readonly SearchColumn[], value: (item: T, key: string) => unknown): T[] {
   const values: unknown[] = new Array(columns.length);
   const row = core.newRow(values);
   return items.filter((item) => {
@@ -93,6 +112,7 @@ export function searchItems<T>(items: T[], query: string, columns: readonly Sear
  * weakest "&" term's). Results keep the order of `items`; sort by `similarity` to rank them. A blank query
  * matches nothing; one without any terms (e.g. "^") everything. A match of exactly what was written ranks in full;
  * one found only through an optional accent or spacing is multiplied by `options.looseWeight` (0.9; 1 to rank it the same).
+ * When no item matches, those that match with typos (`options.typos`); searchList also tells that.
  */
 export function searchItemsWithScoring<T extends Record<string, unknown>>(
   items: readonly T[],
@@ -100,7 +120,27 @@ export function searchItemsWithScoring<T extends Record<string, unknown>>(
   columns: readonly SearchColumnConfig<T>[],
   options?: core.Options
 ): ScoredSearchResult<T>[] {
+  return searchList(items, query, columns, options).results;
+}
+
+/** As searchItemsWithScoring, with the query that found the items and whether they were only found with typos. */
+export function searchList<T extends Record<string, unknown>>(
+  items: readonly T[],
+  query: string,
+  columns: readonly SearchColumnConfig<T>[],
+  options?: core.Options
+): ListSearch<T> {
   const compiled = core.compile(query, columns, options);
+  const results = scoredItems(items, compiled, columns);
+  const tolerant = results.length === 0 ? core.withTypos(compiled) : null;
+  if (tolerant === null) {
+    return { results, query: compiled, onlyTypos: false };
+  }
+  const almost = scoredItems(items, tolerant, columns);
+  return almost.length === 0 ? { results, query: compiled, onlyTypos: false } : { results: almost, query: tolerant, onlyTypos: true };
+}
+
+function scoredItems<T extends Record<string, unknown>>(items: readonly T[], compiled: core.Query, columns: readonly SearchColumnConfig<T>[]): ScoredSearchResult<T>[] {
   const results: ScoredSearchResult<T>[] = [];
   const keys: string[] = [];
   for (let index = 0; index < columns.length; index++) {
@@ -129,9 +169,12 @@ export function rankItems<T extends Record<string, unknown>>(
   return searchItemsWithScoring(items, query, columns, options).sort((a, b) => b.similarity - a.similarity);
 }
 
-/** Marks what the query matched in a text, or in the text of one of `columns`; null when nothing is to be marked. */
-export function matchHighlight(query: string, columns: readonly SearchColumn[] = [], columnKey?: string | null): SearchHighlight | null {
-  return core.highlight(core.compile(query, columns), columnKey);
+/**
+ * Marks what the query matched in a text, or in the text of one of `columns`; null when nothing is to be marked. It
+ * sees no list, so it marks typos only with `options.typos` "always"; for a list's results, see searchList.
+ */
+export function matchHighlight(query: string, columns: readonly SearchColumn[] = [], columnKey?: string | null, options?: core.Options): SearchHighlight | null {
+  return core.highlight(core.compile(query, columns, options), columnKey);
 }
 
 /** Marks the "|" parts of two or more characters as plain text, as a search without the syntax finds them; null when there are none. */

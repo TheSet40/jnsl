@@ -15,6 +15,9 @@
 //!   ranks 0, so sorting by similarity puts the rows it found first.
 //! - `\^ \$ \* \% \& \! \~` are the characters themselves.
 //!
+//! A list where nothing matches is searched again for what is written almost as the query ("skelelf" finds
+//! Skellefteå): [`Query::rank`], [`Query::for_rows`]. [`Options::typos`] makes that always or never so.
+//!
 //! `spec/search.md` has the details; every other language of this library gives the same answers.
 //!
 //! Text is bytes: UTF-8, where every byte that is not part of a well-formed sequence counts as U+FFFD. Every function
@@ -40,7 +43,9 @@ mod pattern;
 #[rustfmt::skip]
 mod tables;
 mod text;
+mod typos;
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::ops::Range;
@@ -54,6 +59,7 @@ use pattern::{
     Scratch, Term,
 };
 use text::{decode, decode_onto, decode_text, fold_all, is_empty_text, trim_units, trimmed_range};
+use typos::{find_typos, TypoMatch, TypoTable};
 
 /// What a row's value at one index is, for a query.
 #[derive(Debug, Clone, PartialEq)]
@@ -126,17 +132,80 @@ pub struct Mark {
     pub wildcard: bool,
 }
 
-/// How a query ranks.
+/// When a search also finds values that are written almost as the query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Typos {
+    /// When no row of a list matches ([`Query::rank`], [`Query::for_rows`]). A search of one row finds no typos.
+    #[default]
+    Fallback,
+    /// In every search; such matches rank below the others.
+    Always,
+    Off,
+}
+
+/// What a term does with the rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TermKind {
+    /// Rows need it.
+    Filter,
+    /// Rows must not have it.
+    Exclude,
+    /// Rows are only marked and ranked by it.
+    Mark,
+}
+
+/// A term of a query, as the search understood it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TermDescription {
+    /// Which "|" part it is in, counted without the parts that ask for nothing.
+    pub part: usize,
+    /// Where the term is in the query, in bytes.
+    pub range: Range<usize>,
+    pub kind: TermKind,
+    /// The indexes of every column it searches.
+    pub columns: Vec<usize>,
+    /// Those of them the term names ("prio:8"); empty when it names none.
+    pub named_columns: Vec<usize>,
+    /// It is written with a name before ":" or a comparison that no column has (or several begin with), so it is
+    /// searched as text.
+    pub unknown_column: bool,
+    /// How many typos a match may have with this query; 0 for none.
+    pub typos: usize,
+}
+
+/// How a value matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Match {
+    /// As written, whatever the case.
+    Direct,
+    /// By an optional accent or spacing.
+    Loose,
+    /// With this many typos.
+    Typo(usize),
+}
+
+/// A column of a row that a term matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hit {
+    /// The term's index in what [`Query::describe`] gives.
+    pub term: usize,
+    pub column: usize,
+    pub kind: Match,
+}
+
+/// How a query searches and ranks.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Options {
     /// Multiplies the similarity of a match that is not direct: found only through an optional accent, optional
     /// spacing or another alternative of what was written. 0.9 by default; 1 ranks such matches as direct ones.
     pub loose_weight: f64,
+    /// When values that are written almost as the query are found too.
+    pub typos: Typos,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { loose_weight: 0.9 }
+        Options { loose_weight: 0.9, typos: Typos::Fallback }
     }
 }
 
@@ -148,6 +217,9 @@ pub struct Query {
     column_keys: Vec<Vec<u8>>,
     blank: bool,
     loose_weight: f64,
+    typos: Typos,
+    /// Whether the query finds typos now: compiled with `Always`, or made by `with_typos`.
+    finds_typos: bool,
 }
 
 /// One value of a row, once a term has asked for it.
@@ -168,6 +240,7 @@ struct Memory {
     folded: Vec<i32>,
     read: Vec<Read>,
     scratch: Scratch,
+    typo_table: TypoTable,
 }
 
 /// The most units a thread keeps lists for between rows: a row with more gives its memory back.
@@ -258,6 +331,31 @@ fn test_pattern<V: AsRef<[u8]>>(pattern: &Pattern, row: &mut Row<V>, column: usi
     find(&pattern.elements, &folded[units], 0, pattern.remembers, scratch).is_some() != pattern.inverted
 }
 
+/// Where the row's value at `column` is the pattern's text with typos.
+fn typos_at<V: AsRef<[u8]>>(pattern: &Pattern, row: &mut Row<V>, column: usize) -> Option<TypoMatch> {
+    let units = row.units_at(column)?;
+    let Memory { folded, typo_table, .. } = &mut row.memory;
+    find_typos(&pattern.typo_text, &folded[units], typo_table)
+}
+
+/// Below the lowest similarity of any other match (0.3 times the default loose weight).
+const TYPO_WEIGHT: f64 = 0.25;
+
+/// How alike the value of these units and a match in it, from unit `start` up to `end`, are.
+fn span_similarity(raw: &[i32], start: usize, end: usize) -> f64 {
+    let length = raw.len() as f64;
+    let matched = (end - start) as f64 / length;
+    if start == 0 {
+        0.9 + matched * 0.1
+    } else if raw[start - 1] == 0x20 {
+        0.8 + matched * 0.2
+    } else {
+        let base = 0.7 + matched * 0.3;
+        let penalty = (start as f64 / length) * 0.5;
+        f64::max(0.3, base * (1.0 - penalty))
+    }
+}
+
 /// How alike the value and what the pattern found in it are: 1 for the value itself, less the less of it matched and
 /// the further in the match is. A match of exactly what was written (a direct match) counts in full; one found only
 /// through an optional accent or spacing is multiplied by `loose_weight`.
@@ -289,21 +387,7 @@ fn similarity_of(pattern: &Pattern, raw: &[i32], folded: &[i32], loose_weight: f
                     span = find(&pattern.elements, folded, start + 1, pattern.remembers, scratch);
                 }
             }
-            similarity = match span {
-                None => 0.3,
-                Some((start, end)) => {
-                    let matched = (end - start) as f64 / length as f64;
-                    if start == 0 {
-                        0.9 + matched * 0.1
-                    } else if raw[start - 1] == 0x20 {
-                        0.8 + matched * 0.2
-                    } else {
-                        let base = 0.7 + matched * 0.3;
-                        let penalty = (start as f64 / length as f64) * 0.5;
-                        f64::max(0.3, base * (1.0 - penalty))
-                    }
-                }
-            };
+            similarity = span.map_or(0.3, |(start, end)| span_similarity(raw, start, end));
         }
         PatternType::Contains | PatternType::Equals | PatternType::NotEquals => {}
     }
@@ -322,15 +406,17 @@ impl Query {
 
     /// As [`Query::compile`], with options for how the query ranks.
     pub fn compile_with(query: impl AsRef<[u8]>, columns: &[Column], options: &Options) -> Query {
-        let units = decode_text(query.as_ref()).raw;
+        let text = decode(query.as_ref());
+        let units = &text.raw[..];
         let parsed_columns = parse_columns(columns);
-        let ranges = split_parts(&units);
+        let ranges = split_parts(units);
         let mut parts = Vec::new();
         let mut every_term_marks_only = false;
         for (index, range) in ranges.iter().enumerate() {
             let mut terms = Vec::new();
-            for (source_index, source) in split_terms(&units[range.clone()]).iter().enumerate() {
-                let trimmed = trim_units(source);
+            for (source_index, source) in split_terms(units, range.clone()).into_iter().enumerate() {
+                let (start, end) = trimmed_range(units, source.start, source.end);
+                let trimmed = &units[start..end];
                 // A leading "~" marks the term without filtering; "~~" at the start of the query does so for every term.
                 let tildes = trimmed.iter().take_while(|&&unit| unit == 0x7e).count();
                 if index == 0 && source_index == 0 && tildes >= 2 {
@@ -338,6 +424,7 @@ impl Query {
                 }
                 if let Some(mut term) = parse_term(trim_units(&trimmed[tildes..]), &parsed_columns) {
                     term.mark_only = every_term_marks_only || tildes > 0;
+                    term.source = text.offsets[start]..text.offsets[end];
                     terms.push(term);
                 }
             }
@@ -351,6 +438,8 @@ impl Query {
             column_keys: column_keys(columns),
             blank: ranges.is_empty(),
             loose_weight: options.loose_weight,
+            typos: options.typos,
+            finds_typos: options.typos == Typos::Always,
         }
     }
 
@@ -367,8 +456,9 @@ impl Query {
         columns: &[Column],
         options: &Options,
     ) -> Query {
-        let units = decode_text(query.as_ref()).raw;
-        let ranges = split_parts(&units);
+        let text = decode(query.as_ref());
+        let units = &text.raw[..];
+        let ranges = split_parts(units);
         let at_start = matches!(search_type, SearchType::StartsWith | SearchType::Equals | SearchType::NotEquals);
         let at_end = matches!(search_type, SearchType::EndsWith | SearchType::Equals | SearchType::NotEquals);
         let mut parts = Vec::new();
@@ -387,7 +477,8 @@ impl Query {
             }
             pattern.begin_piece(0, false);
             pattern.finish();
-            parts.push(vec![Term { patterns: vec![Arc::new(pattern)], negated: false, mark_only: false }]);
+            let source = text.offsets[range.start]..text.offsets[range.end];
+            parts.push(vec![Term { source, ..Term::new(vec![pattern], false) }]);
         }
         Query {
             parts,
@@ -395,12 +486,123 @@ impl Query {
             column_keys: column_keys(columns),
             blank: ranges.is_empty(),
             loose_weight: options.loose_weight,
+            typos: options.typos,
+            finds_typos: options.typos == Typos::Always,
         }
     }
 
     /// Whether the query is nothing but whitespace and "|". A blank query matches every row and ranks none.
     pub fn is_blank(&self) -> bool {
         self.blank
+    }
+
+    /// Whether the query finds typos: compiled with [`Typos::Always`], or from [`Query::with_typos`].
+    pub fn finds_typos(&self) -> bool {
+        self.finds_typos
+    }
+
+    /// The query as it also finds typos; `None` when that would find nothing more: typos are off, the query finds
+    /// them already, or no term of it can have one. For a caller that goes through a list itself: search with this
+    /// when no row matched.
+    pub fn with_typos(&self) -> Option<Query> {
+        let can_have_typos =
+            |term: &Term| !term.negated && term.patterns.iter().any(|pattern| pattern.typo_text.most > 0);
+        if self.typos == Typos::Off || self.finds_typos || !self.parts.iter().flatten().any(can_have_typos) {
+            return None;
+        }
+        Some(Query { finds_typos: true, ..self.clone() })
+    }
+
+    /// The query to search these rows with: itself, or [`Query::with_typos`]' when typos are the fallback and no row
+    /// matches. Matches, scores, marks and explanations of the rows with it agree; [`Query::finds_typos`] says which
+    /// one it is.
+    pub fn for_rows<V: AsRef<[u8]>, R: AsRef<[Option<V>]>>(&self, rows: &[R]) -> Cow<'_, Query> {
+        match self.with_typos() {
+            Some(tolerant) if !rows.iter().any(|values| self.matches(values.as_ref())) => Cow::Owned(tolerant),
+            _ => Cow::Borrowed(self),
+        }
+    }
+
+    /// The query's terms as the search understood them, in order: the columns each searches, what it does with the
+    /// rows, whether it names a column there is not. One that asks for nothing (yet), as "prio:", is left out.
+    pub fn describe(&self) -> Vec<TermDescription> {
+        let columns = 0..self.columns.len();
+        let terms = self.parts.iter().enumerate().flat_map(|(part, terms)| terms.iter().map(move |term| (part, term)));
+        terms
+            .map(|(part, term)| {
+                let searches =
+                    |column: &usize| term.patterns.iter().any(|pattern| self.searches_column(pattern, *column));
+                let most_typos = term.patterns.iter().map(|pattern| pattern.typo_text.most).max().unwrap_or(0);
+                TermDescription {
+                    part,
+                    range: term.source.clone(),
+                    kind: match (term.mark_only, term.negated) {
+                        (true, _) => TermKind::Mark,
+                        (false, true) => TermKind::Exclude,
+                        (false, false) => TermKind::Filter,
+                    },
+                    columns: columns.clone().filter(searches).collect(),
+                    // Only a term's first pattern can be for named columns.
+                    named_columns: term.patterns[0].columns.clone().unwrap_or_default(),
+                    unknown_column: term.unknown_column,
+                    typos: if self.finds_typos && !term.negated { most_typos } else { 0 },
+                }
+            })
+            .collect()
+    }
+
+    /// Every column of the row that a term matches, by term and then by column; also for a row that does not match,
+    /// and for the terms of a "|" part that does not. An excluded term has no hits. To explain the rows of a list that
+    /// typos may have been needed for, use the query of [`Query::for_rows`].
+    pub fn explain<V: AsRef<[u8]>>(&self, values: &[Option<V>]) -> Vec<Hit> {
+        let mut row = Row::new(values);
+        let mut hits = Vec::new();
+        for (index, term) in self.parts.iter().flatten().enumerate().filter(|(_, term)| !term.negated) {
+            for column in 0..self.columns.len() {
+                if let Some(kind) = self.match_of(term, &mut row, column) {
+                    hits.push(Hit { term: index, column, kind });
+                }
+            }
+        }
+        hits
+    }
+
+    /// How the term matches the row's value in this column: its first pattern that does.
+    fn match_of<V: AsRef<[u8]>>(&self, term: &Term, row: &mut Row<V>, column: usize) -> Option<Match> {
+        for pattern in term.patterns.iter().filter(|pattern| self.searches_column(pattern, column)) {
+            if !test_pattern(pattern, row, column) {
+                continue;
+            }
+            if pattern.comparison.is_some() || pattern.inverted {
+                return Some(Match::Direct);
+            }
+            let units = row.units_at(column)?;
+            let Memory { folded, scratch, .. } = &mut row.memory;
+            let direct = find(&pattern.strict, &folded[units], 0, pattern.remembers, scratch);
+            return Some(if direct.is_some() { Match::Direct } else { Match::Loose });
+        }
+        if !self.finds_typos {
+            return None;
+        }
+        let mut searching = term.patterns.iter().filter(|pattern| self.searches_column(pattern, column));
+        searching.find_map(|pattern| typos_at(pattern, row, column)).map(|found| Match::Typo(found.typos))
+    }
+
+    /// The first pattern and column, of this many, where a term that is not negated matches with typos.
+    fn term_typos<'t, V: AsRef<[u8]>>(
+        &self,
+        term: &'t Term,
+        row: &mut Row<V>,
+        column_count: usize,
+    ) -> Option<(&'t Pattern, usize, TypoMatch)> {
+        for pattern in term.patterns.iter().filter(|pattern| pattern.typo_text.most > 0) {
+            for column in (0..column_count).filter(|&column| self.searches_column(pattern, column)) {
+                if let Some(found) = typos_at(pattern, row, column) {
+                    return Some((pattern, column, found));
+                }
+            }
+        }
+        None
     }
 
     /// The texts of which a value at this index must contain one, in either case, for the query to tell it from a
@@ -416,7 +618,8 @@ impl Query {
             if !self.searches_column(pattern, column) {
                 continue;
             }
-            if pattern.comparison.is_some() || pattern.required.is_empty() {
+            let any = pattern.required.is_empty() || (self.finds_typos && pattern.typo_text.most > 0);
+            if pattern.comparison.is_some() || any {
                 return None;
             }
             if !required.contains(&&pattern.required[..]) {
@@ -444,7 +647,7 @@ impl Query {
                 }
             }
         }
-        term.negated
+        term.negated || (self.finds_typos && self.term_typos(term, row, count).is_some())
     }
 
     /// Whether a row matches: any "|" part whose terms all match; a term that only marks ("~") is left out. `values` are the row's values in the columns'
@@ -491,7 +694,15 @@ impl Query {
                 }
             }
         }
-        None
+        if !self.finds_typos {
+            return None;
+        }
+        // As another match at its place, less the larger a share of the text is typos.
+        let (pattern, column, found) = self.term_typos(term, row, self.columns.len())?;
+        let units = row.units_at(column)?;
+        let right = 1.0 - found.typos as f64 / pattern.text.len() as f64;
+        let similarity = span_similarity(&row.memory.raw[units], found.start, found.end) * right * TYPO_WEIGHT;
+        Some(Score { column, similarity: similarity * self.columns[column].weight })
     }
 
     /// The row's match with its similarity: of the first matching column, the weakest of a part's "&" terms, the best
@@ -529,7 +740,9 @@ impl Query {
     }
 
     /// The rows that match, best first: by similarity, highest first, rows of equal similarity in their given order.
-    /// Each comes with its index and its score, as [`Query::score`] gives it; a blank query ranks nothing.
+    /// Each comes with its index and its score, as [`Query::score`] gives it; a blank query ranks nothing. When no row
+    /// matches and typos are the fallback, the rows are searched again with typos ([`Query::for_rows`] gives the query
+    /// used).
     pub fn rank<V: AsRef<[u8]>, R: AsRef<[Option<V>]>>(&self, rows: &[R]) -> Vec<Ranked> {
         let mut ranked: Vec<Ranked> = rows
             .iter()
@@ -542,6 +755,9 @@ impl Query {
                 })
             })
             .collect();
+        if ranked.is_empty() {
+            return self.with_typos().map_or(ranked, |tolerant| tolerant.rank(rows));
+        }
         // A stable sort: rows of equal similarity keep their order.
         ranked.sort_by(|a, b| b.similarity.partial_cmp(&a.similarity).unwrap_or(Ordering::Equal));
         ranked
@@ -558,7 +774,7 @@ impl Query {
     /// As [`Query::highlight`], for the column at this index; `None`, or an index beyond the columns, is no column.
     pub fn highlight_column(&self, column: Option<usize>) -> Option<Highlight> {
         let column = column.filter(|&column| column < self.columns.len());
-        let mut marked = Highlight { patterns: Vec::new(), comparisons: Vec::new() };
+        let mut marked = Highlight { patterns: Vec::new(), comparisons: Vec::new(), finds_typos: self.finds_typos };
         for term in self.parts.iter().flatten().filter(|term| !term.negated) {
             for pattern in &term.patterns {
                 let searched = match column {
@@ -590,6 +806,8 @@ const MIN_MARKED_LENGTH: usize = 2;
 pub struct Highlight {
     patterns: Vec<Arc<Pattern>>,
     comparisons: Vec<Comparison>,
+    /// Whether a pattern that a text does not have is marked where the text has it with typos.
+    finds_typos: bool,
 }
 
 impl Highlight {
@@ -597,7 +815,7 @@ impl Highlight {
     /// `None` when there are none.
     pub fn literal(query: impl AsRef<[u8]>) -> Option<Highlight> {
         let units = decode_text(query.as_ref()).raw;
-        let mut marked = Highlight { patterns: Vec::new(), comparisons: Vec::new() };
+        let mut marked = Highlight { patterns: Vec::new(), comparisons: Vec::new(), finds_typos: false };
         for range in split_parts(&units) {
             let written = &units[range];
             if written.len() < MIN_MARKED_LENGTH {
@@ -623,9 +841,32 @@ impl Highlight {
     }
 
     /// The marked pieces of a text, in order. A comparison that holds marks the whole value; otherwise every match of
-    /// the patterns, piece by piece, telling what a wildcard covered from the written text.
+    /// the patterns, piece by piece, telling what a wildcard covered from the written text. With typos, also the place
+    /// of each pattern that matches nowhere in the text but does with typos, unless something there is marked already.
     pub fn marks(&self, text: impl AsRef<[u8]>) -> Vec<Mark> {
         let value = text.as_ref();
+        let mut found = self.exact_marks(value);
+        if !self.finds_typos {
+            return found;
+        }
+        let text = decode(value);
+        let mut table = TypoTable::default();
+        for pattern in &self.patterns {
+            if find(&pattern.elements, &text.folded, 0, pattern.remembers, &mut Scratch::default()).is_some() {
+                continue;
+            }
+            if let Some(place) = find_typos(&pattern.typo_text, &text.folded, &mut table) {
+                let (start, end) = (text.offsets[place.start], text.offsets[place.end]);
+                if found.iter().all(|mark| mark.end <= start || mark.start >= end) {
+                    found.push(Mark { start, end, wildcard: false });
+                }
+            }
+        }
+        found.sort_by_key(|mark| mark.start);
+        found
+    }
+
+    fn exact_marks(&self, value: &[u8]) -> Vec<Mark> {
         let mut found = Vec::new();
         // Only the patterns whose required text the value has can match it.
         let patterns: Vec<&Pattern> =

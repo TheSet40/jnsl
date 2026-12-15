@@ -12,7 +12,7 @@ spec/tables.json        the data every version uses (case folding, accents, whit
 tools/
   gen-tables.mjs        spec/tables.json -> each language's table file (and, with --unicode, tables.json itself)
   build-cases.mjs       tests/cases/*.json -> tests/compiled/ (and, with --record, fills in "?" expectations)
-  gen-fuzz.mjs          tests/cases/90-fuzz.json and 91-fuzz-wildcards.json: random queries, to be recorded
+  gen-fuzz.mjs          tests/cases/90-fuzz.json, 91-fuzz-wildcards.json and 92-fuzz-typos.json: random queries, to be recorded
   gen-bench.mjs         the benchmark's workloads
 tests/
   cases/*.json          the shared cases (README.md describes them)
@@ -23,13 +23,13 @@ tests/
   every-letter.mjs      every version against the reference on 1.7 million accent and case variants
   fast-paths.mjs        JavaScript's RegExp fast paths against its own reference matcher, on random queries and values
   bench.mjs             how fast each version is, and that they all answer the same (docs/performance.md)
-docs/performance.md     benchmark figures for 2.0 to 3.3 and JavaScript's RegExp, and what made the difference
+docs/performance.md     benchmark figures since 2.0 and JavaScript's RegExp, and what made the difference
 js/                     TypeScript source (src/search), the reference implementation, with a JavaScript-only RegExp fast path; the npm package is the repository root
 php/                    Jnsl\Search (src/Search); the composer package is the repository root
 c/                      the C core (include/jnsl/search.h, src/search.c)
 cpp/                    a header-only C++17 wrapper over the C core
 rust/                   crate jnsl (src/search)
-go/                     module github.com/TheSet40/jnsl/go/v3, package search
+go/                     module github.com/TheSet40/jnsl/go/v4, package search
 wasm/                   the Rust crate compiled to WebAssembly, with a JavaScript wrapper that has the JavaScript API
 .agent/                 plans of larger changes
 ```
@@ -76,8 +76,13 @@ positions, memory): `js/test/api.test.mjs`, `php/tests/api.php`, `c/tests/api_te
   its position in the original string, so marks come back in the caller's own positions (UTF-16 in JavaScript, bytes
   elsewhere).
 
+- **Typos** are a second, separate matcher ("Typos" in `core.ts`): a table of the fewest edits between a plain pattern's
+  text and any part of a value. It runs only for a query that *finds typos*, and only for a term that matched nowhere as
+  written, so the matcher above and its fast paths do not know of it.
+
 The public API has the same shape everywhere: compile a query once for a list's columns, then ask it whether a row
-matches, how it ranks (or rank a whole list, best first), and what to mark in a text. Ranking a list is `score` and a
+matches, how it ranks (or rank a whole list, best first), what to mark in a text, what it searches (`describe`) and what
+in a row it matched (`explain`). Ranking a list is `score` and a
 stable sort in each version, not a second implementation of ranking.
 
 ## 4. Contracts that fail silently
@@ -106,11 +111,15 @@ stable sort in each version, not a second implementation of ranking.
 - **Recorded expectations** (`--record`) are whatever the reference answers. They keep the versions the same; they
   do not show the answer is right. Read them.
 
+- **A shortcut that turns a row down must not do so for a query that finds typos.** Those before the exact matcher (the text
+  a pattern needs; PHP's whole-row check) only end the exact search; typos are looked for after it. WebAssembly's wrapper
+  turns values down before the module sees them, so `Query::required_at` asks for every value there.
+
 ## 5. How to …
 
 **… change what the search answers.** In this order: `spec/search.md`; the reference `js/src/search/core.ts`; cases in
 `tests/cases/` that would have failed before; then PHP, C, Rust and Go, each until its runner passes; the CHANGELOG
-(a changed answer is at least a minor version, a changed answer for a query that already worked is a major one).
+(see "release" below for which version a change makes).
 
 **… add a case.** See `tests/README.md`.
 
@@ -121,7 +130,10 @@ then the suite.
 an entry in `tests/run-all.mjs` and in the CI workflow. Port from `core.ts`, not from the spec alone.
 
 **… release.** Versions follow semantic versioning and are the same for every language. Tag `vX.Y.Z` and, for Go's
-module in a subdirectory, also `go/vX.Y.Z`. A new major version changes the Go module path (`…/go/v3`).
+module in a subdirectory, also `go/vX.Y.Z`. A new major version changes the Go module path (`…/go/v4`).
+What a release is: **major** when a search that worked answers differently by default, or code that uses the library must
+change; **minor** when something is added that callers can use; **patch** for everything else, also a search that is
+faster with the same answers and the same API.
 
 ## 6. History
 
@@ -132,6 +144,7 @@ languages; 2.1 ranks direct matches first and is several times faster (`docs/per
 mark without filtering (`~`); 3.1 matches most patterns with a `RegExp` in JavaScript, and 3.2 makes
 JavaScript as fast as the regular-expression search it replaced; 3.3 ranks a whole list in one call; 3.4 matches
 exclusions with a `RegExp` in JavaScript; 3.6 matches most patterns with a PCRE expression in PHP.
+4.0 searches a list where nothing matches again with typos, and adds `describe` and `explain`.
 
 ## 7. Caveats
 
@@ -147,6 +160,12 @@ compromise with a real cost, ⚪ hygiene.
 | 🟡 | **PHP matches with two matchers.** After the required-text shortcuts, a pattern tests a value with a PCRE expression translated from it (the JavaScript translation in PCRE syntax), where the value is valid UTF-8 with no lead byte of a combining mark (U+0300–U+037F) and the pattern is within JavaScript's limits: without a wildcard or an exclusion, any value; with one, values up to 1 000 bytes. `preg_match` failing (bytes that are not UTF-8, `pcre.backtrack_limit`) and everything else, ranking's similarity and marks included, go to the elements. | `setFast`, `fastSource`, `testPattern` in `php/src/Search/Core.php` | A mistake in the translation changes answers in PHP only (`php/tests/fastPaths.php` checks them against the elements). JavaScript's chains and single scan are not ported: they work around V8, and the values they would take keep the elements. |
 | 🟡 | **Direct matches rank by a factor, not first.** A loose match is the similarity × 0.9 (the loose weight), so a loose match on a short value can still outrank a direct match on a long one. | `similarityOf`, spec section 8 | Set the loose weight lower (or 0) where direct matches must always come first. |
 | 🟡 | **A mark-only term ranks 0, not "no match".** A row a `~` term did not find scores 0 in column 0, which a match in a column of weight 0 also gives; and since a part of only `~` terms keeps every row, `dhl \| ~ups` keeps every row too ("either"). | `scoreTerm`, spec sections 3 and 8 | Tell "found" from "not found" by similarity > 0 only where no column has weight 0. |
+| 🟡 | **The typo fallback is for a whole list and a whole query.** `dhl \| skelelf` finds no typos when some row has `dhl`; a row-by-row caller (`matches`, `createMatcher`) and a list given in pages get none unless they use `withTypos` or `forRows`. | `withTypos`, `forRows`, spec section 12 | A fallback per part or per term would need the whole list once for each. Use `always` where this matters. |
+| 🟡 | **The fallback searches the list again, more slowly.** It costs a second pass, and a typo table of written characters × value length for every value that has the query's letters. | `typoMatch` and its ports (bench workload 7) | Only searches that find nothing pay for it; `always` pays for every row that does not match. |
+| 🟡 | **PHP looks for typos in two ways.** Where the query and the value are ASCII in their plain form, it makes the typo table only around pieces of the query found in the value as a string; otherwise in the whole decoded value. | `typoPieces`, `typosAt` in `php/src/Search/Core.php` | A mistake there changes answers in PHP only (`php/tests/fastPaths.php` checks it against the whole table). A change to what a typo is must be thought through there: the pieces hold because one typo touches at most two neighbouring characters. |
+| 🟡 | **Typos rank below other matches only by default weights.** They are at most 0.25 × the column's weight; a column weighted several times another, or a loose weight under 0.9, can put a typo above a match. | `TYPO_WEIGHT`, spec section 12 | Matters only with `always`. |
+| 🟡 | **One mark per misspelled term and text.** The best place is marked, not every place that is as good. | `marks`, spec section 9 | A text that has the word twice has only the first marked. |
+| 🟡 | **`unknownColumn` cannot tell a misspelled column from text with a colon** (`12:30`, `http://…`). | `describe`, spec section 13 | Show it as a hint. |
 | 🟡 | **A blank query ranks nothing, but filters to everything.** `score`, `rank` and `rankItems` give no rows for an empty search box, while `matches` and `searchItems` keep every row. Kept from 1.x. | `score`, spec section 8 | A ranked list view goes empty when the search is cleared, unless it shows its rows unranked for a blank query (the READMEs say so). |
 | 🟡 | **Accented letters in a query are optional.** `malmö` also finds `malm`, and a lone `ö` matches every value (ranked lowest). Kept from 1.x so existing searches find what they found. | `accents` in `spec/tables.json` | Surprising for a query that is only accented letters. |
 | 🟡 | **Alphabetical order is a small collation, not the Unicode one.** a–z, then å ä ö, other letters by code point; `ß` is not `ss` (1.x sorted it as `ss` through `Intl.Collator`, so `t >= ß…` can differ from 1.x); symbols outside ASCII by code point. | spec section 7 | Text comparisons (`name < c`) and `compareText` differ from a browser's `Intl.Collator` outside Swedish and English text. |

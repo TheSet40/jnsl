@@ -17,8 +17,15 @@ final class Term
     public function __construct(
         public array $patterns,
         public bool $negated,
-        /** Written with a leading "~" (or in a query that begins with "~~"): marked and ranked, but never removes a row. */
-        public bool $markOnly = false,
+        /** Written with a name ("cty:oslo", "cty < 5") that is not one of the columns, so searched as text. */
+        public bool $unknownColumn = false,
     ) {
     }
+
+    /** Written with a leading "~" (or in a query that begins with "~~"): marked and ranked, but never removes a row. */
+    public bool $markOnly = false;
+
+    /** Where the term is in the query, in bytes. */
+    public int $start = 0;
+    public int $end = 0;
 }

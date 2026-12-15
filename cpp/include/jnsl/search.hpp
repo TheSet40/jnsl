@@ -20,6 +20,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "jnsl/search.h"
@@ -37,11 +38,21 @@ struct Column {
   double weight = 1.0;
 };
 
-/// How a query ranks.
+/// When a search also finds values that are written almost as the query ("skelelf" for Skelleftea).
+enum class Typos {
+  /// When no row of a list matches (Query::rank, Query::forRows). A search of one row finds no typos.
+  fallback,
+  /// In every search; such matches rank below the others.
+  always,
+  off
+};
+
+/// How a query searches and ranks.
 struct Options {
   /// Multiplies the similarity of a match that is not direct: found only through an optional accent, optional
   /// spacing or another alternative of what was written. 1 ranks such matches as direct ones.
   double looseWeight = JNSL_SEARCH_LOOSE_WEIGHT;
+  Typos typos = Typos::fallback;
 };
 
 /// A row's value: no value is a missing one, which only a comparison matches; an empty text is a value.
@@ -61,6 +72,41 @@ struct Ranked {
   std::size_t row;
   std::size_t column;
   double similarity;
+};
+
+/// What a term does with the rows: they need it, must not have it, or are only marked and ranked by it.
+enum class TermKind { filter, exclude, mark };
+
+/// A term of a query, as the search understood it.
+struct TermDescription {
+  /// Which `|` part it is in, counted without the parts that ask for nothing.
+  std::size_t part;
+  /// Where the term is in the query: from the byte at `start` up to the one at `end`.
+  std::size_t start;
+  std::size_t end;
+  TermKind kind;
+  /// The indexes of every column it searches.
+  std::vector<std::size_t> columns;
+  /// Those of them the term names (`prio:8`); empty when it names none.
+  std::vector<std::size_t> namedColumns;
+  /// It is written with a name before ":" or a comparison that no column has (or several begin with), so it is
+  /// searched as text.
+  bool unknownColumn;
+  /// How many typos a match may have with this query; 0 for none.
+  std::size_t typos;
+};
+
+/// How a value matches: as written, whatever the case; by an optional accent or spacing; or with typos.
+enum class Match { direct, loose, typo };
+
+/// A column of a row that a term matches.
+struct Hit {
+  /// The term's index in what Query::describe gives.
+  std::size_t term;
+  std::size_t column;
+  Match match;
+  /// How many typos: 0 unless `match` is Match::typo.
+  std::size_t typos;
 };
 
 /// A marked piece of a text: from the byte at `start` up to the one at `end`; `wildcard` when a wildcard covered it.
@@ -136,8 +182,20 @@ inline std::vector<::jnsl_search_column> toColumns(const std::vector<Column> &co
   return converted;
 }
 
+inline ::jnsl_search_typos toTypos(Typos typos) noexcept {
+  switch (typos) {
+    case Typos::always:
+      return JNSL_SEARCH_TYPOS_ALWAYS;
+    case Typos::off:
+      return JNSL_SEARCH_TYPOS_OFF;
+    case Typos::fallback:
+      break;
+  }
+  return JNSL_SEARCH_TYPOS_FALLBACK;
+}
+
 inline ::jnsl_search_options toOptions(const Options &options) noexcept {
-  return {options.looseWeight};
+  return {options.looseWeight, toTypos(options.typos)};
 }
 
 inline ::jnsl_search_type toType(SearchType type) noexcept {
@@ -231,6 +289,86 @@ class Query {
     return Query(::jnsl_search_compile_literal_with_options(query.data(), query.size(), converted.data(), converted.size(), detail::toType(type), &given));
   }
 
+  Query(Query &&) noexcept = default;
+  Query &operator=(Query &&) noexcept = default;
+  Query(const Query &) = delete;
+  Query &operator=(const Query &) = delete;
+
+  /// Whether the query finds typos: compiled with Typos::always, or from withTypos().
+  bool findsTypos() const noexcept {
+    return ::jnsl_search_finds_typos(handle.get());
+  }
+
+  /// The query as it also finds typos; nothing when that would find nothing more: typos are off, the query finds
+  /// them already, or no term of it can have one. For a caller that goes through a list itself: search with this
+  /// when no row matched. It may outlive this query.
+  std::optional<Query> withTypos() const {
+    const ::jnsl_search_query *tolerant = ::jnsl_search_with_typos(handle.get());
+    if (tolerant == nullptr) {
+      return std::nullopt;
+    }
+    return Query(std::shared_ptr<const ::jnsl_search_query>(handle, tolerant));
+  }
+
+  /// The query to search these rows with: the same as this one, or withTypos() when typos are the fallback and no
+  /// row matches. Matches, scores, marks and explanations of the rows with it agree; findsTypos() says which one it
+  /// is. `rows`: see rank().
+  template <typename Rows>
+  Query forRows(const Rows &rows) const {
+    std::optional<Query> tolerant = withTypos();
+    if (tolerant.has_value()) {
+      bool matched = false;
+      for (const auto &values : rows) {
+        if (matches(values)) {
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) {
+        return std::move(*tolerant);
+      }
+    }
+    return Query(std::shared_ptr<const ::jnsl_search_query>(handle));
+  }
+
+  /// The query's terms as the search understood them, in order: the columns each searches, what it does with the
+  /// rows, whether it names a column there is not. One that asks for nothing (yet), as `prio:`, is left out.
+  std::vector<TermDescription> describe() const {
+    const std::vector<::jnsl_search_term> terms = detail::allOf<::jnsl_search_term>([&](::jnsl_search_term *found, std::size_t capacity) {
+      return ::jnsl_search_describe(handle.get(), found, capacity);
+    });
+    std::vector<TermDescription> described;
+    described.reserve(terms.size());
+    for (const ::jnsl_search_term &term : terms) {
+      const TermKind kind = term.kind == JNSL_SEARCH_MARK ? TermKind::mark : term.kind == JNSL_SEARCH_EXCLUDE ? TermKind::exclude : TermKind::filter;
+      const std::size_t index = described.size();
+      described.push_back({term.part, term.text.start, term.text.end, kind, columnsOf(index, false), columnsOf(index, true), term.unknown_column, term.typos});
+    }
+    return described;
+  }
+
+  /// Every column of the row that a term matches, by term and then by column; also for a row that does not match,
+  /// and for the terms of a `|` part that does not. An excluded term has no hits. To explain the rows of a list that
+  /// typos may have been needed for, use the query of forRows(). `values`: see matches().
+  template <typename Values>
+  std::vector<Hit> explain(const Values &values) const {
+    const detail::RowValues converted(values);
+    const std::vector<::jnsl_search_hit> found = detail::allOf<::jnsl_search_hit>([&](::jnsl_search_hit *hits, std::size_t capacity) {
+      return ::jnsl_search_explain(handle.get(), converted.data(), converted.size(), hits, capacity);
+    });
+    std::vector<Hit> hits;
+    hits.reserve(found.size());
+    for (const ::jnsl_search_hit &hit : found) {
+      const Match match = hit.match == JNSL_SEARCH_TYPO ? Match::typo : hit.match == JNSL_SEARCH_LOOSE ? Match::loose : Match::direct;
+      hits.push_back({hit.term, hit.column, match, hit.typos});
+    }
+    return hits;
+  }
+
+  std::vector<Hit> explain(std::initializer_list<Value> values) const {
+    return explain<std::initializer_list<Value>>(values);
+  }
+
   /// Whether a row matches: some `|` part whose terms all match. Values are tested one by one, so a term never
   /// spans two values. A row is read with its columns: one with fewer values than there are columns has missing
   /// values for the rest. `values` is anything to iterate over whose items are text (std::string,
@@ -265,7 +403,8 @@ class Query {
 
   /// The rows that match, best first: by similarity, highest first, rows of equal similarity in their given order.
   /// Each comes with its index and its score, as score() gives it; a blank query ranks nothing. `rows` is anything to
-  /// iterate over whose items are rows, as score() takes them.
+  /// iterate over whose items are rows, as score() takes them. When no row matches and typos are the fallback, the
+  /// rows are searched again with typos (forRows() gives the query used), so `rows` must allow that.
   template <typename Rows>
   std::vector<Ranked> rank(const Rows &rows) const {
     std::vector<Ranked> ranked;
@@ -275,6 +414,10 @@ class Query {
         ranked.push_back(Ranked{index, scored->column, scored->similarity});
       }
       index++;
+    }
+    if (ranked.empty()) {
+      const std::optional<Query> tolerant = withTypos();
+      return tolerant.has_value() ? tolerant->rank(rows) : ranked;
     }
     std::stable_sort(ranked.begin(), ranked.end(), [](const Ranked &a, const Ranked &b) { return a.similarity > b.similarity; });
     return ranked;
@@ -290,10 +433,18 @@ class Query {
   }
 
  private:
-  explicit Query(::jnsl_search_query *owned) : handle(owned) {
+  explicit Query(::jnsl_search_query *owned) : handle(owned, detail::QueryDeleter()) {
     if (handle == nullptr) {
       throw std::bad_alloc();
     }
+  }
+
+  explicit Query(std::shared_ptr<const ::jnsl_search_query> shared) noexcept : handle(std::move(shared)) {}
+
+  std::vector<std::size_t> columnsOf(std::size_t term, bool named) const {
+    return detail::allOf<std::size_t>([&](std::size_t *found, std::size_t capacity) {
+      return ::jnsl_search_term_columns(handle.get(), term, named, found, capacity);
+    });
   }
 
   static ::jnsl_search_query *compile(std::string_view query, const std::vector<Column> &columns, const Options &options) {
@@ -302,7 +453,8 @@ class Query {
     return ::jnsl_search_compile_with_options(query.data(), query.size(), converted.data(), converted.size(), &given);
   }
 
-  std::unique_ptr<::jnsl_search_query, detail::QueryDeleter> handle;
+  // Shared with the query that withTypos() gives, which is a part of it in the core.
+  std::shared_ptr<const ::jnsl_search_query> handle;
 };
 
 /// Marks the `|` parts of two or more characters as plain text, as a search without the syntax finds them.

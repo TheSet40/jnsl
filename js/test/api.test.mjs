@@ -135,3 +135,98 @@ test("a direct match ranks before a looser one, by the loose weight", () => {
   assert.deepEqual(ranked({ looseWeight: 0.5 })[2], ["Göteborg", 0.5]);
   assert.deepEqual(ranked({}), ranked(), "no option is the default");
 });
+
+test("a list without a match is searched with typos, unless they are off", () => {
+  const items = [{ name: "Skellefteå" }, { name: "Lund" }, { name: "Sundsvall" }];
+  const columns = [{ key: "name" }];
+  const value = (item, key) => item[key];
+  const names = (found) => found.map((item) => item.name);
+  assert.deepEqual(names(searchItems(items, "skelelf", columns, value)), ["Skellefteå"]);
+  assert.deepEqual(names(searchItems(items, "skelelf", columns, value, { typos: "off" })), []);
+  assert.deepEqual(names(searchItems(items, "lund", columns, value)), ["Lund"]);
+  assert.deepEqual(names(searchItems(items, "lund", columns, value, { typos: "always" })), ["Lund", "Sundsvall"]);
+  assert.deepEqual(names(rankItems(items, "skelelf", columns).map(({ item }) => item)), ["Skellefteå"]);
+  assert.equal(createMatcher("skelelf", columns)(["Skellefteå"]), false, "a matcher sees one row: typos only when always");
+  assert.equal(createMatcher("skelelf", columns, { typos: "always" })(["Skellefteå"]), true);
+  assert.throws(() => search.compile("a", columns, { typos: "sometimes" }), RangeError);
+});
+
+test("searchList tells what it found with, for marks and explanations that agree", () => {
+  const items = [{ name: "Skellefteå", note: "x" }, { name: "Lund", note: "skelefteå" }];
+  const columns = [{ key: "name" }, { key: "note" }];
+  const found = search.searchList(items, "skelelf", columns);
+  assert.equal(found.onlyTypos, true);
+  assert.deepEqual(found.results.map(({ item, matchedColumn }) => [item.name, matchedColumn]), [["Skellefteå", "name"], ["Lund", "note"]]);
+  assert.deepEqual(findMarks("Skellefteå", search.highlight(found.query, "name")), [{ start: 0, end: 7, wildcard: false }]);
+  assert.deepEqual(search.explain(found.query, ["Skellefteå", "x"]), [{ term: 0, column: 0, match: "typo", typos: 1 }]);
+  assert.equal(search.searchList(items, "lund", columns).onlyTypos, false);
+  assert.equal(search.searchList(items, "zzzzzz", columns).onlyTypos, false, "nothing at all");
+});
+
+test("withTypos and forRows, for a caller's own loop", () => {
+  const columns = [{ key: "name" }];
+  const query = search.compile("skelelf", columns);
+  assert.equal(query.findsTypos, false);
+  const tolerant = search.withTypos(query);
+  assert.equal(tolerant.findsTypos, true);
+  assert.equal(search.matches(tolerant, ["Skellefteå"]), true);
+  assert.equal(search.withTypos(tolerant), null, "it finds them already");
+  assert.equal(search.withTypos(search.compile("skelelf", columns, { typos: "off" })), null);
+  assert.equal(search.withTypos(search.compile("dhl & 12345", columns)), null, "nothing in it can have a typo");
+  assert.equal(search.forRows(query, [["Skellefteå"]]).findsTypos, true);
+  assert.equal(search.forRows(query, [["Skellefteå"], ["skelelf"]]), query);
+});
+
+test("describe places a term in the string", () => {
+  const query = "🚚 & cty:oslo";
+  const [, term] = search.describe(search.compile(query, [{ key: "city" }]));
+  assert.equal(query.slice(term.start, term.end), "cty:oslo");
+  assert.equal(term.unknownColumn, true);
+});
+
+/** The typos between two texts of letters and spaces, by definition: the fewest edits, no letter twice, a space only added. */
+function typosBetween(written, value) {
+  const rows = [Array.from({ length: value.length + 1 }, (_, index) => index)];
+  for (let i = 1; i <= written.length; i++) {
+    rows.push([i]);
+    for (let j = 1; j <= value.length; j++) {
+      const replaced = written[i - 1] === value[j - 1] ? 0 : value[j - 1] === " " ? 2 : 1;
+      rows[i][j] = Math.min(rows[i - 1][j] + 1, rows[i][j - 1] + 1, rows[i - 1][j - 1] + replaced);
+      if (i > 1 && j > 1 && written[i - 1] === value[j - 2] && written[i - 2] === value[j - 1]) {
+        rows[i][j] = Math.min(rows[i][j], rows[i - 2][j - 2] + 1);
+      }
+    }
+  }
+  return rows[written.length][value.length];
+}
+
+test("the typo match is the part with the fewest typos, then the first, then the longest", () => {
+  let state = 7;
+  const draw = (letters, length) => Array.from({ length }, () => {
+    state = (Math.imul(state, 1103515245) + 12345) & 0x7fffffff;
+    return letters[(state >> 16) % letters.length];
+  }).join("");
+  let found = 0;
+  for (let round = 0; round < 1500; round++) {
+    const query = draw("abc", 4 + (round % 6));
+    const value = draw("aabbc ", 3 + (round % 11));
+    let best = null;
+    for (let start = 0; start <= value.length; start++) {
+      for (let end = value.length; end >= start; end--) {
+        const typos = typosBetween(query, value.slice(start, end));
+        if (typos <= (query.length >= 8 ? 2 : 1) && (best === null || typos < best.typos)) {
+          best = { typos, start, end };
+        }
+      }
+    }
+    const compiled = search.compile(query, [{ key: "v" }], { typos: "always" });
+    const [hit] = search.explain(compiled, [value]);
+    assert.equal(hit?.typos, best?.typos, `${query} in "${value}"`);
+    if (best !== null && best.typos > 0) {
+      found++;
+      assert.deepEqual(findMarks(value, search.highlight(compiled, "v")), [{ start: best.start, end: best.end, wildcard: false }], `${query} in "${value}"`);
+    }
+    compiled.free?.();
+  }
+  assert.ok(found > 100, `${found} with typos`);
+});

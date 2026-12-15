@@ -100,6 +100,7 @@ function bitsOf(number) {
 }
 
 const KINDS = { plain: "p", written: "m", wildcard: "w" };
+const TYPOS = ["fallback", "always", "off"];
 const SEARCH_TYPES = ["contains", "equals", "notEquals", "startsWith", "endsWith"];
 
 function segmentsLine(marks) {
@@ -154,7 +155,7 @@ async function record(group, check) {
   const search = await loadReference();
   const columns = group.columns ?? [];
   const rows = (group.rows ?? []).map((row) => row.map(jsValue));
-  const options = group.looseWeight === undefined ? undefined : { looseWeight: group.looseWeight };
+  const options = { looseWeight: group.looseWeight, typos: group.typos };
   const compile = () => check.type ? search.compileLiteral(jsValue(check.query), check.type, columns, options) : search.compile(jsValue(check.query), columns, options);
   if (check.matches === "?") {
     const query = compile();
@@ -167,9 +168,21 @@ async function record(group, check) {
       return scored ? [[index, scored.column, scored.similarity]] : [];
     });
   }
+  if (check.ranked === "?") {
+    const query = compile();
+    check.ranked = { typos: search.forRows(query, rows).findsTypos, scores: search.rank(query, rows).map(({ row, column, similarity }) => [row, column, similarity]) };
+  }
+  if (check.terms === "?") {
+    check.terms = search.describe(compile()).map((term) =>
+      [term.part, jsValue(check.query).slice(term.start, term.end), term.kind, term.columns, term.namedColumns, term.unknownColumn, term.typos]);
+  }
+  if (check.hits === "?") {
+    const query = search.forRows(compile(), rows);
+    check.hits = rows.flatMap((row, index) => search.explain(query, row).map((hit) => [index, hit.term, hit.column, hit.match, hit.typos]));
+  }
   if (check.marks === "?") {
     const text = jsValue(check.text);
-    const highlight = "literal" in check ? search.literalHighlight(jsValue(check.literal)) : search.matchHighlight(jsValue(check.query), columns, check.column ?? null);
+    const highlight = "literal" in check ? search.literalHighlight(jsValue(check.literal)) : search.matchHighlight(jsValue(check.query), columns, check.column ?? null, options);
     check.marks = highlight === null ? "none" : segmentsOf(check.text, search.findMarks(text, highlight));
   }
   if (check.parts === "?") {
@@ -233,7 +246,23 @@ function compileCheck(check, groupEncoding) {
     const scores = check.scores.map(([row, column, similarity]) => `${row}:${column}:${bitsOf(similarity)}`);
     return [line, (literal ? "LX " : "X ") + (scores.length === 0 ? "=" : scores.join(","))];
   }
-  throw new Error("A check needs matches, scores, text (marks), split or compare");
+  const list = (items) => items.length === 0 ? "=" : items.join(",");
+  const query = literal ? `${encoding} ${check.type} ${token(check.query)}` : `${encoding} ${token(check.query)}`;
+  const prefix = literal ? "L" : "";
+  if ("ranked" in check) {
+    const scores = check.ranked.scores.map(([row, column, similarity]) => `${row}:${column}:${bitsOf(similarity)}`);
+    return [`${prefix}K ${query}`, `${prefix}K ${check.ranked.typos ? 1 : 0} ${list(scores)}`];
+  }
+  if ("terms" in check) {
+    const columns = (indexes) => indexes.length === 0 ? "-" : indexes.join(".");
+    const terms = check.terms.map(([part, text, kind, searched, named, unknown, typos]) =>
+      [part, token(text).slice(1), kind, columns(searched), columns(named), unknown ? 1 : 0, typos].join(":"));
+    return [`${prefix}D ${query}`, `${prefix}D ${list(terms)}`];
+  }
+  if ("hits" in check) {
+    return [`${prefix}E ${query}`, `${prefix}E ${list(check.hits.map((hit) => hit.join(":")))}`];
+  }
+  throw new Error("A check needs matches, scores, ranked, terms, hits, text (marks), split or compare");
 }
 
 const cases = [];
@@ -255,6 +284,12 @@ for (const file of readdirSync(casesDir).filter((name) => name.endsWith(".json")
     if (group.looseWeight !== undefined) {
       cases.push(`W ${bitsOf(group.looseWeight)}`);
     }
+    if (group.typos !== undefined) {
+      if (!TYPOS.includes(group.typos)) {
+        throw new Error(`${file} › ${group.name}: unknown typos: ${group.typos}`);
+      }
+      cases.push(`T ${group.typos}`);
+    }
     for (const column of group.columns ?? []) {
       cases.push(`C ${token(column.key)} ${token(column.name ?? null)} ${column.namedOnly ? 1 : 0} ${bitsOf(column.weight ?? 1)}`);
     }
@@ -264,7 +299,7 @@ for (const file of readdirSync(casesDir).filter((name) => name.endsWith(".json")
     for (const check of group.checks) {
       const label = `${file} › ${group.name} › ${check.name ?? JSON.stringify(check.query ?? check.literal ?? check.split ?? check.compare)}`;
       try {
-        const open = ["matches", "scores", "marks", "parts", "order"].some((key) => check[key] === "?");
+        const open = ["matches", "scores", "ranked", "terms", "hits", "marks", "parts", "order"].some((key) => check[key] === "?");
         if (mode === "--record" && open) {
           await record(group, check);
           changed = true;
@@ -295,6 +330,9 @@ function formatCases(groups) {
     const lines = [`    "name": ${one(group.name)}`];
     if (group.looseWeight !== undefined) {
       lines.push(`    "looseWeight": ${one(group.looseWeight)}`);
+    }
+    if (group.typos !== undefined) {
+      lines.push(`    "typos": ${one(group.typos)}`);
     }
     if (group.columns) {
       lines.push(`    "columns": [${group.columns.map(one).join(", ")}]`);

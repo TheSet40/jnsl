@@ -139,6 +139,19 @@ static jnsl_search_type search_type_of(const char *name) {
   return JNSL_SEARCH_CONTAINS;
 }
 
+static jnsl_search_typos typos_of(const char *name) {
+  if (strcmp(name, "always") == 0) {
+    return JNSL_SEARCH_TYPOS_ALWAYS;
+  }
+  if (strcmp(name, "off") == 0) {
+    return JNSL_SEARCH_TYPOS_OFF;
+  }
+  if (strcmp(name, "fallback") != 0) {
+    fail("Unknown typos", name);
+  }
+  return JNSL_SEARCH_TYPOS_FALLBACK;
+}
+
 /* --- The group: its columns and rows. */
 
 typedef struct row {
@@ -154,7 +167,7 @@ static row *rows = NULL;
 static size_t row_count = 0;
 static size_t row_capacity = 0;
 
-/* How the group's queries rank: the defaults, or what a "W" line says. */
+/* How the group's queries search and rank: the defaults, or what "W" and "T" lines say. */
 static jnsl_search_options options = JNSL_SEARCH_DEFAULT_OPTIONS;
 
 static void add_column(char **fields) {
@@ -223,6 +236,84 @@ static void answer_scores(const jnsl_search_query *query) {
   }
 }
 
+/* The group's rows one after another, each with as many values as the longest (*value_count): missing ones at the end. */
+static const jnsl_search_value *all_values(size_t *value_count) {
+  size_t most = 0;
+  for (size_t index = 0; index < row_count; index++) {
+    most = rows[index].value_count > most ? rows[index].value_count : most;
+  }
+  jnsl_search_value *values = keep(row_count * most * sizeof(jnsl_search_value));
+  for (size_t index = 0; index < row_count * most; index++) {
+    const row *from = &rows[index / most];
+    const jnsl_search_value missing = { NULL, 0 };
+    values[index] = index % most < from->value_count ? from->values[index % most] : missing;
+  }
+  *value_count = most;
+  return values;
+}
+
+static void answer_ranked(const jnsl_search_query *query) {
+  size_t value_count = 0;
+  const jnsl_search_value *values = all_values(&value_count);
+  printf("%d ", jnsl_search_finds_typos(jnsl_search_for_rows(query, values, row_count, value_count)) ? 1 : 0);
+  jnsl_search_ranked *ranked = keep(row_count * sizeof(jnsl_search_ranked));
+  const size_t count = jnsl_search_rank(query, values, row_count, value_count, ranked);
+  for (size_t index = 0; index < count; index++) {
+    printf("%s%zu:%zu:", index > 0 ? "," : "", ranked[index].row, ranked[index].column);
+    print_bits(ranked[index].similarity);
+  }
+  if (count == 0) {
+    printf("=");
+  }
+}
+
+static void print_columns(const jnsl_search_query *query, size_t term, bool named) {
+  size_t *found = keep(column_count * sizeof(size_t));
+  const size_t count = jnsl_search_term_columns(query, term, named, found, column_count);
+  for (size_t index = 0; index < count; index++) {
+    printf("%s%zu", index > 0 ? "." : "", found[index]);
+  }
+  printf("%s:", count == 0 ? "-" : "");
+}
+
+static void answer_terms(const jnsl_search_query *query, string text) {
+  static const char *const KINDS[] = { "filter", "exclude", "mark" };
+  const size_t count = jnsl_search_describe(query, NULL, 0);
+  jnsl_search_term *terms = keep(count * sizeof(jnsl_search_term));
+  jnsl_search_describe(query, terms, count);
+  for (size_t index = 0; index < count; index++) {
+    printf("%s%zu:", index > 0 ? "," : "", terms[index].part);
+    print_hex(text.bytes + terms[index].text.start, terms[index].text.end - terms[index].text.start);
+    printf(":%s:", KINDS[terms[index].kind]);
+    print_columns(query, index, false);
+    print_columns(query, index, true);
+    printf("%d:%zu", terms[index].unknown_column ? 1 : 0, terms[index].typos);
+  }
+  if (count == 0) {
+    printf("=");
+  }
+}
+
+static void answer_hits(const jnsl_search_query *query) {
+  static const char *const MATCHES[] = { "direct", "loose", "typo" };
+  size_t value_count = 0;
+  const jnsl_search_value *values = all_values(&value_count);
+  const jnsl_search_query *used = jnsl_search_for_rows(query, values, row_count, value_count);
+  bool any = false;
+  for (size_t index = 0; index < row_count; index++) {
+    const size_t count = jnsl_search_explain(used, rows[index].values, rows[index].value_count, NULL, 0);
+    jnsl_search_hit *hits = keep(count * sizeof(jnsl_search_hit));
+    jnsl_search_explain(used, rows[index].values, rows[index].value_count, hits, count);
+    for (size_t hit = 0; hit < count; hit++) {
+      printf("%s%zu:%zu:%zu:%s:%zu", any ? "," : "", index, hits[hit].term, hits[hit].column, MATCHES[hits[hit].match], hits[hit].typos);
+      any = true;
+    }
+  }
+  if (!any) {
+    printf("=");
+  }
+}
+
 static void print_segment(bool *any, char kind, const char *bytes, size_t start, size_t end) {
   printf("%s%c:", *any ? "," : "", kind);
   print_hex(bytes + start, end - start);
@@ -270,9 +361,10 @@ static void answer_parts(string query) {
 
 static void answer(char **fields, size_t field_count) {
   const char *kind = fields[0];
-  const bool literal = strcmp(kind, "LM") == 0 || strcmp(kind, "LX") == 0;
-  const bool matching = strcmp(kind, "M") == 0 || strcmp(kind, "LM") == 0;
-  const bool scoring = strcmp(kind, "X") == 0 || strcmp(kind, "LX") == 0;
+  /* One of the checks of a query over the rows, with an "L" before it when the query is plain text. */
+  const bool literal = kind[0] == 'L';
+  const char *check = literal ? kind + 1 : kind;
+  const bool of_rows = strlen(check) == 1 && strchr("MXKDE", check[0]) != NULL;
   const size_t needed = strcmp(kind, "H") == 0 ? 5 : literal || strcmp(kind, "I") == 0 || strcmp(kind, "O") == 0 ? 4 : 3;
   if (field_count < needed) {
     fail("Too few fields in a line", kind);
@@ -283,21 +375,27 @@ static void answer(char **fields, size_t field_count) {
     return;
   }
   printf("%s ", kind);
-  if (matching || scoring) {
+  if (of_rows) {
     const string text = string_of(fields[literal ? 3 : 2]);
     jnsl_search_query *query = compiled(literal
       ? jnsl_search_compile_literal_with_options(text.bytes, text.length, columns, column_count, search_type_of(fields[2]), &options)
       : jnsl_search_compile_with_options(text.bytes, text.length, columns, column_count, &options));
-    if (matching) {
+    if (check[0] == 'M') {
       answer_matches(query);
-    } else {
+    } else if (check[0] == 'X') {
       answer_scores(query);
+    } else if (check[0] == 'K') {
+      answer_ranked(query);
+    } else if (check[0] == 'D') {
+      answer_terms(query, text);
+    } else {
+      answer_hits(query);
     }
     jnsl_search_query_free(query);
   } else if (strcmp(kind, "H") == 0) {
     const string text = string_of(fields[2]);
     const string column_key = string_of(fields[3]);
-    jnsl_search_query *query = compiled(jnsl_search_compile(text.bytes, text.length, columns, column_count));
+    jnsl_search_query *query = compiled(jnsl_search_compile_with_options(text.bytes, text.length, columns, column_count, &options));
     struct jnsl_search_highlight *highlight = jnsl_search_highlight(query, column_key.bytes, column_key.length);
     jnsl_search_query_free(query);
     answer_segments(highlight, string_of(fields[4]));
@@ -387,6 +485,9 @@ int main(int argc, char **argv) {
       column_count = 0;
       row_count = 0;
       options.loose_weight = JNSL_SEARCH_LOOSE_WEIGHT;
+      options.typos = JNSL_SEARCH_TYPOS_FALLBACK;
+    } else if (strcmp(fields[0], "T") == 0 && field_count >= 2) {
+      options.typos = typos_of(fields[1]);
     } else if (strcmp(fields[0], "W") == 0 && field_count >= 2 && strlen(fields[1]) == 16) {
       options.loose_weight = double_of(fields[1]);
     } else if (strcmp(fields[0], "C") == 0 && field_count >= 5) {

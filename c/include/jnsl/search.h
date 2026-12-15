@@ -78,8 +78,18 @@ typedef struct jnsl_search_mark {
   bool wildcard;
 } jnsl_search_mark;
 
+/* When a search also finds values that are written almost as the query ("skelelf" for Skelleftea). */
+typedef enum jnsl_search_typos {
+  /* When no row of a list matches (jnsl_search_rank, jnsl_search_for_rows). A search of one row finds no typos. */
+  JNSL_SEARCH_TYPOS_FALLBACK,
+  /* In every search; such matches rank below the others. */
+  JNSL_SEARCH_TYPOS_ALWAYS,
+  /* Never. */
+  JNSL_SEARCH_TYPOS_OFF
+} jnsl_search_typos;
+
 /*
- * How a query ranks. Begin with the defaults and change what you want:
+ * How a query searches and ranks. Begin with the defaults and change what you want:
  *
  *   jnsl_search_options options = JNSL_SEARCH_DEFAULT_OPTIONS;
  *   options.loose_weight = 1.0;
@@ -92,13 +102,14 @@ typedef struct jnsl_search_options {
    * spacing or another alternative of what was written. 1 ranks such matches as direct ones.
    */
   double loose_weight;
+  jnsl_search_typos typos;
 } jnsl_search_options;
 
 /* The loose weight of a query that is compiled without options. */
 #define JNSL_SEARCH_LOOSE_WEIGHT 0.9
 
 /* The options of a query that is compiled without them, as an initializer. */
-#define JNSL_SEARCH_DEFAULT_OPTIONS { JNSL_SEARCH_LOOSE_WEIGHT }
+#define JNSL_SEARCH_DEFAULT_OPTIONS { JNSL_SEARCH_LOOSE_WEIGHT, JNSL_SEARCH_TYPOS_FALLBACK }
 
 /* A compiled query. It keeps nothing of the query text or the columns it was compiled from. */
 typedef struct jnsl_search_query jnsl_search_query;
@@ -123,12 +134,31 @@ jnsl_search_query *jnsl_search_compile(const char *query, size_t length, const j
  */
 jnsl_search_query *jnsl_search_compile_literal(const char *query, size_t length, const jnsl_search_column *columns, size_t column_count, jnsl_search_type type);
 
-/* The same two with options; NULL `options` are the defaults. */
+/*
+ * The same two with options; NULL `options` are the defaults. NULL also for `typos` that is not one of
+ * jnsl_search_typos's.
+ */
 jnsl_search_query *jnsl_search_compile_with_options(const char *query, size_t length, const jnsl_search_column *columns, size_t column_count, const jnsl_search_options *options);
 jnsl_search_query *jnsl_search_compile_literal_with_options(const char *query, size_t length, const jnsl_search_column *columns, size_t column_count, jnsl_search_type type, const jnsl_search_options *options);
 
 /* Frees a compiled query; NULL is allowed. */
 void jnsl_search_query_free(jnsl_search_query *query);
+
+/*
+ * The query as it also finds typos; NULL when that would find nothing more: typos are off, the query finds them
+ * already, or no term of it can have one. For a caller that goes through a list itself: search with this when no
+ * row matched. It is a part of `query`: do not free it, nor use it after `query` is freed.
+ */
+const jnsl_search_query *jnsl_search_with_typos(const jnsl_search_query *query);
+
+/*
+ * The query to search these rows with (given as to jnsl_search_rank): `query` itself, or jnsl_search_with_typos'
+ * when typos are the fallback and no row matches. Matches, scores, marks and explanations of the rows with it agree.
+ */
+const jnsl_search_query *jnsl_search_for_rows(const jnsl_search_query *query, const jnsl_search_value *values, size_t row_count, size_t value_count);
+
+/* Whether the query finds typos: compiled with JNSL_SEARCH_TYPOS_ALWAYS, or from jnsl_search_with_typos. */
+bool jnsl_search_finds_typos(const jnsl_search_query *query);
 
 /*
  * Whether a row matches: some | part whose terms all match. Values are tested one by one, so a term never spans
@@ -159,9 +189,75 @@ typedef struct jnsl_search_ranked {
  * The rows that match, best first: by similarity, highest first, rows of equal similarity in their given order.
  * `values` holds `row_count` rows of `value_count` values each, one row after another (a row with fewer values has
  * missing ones, NULL texts, for the rest). `ranked` has room for `row_count`; returns how many rows matched, the
- * first entries of `ranked`. `values` may be NULL when `row_count` or `value_count` is 0.
+ * first entries of `ranked`. `values` may be NULL when `row_count` or `value_count` is 0. When no row matches and
+ * typos are the fallback, the rows are searched again with typos (jnsl_search_for_rows gives the query used).
  */
 size_t jnsl_search_rank(const jnsl_search_query *query, const jnsl_search_value *values, size_t row_count, size_t value_count, jnsl_search_ranked *ranked);
+
+/* What a term does with the rows. */
+typedef enum jnsl_search_term_kind {
+  /* Rows need it. */
+  JNSL_SEARCH_FILTER,
+  /* Rows must not have it. */
+  JNSL_SEARCH_EXCLUDE,
+  /* Rows are only marked and ranked by it. */
+  JNSL_SEARCH_MARK
+} jnsl_search_term_kind;
+
+/* A term of a query, as the search understood it. */
+typedef struct jnsl_search_term {
+  /* Which | part it is in, counted without the parts that ask for nothing. */
+  size_t part;
+  /* Where the term is in the query text. */
+  jnsl_search_range text;
+  jnsl_search_term_kind kind;
+  /*
+   * It is written with a name before ":" or a comparison that no column has (or several begin with), so it is
+   * searched as text.
+   */
+  bool unknown_column;
+  /* How many typos a match may have with this query; 0 for none. */
+  size_t typos;
+} jnsl_search_term;
+
+/*
+ * The query's terms, in order, without those that ask for nothing (yet), as "prio:": the first `capacity` of them
+ * are written to `terms`. Returns how many there are, as jnsl_search_marks does.
+ */
+size_t jnsl_search_describe(const jnsl_search_query *query, jnsl_search_term *terms, size_t capacity);
+
+/*
+ * The indexes of the columns that the term at this index of jnsl_search_describe's searches; with `named`, only
+ * those it names ("prio:8"): the first `capacity` of them are written to `columns`. Returns how many there are.
+ */
+size_t jnsl_search_term_columns(const jnsl_search_query *query, size_t term, bool named, size_t *columns, size_t capacity);
+
+/* How a value matches. */
+typedef enum jnsl_search_match {
+  /* As written, whatever the case. */
+  JNSL_SEARCH_DIRECT,
+  /* By an optional accent or spacing. */
+  JNSL_SEARCH_LOOSE,
+  JNSL_SEARCH_TYPO
+} jnsl_search_match;
+
+/* A column of a row that a term matches. */
+typedef struct jnsl_search_hit {
+  /* The term's index in jnsl_search_describe's. */
+  size_t term;
+  size_t column;
+  jnsl_search_match match;
+  /* How many typos: 0 unless `match` is JNSL_SEARCH_TYPO. */
+  size_t typos;
+} jnsl_search_hit;
+
+/*
+ * Every column of the row that a term matches, by term and then by column; also for a row that does not match, and
+ * for the terms of a | part that does not. An excluded term has no hits. To explain the rows of a list that typos
+ * may have been needed for, use the query of jnsl_search_for_rows. The first `capacity` hits are written to
+ * `hits`. Returns how many there are.
+ */
+size_t jnsl_search_explain(const jnsl_search_query *query, const jnsl_search_value *values, size_t value_count, jnsl_search_hit *hits, size_t capacity);
 
 /*
  * What the query marks in a text, or in the text of the first column with exactly this key (`column_key` NULL:

@@ -298,6 +298,35 @@ void testLiteralTypes() {
   CHECK(scored.has_value() && scored->column == 0 && scored->similarity == 1.0);
 }
 
+void testTypos() {
+  const std::vector<search::Column> one = {{"name"}};
+  const std::vector<std::vector<std::string>> rows = {{"Lund"}, {"Skellefte\xc3\xa5"}};
+  std::optional<search::Query> tolerant;
+  {
+    const search::Query query("skelelf", one);
+    CHECK(!query.findsTypos() && !query.matches(rows[1]));
+    const std::vector<search::Ranked> ranked = query.rank(rows);
+    CHECK(ranked.size() == 1 && ranked[0].row == 1);
+    CHECK(query.forRows(rows).findsTypos());
+    CHECK(!query.forRows(std::vector<std::vector<std::string>>{{"skelelf"}}).findsTypos());
+    tolerant = query.withTypos();
+  }
+  // It outlives the query it came from.
+  CHECK(tolerant.has_value() && tolerant->findsTypos() && !tolerant->withTypos().has_value() && tolerant->matches(rows[1]));
+  const std::vector<search::Hit> hits = tolerant->explain(rows[1]);
+  CHECK(hits.size() == 1 && hits[0].column == 0 && hits[0].match == search::Match::typo && hits[0].typos == 1);
+  const std::vector<search::Mark> marks = tolerant->highlight("name").marks(rows[1][0]);
+  CHECK(marks.size() == 1 && marks[0].start == 0 && marks[0].end == 7);
+  search::Options options;
+  options.typos = search::Typos::off;
+  CHECK(search::Query("skelelf", one, options).rank(rows).empty());
+  options.typos = search::Typos::always;
+  CHECK(search::Query("skelelf", one, options).matches(rows[1]));
+  const std::vector<search::TermDescription> terms = search::Query("x & cty:oslo & name:y", one).describe();
+  CHECK(terms.size() == 3 && terms[1].unknownColumn && terms[1].start == 4 && terms[1].end == 12 && terms[1].namedColumns.empty());
+  CHECK(terms[2].namedColumns == std::vector<std::size_t>{0} && terms[2].kind == search::TermKind::filter);
+}
+
 }  // namespace
 
 int main() {
@@ -309,6 +338,7 @@ int main() {
   testHighlights();
   testPartsAndOrder();
   testLiteralTypes();
+  testTypos();
   if (failures > 0) {
     std::cerr << failures << " of " << checks << " checks failed.\n";
     return 1;

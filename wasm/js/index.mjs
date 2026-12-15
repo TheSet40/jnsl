@@ -17,6 +17,9 @@
  *   ranks 0, so sorting by similarity puts the rows it found first.
  * - `\^ \$ \* \% \& \! \~` are the characters themselves.
  *
+ * A list where nothing matches is searched again for what is written almost as the query ("skelelf" finds Skellefteå);
+ * `options.typos` makes that always or never so.
+ *
  * spec/search.md has the details.
  *
  * A compiled query and a highlight hold memory of the WebAssembly module. It is freed when they are garbage
@@ -63,10 +66,42 @@
  */
 
 /**
- * @typedef {object} Options How a query ranks.
+ * @typedef {object} Options How a query searches and ranks.
+ * @property {Typos} [typos] When typos are found: `fallback` (when not given), `always` or `off`.
  * @property {number} [looseWeight] Multiplies the similarity of a match that is not direct: found only through an
  * optional accent, optional spacing or another alternative of what was written. 0.9 when not given; 1 ranks such
  * matches as direct ones.
+ */
+
+/** @typedef {"fallback" | "always" | "off"} Typos When a search also finds values that are written almost as the query. */
+
+/**
+ * @typedef {object} TermDescription A term of a query, as the search understood it.
+ * @property {number} part Which "|" part it is in, counted without the parts that ask for nothing.
+ * @property {number} start Where the term is in the query string.
+ * @property {number} end
+ * @property {"filter" | "exclude" | "mark"} kind Whether rows need it, must not have it, or are only marked and ranked by it.
+ * @property {number[]} columns The indexes of every column it searches.
+ * @property {number[]} namedColumns Those of them the term names ("prio:8"); empty when it names none.
+ * @property {boolean} unknownColumn It is written with a name before ":" or a comparison that no column has (or several
+ * begin with), so it is searched as text.
+ * @property {number} typos How many typos a match may have with this query; 0 for none.
+ */
+
+/**
+ * @typedef {object} Hit A column of a row that a term matches.
+ * @property {number} term The term's index in describe()'s list.
+ * @property {number} column The column's index.
+ * @property {"direct" | "loose" | "typo"} match As written, whatever the case; by an optional accent or spacing; or with typos.
+ * @property {number} typos How many typos: 0 unless `match` is "typo".
+ */
+
+/**
+ * @template T
+ * @typedef {object} ListSearch
+ * @property {ScoredSearchResult<T>[]} results As searchItemsWithScoring gives them: in the items' order.
+ * @property {Query} query The query that found them: give it to highlight() and explain(), so they agree with the results.
+ * @property {boolean} onlyTypos Nothing matched as written: the results are written almost as the query. False when there are none.
  */
 
 /** @typedef {Mark} SearchMark */
@@ -210,7 +245,11 @@ function writeText(text) {
  * @param {Options} [options]
  */
 function writeQueryAndColumns(query, columns, options) {
-  let capacity = textCapacity(query) + 4 + 8;
+  const typos = options?.typos ?? Typos.fallback;
+  if (!Object.prototype.hasOwnProperty.call(Typos, typos)) {
+    throw new RangeError(`Not a way to find typos: ${String(typos)}`);
+  }
+  let capacity = textCapacity(query) + 4 + 8 + 4;
   for (const column of columns) {
     capacity += textCapacity(column.key) + textCapacity(column.name) + 4 + 8;
   }
@@ -224,6 +263,7 @@ function writeQueryAndColumns(query, columns, options) {
     writeFloat64(column.weight ?? 1);
   }
   writeFloat64(options?.looseWeight ?? LOOSE_WEIGHT);
+  writeUint32(TYPOS_NUMBERS.indexOf(typos));
 }
 
 /**
@@ -407,12 +447,18 @@ class Handle {
 class Query extends Handle {
   /**
    * @param {number} pointer
-   * @param {readonly Column[]} columns
+   * @param {string} text What it was compiled from.
+   * @param {string[]} columnKeys
+   * @param {boolean} findsTypos
    */
-  constructor(pointer, columns) {
+  constructor(pointer, text, columnKeys, findsTypos) {
     super(pointer, wasm.query_free);
+    /** @readonly @type {string} */
+    this.text = text;
     /** @readonly @type {string[]} */
-    this.columnKeys = columns.map(({ key }) => key);
+    this.columnKeys = columnKeys;
+    /** Whether the query finds typos now: compiled with `always`, or made by withTypos. @readonly @type {boolean} */
+    this.findsTypos = findsTypos;
     /** Nothing but whitespace and "|". @readonly @type {boolean} */
     this.blank = wasm.query_is_blank(pointer) !== 0;
     /**
@@ -456,6 +502,29 @@ export const SearchType = Object.freeze({
   regex: "regex",
 });
 
+/** When a search also finds values that are written almost as the query. */
+export const Typos = Object.freeze({
+  /** When no row of a list matches. A search of one row (matches, score) finds no typos. */
+  fallback: "fallback",
+  /** In every search; such matches rank below the others. */
+  always: "always",
+  /** Never. */
+  off: "off",
+});
+
+/** In the order of the module's numbers for them. */
+const TYPOS_NUMBERS = [Typos.fallback, Typos.always, Typos.off];
+
+/**
+ * @param {number} pointer
+ * @param {string} query
+ * @param {readonly Column[]} columns
+ * @param {Options} [options]
+ */
+function compiledQuery(pointer, query, columns, options) {
+  return new Query(pointer, query, columns.map(({ key }) => key), options?.typos === Typos.always);
+}
+
 /** The types plain text can be searched by, in the order of the module's numbers for them. */
 const LITERAL_SEARCH_TYPES = [SearchType.contains, SearchType.equals, SearchType.notEquals, SearchType.startsWith, SearchType.endsWith];
 
@@ -468,7 +537,7 @@ const LITERAL_SEARCH_TYPES = [SearchType.contains, SearchType.equals, SearchType
  */
 export function compile(query, columns, options) {
   writeQueryAndColumns(query, columns, options);
-  return new Query(wasm.query_compile(inputPointer, inputLength), columns);
+  return compiledQuery(wasm.query_compile(inputPointer, inputLength), query, columns, options);
 }
 
 /**
@@ -485,7 +554,83 @@ export function compileLiteral(query, searchType, columns, options) {
     throw new RangeError(`Not a search type for plain text: ${String(searchType)}`);
   }
   writeQueryAndColumns(query, columns, options);
-  return new Query(wasm.query_compile_literal(inputPointer, inputLength, LITERAL_SEARCH_TYPES.indexOf(searchType)), columns);
+  return compiledQuery(wasm.query_compile_literal(inputPointer, inputLength, LITERAL_SEARCH_TYPES.indexOf(searchType)), query, columns, options);
+}
+
+/**
+ * The query as it also finds typos; null when that would find nothing more: typos are off, the query finds them
+ * already, or no term of it can have one. For a caller that searches a list itself: search with this when no row matched.
+ * @param {Query} query
+ * @returns {Query | null}
+ */
+export function withTypos(query) {
+  const pointer = wasm.query_with_typos(query.pointer);
+  return pointer === 0 ? null : new Query(pointer, query.text, query.columnKeys, true);
+}
+
+/**
+ * The query to search these rows with: itself, or withTypos' when typos are the fallback and no row matches. Matches,
+ * scores, marks and explanations of the rows with it agree; its `findsTypos` says which one it is.
+ * @param {Query} query
+ * @param {readonly (readonly (string | null | undefined)[])[]} rows
+ * @returns {Query}
+ */
+export function forRows(query, rows) {
+  const tolerant = withTypos(query);
+  if (tolerant !== null && rows.some((values) => matches(query, values))) {
+    tolerant.free();
+    return query;
+  }
+  return tolerant ?? query;
+}
+
+const TERM_KINDS = /** @type {const} */ (["filter", "exclude", "mark"]);
+const MATCH_KINDS = /** @type {const} */ (["direct", "loose", "typo"]);
+
+/**
+ * The query's terms, in order; one that asks for nothing (yet), as "prio:", is left out.
+ * @param {Query} query
+ * @returns {TermDescription[]}
+ */
+export function describe(query) {
+  const numbers = takeNumbers(wasm.query_describe(query.pointer));
+  const position = stringPositions(query.text, encoder.encode(query.text).length);
+  const described = [];
+  let at = 0;
+  const list = () => {
+    const count = numbers[at];
+    at += 1 + count;
+    return numbers.slice(at - count, at);
+  };
+  while (at < numbers.length) {
+    const [part, start, end, kind, unknownColumn, typos] = numbers.slice(at, at + 6);
+    at += 6;
+    const columns = list();
+    const namedColumns = list();
+    described.push({ part, start: position(start), end: position(end), kind: TERM_KINDS[kind], columns, namedColumns, unknownColumn: unknownColumn !== 0, typos });
+  }
+  return described;
+}
+
+/**
+ * Every column of the row that a term matches, by term and then by column; also for a row that does not match, and
+ * for the terms of a "|" part that does not. An excluded term has no hits. To explain the rows of a list that typos
+ * may have been needed for, give the query of forRows.
+ * @param {Query} query
+ * @param {readonly (string | null | undefined)[]} values
+ * @returns {Hit[]}
+ */
+export function explain(query, values) {
+  const pointer = query.pointer;
+  if (!writeRow(query, values)) {
+    writeEmptyRow();
+  }
+  const numbers = takeNumbers(wasm.query_explain(pointer, inputPointer, inputLength));
+  const hits = [];
+  for (let index = 0; index < numbers.length; index += 4) {
+    hits.push({ term: numbers[index], column: numbers[index + 1], match: MATCH_KINDS[numbers[index + 2]], typos: numbers[index + 3] });
+  }
+  return hits;
 }
 
 /**
@@ -543,7 +688,8 @@ export function score(query, values) {
 
 /**
  * The rows that match, best first: by similarity, highest first, rows of equal similarity in their given order. Each
- * comes with its index and its score, as score() gives it; a blank query ranks nothing.
+ * comes with its index and its score, as score() gives it; a blank query ranks nothing. When no row matches and typos
+ * are the fallback, the rows are searched again with typos (forRows gives the query that was used).
  * @param {Query} query
  * @param {readonly (readonly (string | null | undefined)[])[]} rows
  * @returns {Ranked[]}
@@ -555,6 +701,14 @@ export function rank(query, rows) {
     const scored = score(query, rows[row]);
     if (scored !== null) {
       ranked.push({ row, column: scored.column, similarity: scored.similarity });
+    }
+  }
+  const tolerant = ranked.length === 0 ? withTypos(query) : null;
+  if (tolerant !== null) {
+    try {
+      return rank(tolerant, rows);
+    } finally {
+      tolerant.free();
     }
   }
   ranked.sort((a, b) => b.similarity - a.similarity || a.row - b.row);
@@ -662,42 +816,51 @@ function toTexts(values) {
  * The query as a predicate over a row's values. Values are tested one by one, so a term never spans two values;
  * null and undefined match no text. An empty query matches everything. `columns` describes the values in order
  * and is only needed for column terms. The query is compiled here: create the matcher once per search, not per row.
+ * It sees one row at a time, so it finds typos only with `options.typos` "always".
  * @param {string} query
  * @param {readonly SearchColumn[]} [columns]
+ * @param {Options} [options]
  * @returns {ValuesMatcher}
  */
-export function createMatcher(query, columns = []) {
+export function createMatcher(query, columns = [], options) {
   // The compiled query is freed when the matcher is garbage collected.
-  const compiled = compile(query, columns);
+  const compiled = compile(query, columns, options);
   return (values) => matches(compiled, toTexts(values));
 }
 
 /**
  * The items matching the query, in their given order; every item for a blank query. `value` reads an item's value
- * for a column key.
+ * for a column key. When no item matches, those that match with typos (`options.typos`).
  * @template T
  * @param {T[]} items
  * @param {string} query
  * @param {readonly SearchColumn[]} columns
  * @param {(item: T, key: string) => unknown} value
+ * @param {Options} [options]
  * @returns {T[]}
  */
-export function searchItems(items, query, columns, value) {
-  const compiled = compile(query, columns);
+export function searchItems(items, query, columns, value, options) {
+  const compiled = compile(query, columns, options);
+  let tolerant = null;
   try {
     if (compiled.blank) {
       return items;
     }
-    return items.filter((item) => matches(compiled, columns.map(({ key }) => toText(value(item, key)))));
+    const matching = (/** @type {Query} */ used) => items.filter((item) => matches(used, columns.map(({ key }) => toText(value(item, key)))));
+    const found = matching(compiled);
+    tolerant = found.length === 0 ? withTypos(compiled) : null;
+    return tolerant === null ? found : matching(tolerant);
   } finally {
     compiled.free();
+    tolerant?.free();
   }
 }
 
 /**
  * Every item matching the query, with the similarity of the first matching column (the best "|" part's; the
  * weakest "&" term's). Results keep the order of `items`; sort by `similarity` to rank them. A blank query
- * matches nothing; one without any terms (e.g. "^") everything.
+ * matches nothing; one without any terms (e.g. "^") everything. When no item matches, those that match with typos
+ * (`options.typos`); searchList also tells that.
  * @template {Record<string, unknown>} T
  * @param {readonly T[]} items
  * @param {string} query
@@ -706,19 +869,52 @@ export function searchItems(items, query, columns, value) {
  * @returns {ScoredSearchResult<T>[]}
  */
 export function searchItemsWithScoring(items, query, columns, options) {
+  const { results, query: used } = searchList(items, query, columns, options);
+  used.free();
+  return results;
+}
+
+/**
+ * As searchItemsWithScoring, with the query that found the items and whether they were only found with typos.
+ * @template {Record<string, unknown>} T
+ * @param {readonly T[]} items
+ * @param {string} query
+ * @param {readonly SearchColumnConfig<T>[]} columns
+ * @param {Options} [options]
+ * @returns {ListSearch<T>}
+ */
+export function searchList(items, query, columns, options) {
   const compiled = compile(query, columns, options);
-  try {
-    const results = [];
-    for (const item of items) {
-      const scored = score(compiled, columns.map(({ key }) => toText(item[key])));
-      if (scored !== null) {
-        results.push({ item, matchedColumn: columns[scored.column].key, similarity: scored.similarity });
-      }
-    }
-    return results;
-  } finally {
-    compiled.free();
+  const results = scoredItems(items, compiled, columns);
+  const tolerant = results.length === 0 ? withTypos(compiled) : null;
+  if (tolerant === null) {
+    return { results, query: compiled, onlyTypos: false };
   }
+  const almost = scoredItems(items, tolerant, columns);
+  if (almost.length === 0) {
+    tolerant.free();
+    return { results, query: compiled, onlyTypos: false };
+  }
+  compiled.free();
+  return { results: almost, query: tolerant, onlyTypos: true };
+}
+
+/**
+ * @template {Record<string, unknown>} T
+ * @param {readonly T[]} items
+ * @param {Query} compiled
+ * @param {readonly SearchColumnConfig<T>[]} columns
+ * @returns {ScoredSearchResult<T>[]}
+ */
+function scoredItems(items, compiled, columns) {
+  const results = [];
+  for (const item of items) {
+    const scored = score(compiled, columns.map(({ key }) => toText(item[key])));
+    if (scored !== null) {
+      results.push({ item, matchedColumn: columns[scored.column].key, similarity: scored.similarity });
+    }
+  }
+  return results;
 }
 
 /**
@@ -736,14 +932,16 @@ export function rankItems(items, query, columns, options) {
 }
 
 /**
- * Marks what the query matched in a text, or in the text of one of `columns`; null when nothing is to be marked.
+ * Marks what the query matched in a text, or in the text of one of `columns`; null when nothing is to be marked. It
+ * sees no list, so it marks typos only with `options.typos` "always"; for a list's results, see searchList.
  * @param {string} query
  * @param {readonly SearchColumn[]} [columns]
  * @param {string | null} [columnKey]
+ * @param {Options} [options]
  * @returns {SearchHighlight | null}
  */
-export function matchHighlight(query, columns = [], columnKey) {
-  const compiled = compile(query, columns);
+export function matchHighlight(query, columns = [], columnKey, options) {
+  const compiled = compile(query, columns, options);
   try {
     return highlight(compiled, columnKey);
   } finally {

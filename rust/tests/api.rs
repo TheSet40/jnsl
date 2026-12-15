@@ -3,7 +3,10 @@
 use std::cmp::Ordering;
 use std::time::{Duration, Instant};
 
-use jnsl::search::{compare_text, split_query, Column, Highlight, Mark, Options, Query, Ranked, Score, SearchType};
+use jnsl::search::{
+    compare_text, split_query, Column, Highlight, Hit, Mark, Match, Options, Query, Ranked, Score, SearchType,
+    TermKind, Typos,
+};
 
 fn columns() -> Vec<Column> {
     vec![Column::new("name").name("Namn"), Column::new("prio").name("Prioritet"), Column::new("t").name("Tid")]
@@ -145,14 +148,14 @@ fn a_direct_match_ranks_before_a_looser_one() {
     let spaced = Query::compile("gote borg", &columns);
     assert_eq!(similarity(&spaced, "Goteborg"), (0.9 + (8.0 / 8.0) * 0.1) * 0.9, "or through optional spacing");
 
-    assert_eq!(Options::default(), Options { loose_weight: 0.9 });
+    assert_eq!(Options::default(), Options { loose_weight: 0.9, typos: Typos::Fallback });
     let by_default = Query::compile_with("goteborg", &columns, &Options::default());
     assert_eq!(similarity(&by_default, "Göteborg"), similarity(&query, "Göteborg"));
 
-    let same = Query::compile_with("goteborg", &columns, &Options { loose_weight: 1.0 });
+    let same = Query::compile_with("goteborg", &columns, &Options { loose_weight: 1.0, ..Options::default() });
     assert_eq!(similarity(&same, "Göteborg"), 1.0, "with 1 a looser match ranks as a direct one");
     assert_eq!(similarity(&same, "Goteborg"), 1.0);
-    let half = Query::compile_with("goteborg", &columns, &Options { loose_weight: 0.5 });
+    let half = Query::compile_with("goteborg", &columns, &Options { loose_weight: 0.5, ..Options::default() });
     assert_eq!(similarity(&half, "Göteborg"), 0.5);
     assert_eq!(similarity(&half, "Goteborg"), 1.0, "a direct match is not weighed");
     assert!(half.matches(&[Some("Göteborg")]), "the weight ranks rows, it does not find them");
@@ -160,8 +163,12 @@ fn a_direct_match_ranks_before_a_looser_one() {
     let plain = Query::compile_literal("goteborg", SearchType::Equals, &columns);
     assert_eq!(similarity(&plain, "GOTEBORG"), 1.0);
     assert_eq!(similarity(&plain, "Göteborg"), 0.9);
-    let plain_half =
-        Query::compile_literal_with("goteborg", SearchType::Equals, &columns, &Options { loose_weight: 0.5 });
+    let plain_half = Query::compile_literal_with(
+        "goteborg",
+        SearchType::Equals,
+        &columns,
+        &Options { loose_weight: 0.5, ..Options::default() },
+    );
     assert_eq!(similarity(&plain_half, "Göteborg"), 0.5);
 
     let weighed = [Column::new("name").weight(0.5)];
@@ -343,6 +350,36 @@ fn the_parts_of_a_query() {
     let parts: Vec<&str> = split_query(query).into_iter().map(|part| &query[part]).collect();
     assert_eq!(parts, ["a", "b", "Å"]);
     assert!(split_query("").is_empty());
+}
+
+#[test]
+fn typos() {
+    let columns = [Column::new("name")];
+    let rows = [[Some("Lund")], [Some("Skellefteå")]];
+    let query = Query::compile("skelelf", &columns);
+    assert!(!query.finds_typos() && !query.matches(&rows[1]), "one row is matched as written");
+    assert_eq!(query.rank(&rows).iter().map(|ranked| ranked.row).collect::<Vec<_>>(), [1]);
+    let used = query.for_rows(&rows);
+    assert!(used.finds_typos() && used.with_typos().is_none());
+    assert!(!query.for_rows(&[[Some("skelelf")]]).finds_typos());
+    assert_eq!(used.explain(&rows[1]), [Hit { term: 0, column: 0, kind: Match::Typo(1) }]);
+    assert_eq!(
+        used.highlight(Some("name")).unwrap().marks("i Skellefteå"),
+        [Mark { start: 2, end: 9, wildcard: false }]
+    );
+    let with = |typos| Query::compile_with("skelelf", &columns, &Options { typos, ..Options::default() });
+    assert!(with(Typos::Off).rank(&rows).is_empty());
+    assert!(with(Typos::Always).matches(&rows[1]));
+}
+
+#[test]
+fn what_a_query_searches() {
+    let query = "å & cty:oslo | !name:x";
+    let terms = Query::compile(query, &[Column::new("name"), Column::new("city")]).describe();
+    assert_eq!(&query[terms[1].range.clone()], "cty:oslo");
+    assert!(terms[1].unknown_column && terms[1].named_columns.is_empty());
+    assert_eq!((terms[2].part, terms[2].kind, &terms[2].named_columns[..]), (1, TermKind::Exclude, &[0][..]));
+    assert_eq!(terms[2].columns, [0, 1]);
 }
 
 #[test]

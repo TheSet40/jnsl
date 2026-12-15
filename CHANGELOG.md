@@ -1,6 +1,32 @@
 # Changelog
 
-Versions follow [Semantic Versioning](https://semver.org/).
+Versions follow [Semantic Versioning](https://semver.org/). A release that only makes the search faster is a patch;
+3.1.0, 3.4.0, 3.5.0 and 3.6.0 were numbered as features by mistake, and keep their published numbers.
+
+## 4.0.0 (2026-12-15)
+
+Finds what is misspelled, and tells what a query searched and what matched. What is found as written, its ranking and its
+marks are unchanged.
+
+### Added
+
+- **Typos.** `skelelf` finds Skellefteå: one letter missing, added, wrong or swapped with the next from 4 letters, two from
+  8 (`spec/search.md`, section 12). Terms with digits, anchors, wildcards, exclusions and comparisons stay exact. The new
+  option `typos` says when: `fallback`, when no row of a list matches; `always`; `off`. Such matches rank below the others
+  and are marked.
+- **`withTypos` and `forRows`**: the query to use for a list with typos as the fallback, for a loop of one's own and for
+  marks that agree with the rows. JavaScript and WebAssembly also have `searchList`, which tells whether only typos matched.
+- **`describe`**: what each term of a query does and which columns it searches, and whether it names a column there is not.
+- **`explain`**: every column of a row that each term matches, and whether directly, loosely or with typos.
+
+### Changed
+
+- **A list where nothing matches may now give rows**: `fallback` is the default, so `rank` in every language and
+  `searchItems`, `searchItemsWithScoring` and `rankItems` in JavaScript and WebAssembly search again with typos. Compile with
+  `typos` `off` for the answers of 3.6. `matches` and `score` answer as before.
+- **Go**: the module path is `github.com/TheSet40/jnsl/go/v4`.
+- **Options have a new field**: a Rust `Options { loose_weight: … }` needs `..Options::default()`; in C, set it by beginning
+  with `JNSL_SEARCH_DEFAULT_OPTIONS` (a C program must be recompiled).
 
 ## 3.6.0 (2026-12-14)
 

@@ -11,7 +11,7 @@
 
 use std::{ptr, slice};
 
-use jnsl::search::{compare_text, split_query, Column, Highlight, Options, Query, SearchType};
+use jnsl::search::{compare_text, split_query, Column, Highlight, Match, Options, Query, SearchType, TermKind, Typos};
 
 const MISSING: u32 = u32::MAX;
 
@@ -57,7 +57,8 @@ impl<'a> Reader<'a> {
         (0..self.u32()).map(|_| self.text()).collect()
     }
 
-    /// A query, a count and then that many columns (key, header, whether it is named only, weight), the loose weight.
+    /// A query, a count and then that many columns (key, header, whether it is named only, weight), the loose weight
+    /// and when to find typos (0 as a fallback, 1 always, 2 never).
     fn query_and_columns(&mut self) -> (&'a [u8], Vec<Column>, Options) {
         let query = self.text().unwrap_or_default();
         let columns = (0..self.u32())
@@ -69,7 +70,14 @@ impl<'a> Reader<'a> {
                 Column { key, name, named_only, weight }
             })
             .collect();
-        (query, columns, Options { loose_weight: self.f64() })
+        let loose_weight = self.f64();
+        let typos = match self.u32() {
+            0 => Typos::Fallback,
+            1 => Typos::Always,
+            2 => Typos::Off,
+            _ => panic!("not a way to find typos"),
+        };
+        (query, columns, Options { loose_weight, typos })
     }
 }
 
@@ -137,6 +145,64 @@ pub unsafe extern "C" fn query_compile_literal(input: *const u8, length: usize, 
 pub unsafe extern "C" fn query_is_blank(query: *const Query) -> u32 {
     // SAFETY: the address is that of a live box from `handle`, which nothing mutates.
     u32::from(unsafe { &*query }.is_blank())
+}
+
+/// The query as it also finds typos (`Query::with_typos`), a query of its own; null when there is none.
+///
+/// # Safety
+/// `query` is a compiled query that has not been freed.
+#[no_mangle]
+pub unsafe extern "C" fn query_with_typos(query: *const Query) -> *mut Query {
+    // SAFETY: the address is that of a live box from `handle`, which nothing mutates.
+    unsafe { &*query }.with_typos().map_or(ptr::null_mut(), handle)
+}
+
+/// The query's terms as a list: for each term its part, its start and its end (in bytes), its kind (0 filter,
+/// 1 exclude, 2 mark), 1 for an unknown column, how many typos it may have, the count of the columns it searches and
+/// each of them, the count of those it names and each of them.
+///
+/// # Safety
+/// `query` is a compiled query that has not been freed.
+#[no_mangle]
+pub unsafe extern "C" fn query_describe(query: *const Query) -> *mut u8 {
+    // SAFETY: the address is that of a live box from `handle`, which nothing mutates.
+    let query = unsafe { &*query };
+    let mut numbers = Vec::new();
+    for term in query.describe() {
+        let kind = match term.kind {
+            TermKind::Filter => 0,
+            TermKind::Exclude => 1,
+            TermKind::Mark => 2,
+        };
+        numbers.extend([term.part, term.range.start, term.range.end, kind, term.unknown_column.into(), term.typos]);
+        for columns in [term.columns, term.named_columns] {
+            numbers.push(columns.len());
+            numbers.extend(columns);
+        }
+    }
+    returned(&numbers)
+}
+
+/// What in a row the query's terms match, as a list: for each hit its term, its column, how it matches (0 direct,
+/// 1 loose, 2 with typos) and how many typos.
+///
+/// # Safety
+/// `query` is a compiled query that has not been freed; `row` and `length` are those of an input with a row's values.
+#[no_mangle]
+pub unsafe extern "C" fn query_explain(query: *const Query, row: *const u8, length: usize) -> *mut u8 {
+    // SAFETY: the address is that of a live box from `handle`, which nothing mutates.
+    let query = unsafe { &*query };
+    // SAFETY: the caller's guarantee is that of `Reader::new`; the values are dropped before this function returns.
+    let values = unsafe { Reader::new(row, length) }.texts();
+    let hits = query.explain(&values).into_iter().flat_map(|hit| {
+        let (kind, typos) = match hit.kind {
+            Match::Direct => (0, 0),
+            Match::Loose => (1, 0),
+            Match::Typo(typos) => (2, typos),
+        };
+        [hit.term, hit.column, kind, typos]
+    });
+    returned(&hits.collect::<Vec<_>>())
 }
 
 /// What a value must contain for the query to look at it (`Query::required_at`), for each of the `columns` and

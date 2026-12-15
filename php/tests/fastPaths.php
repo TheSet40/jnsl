@@ -1,7 +1,7 @@
 <?php
 
-// PHP's PCRE fast path against its own reference matcher: the same query with no pattern searched by an expression
-// must give the same matches and scores (to the last bit) on random queries and values: accents, combining marks,
+// PHP's fast paths against its own reference matcher: the same query with no pattern searched by an expression, and
+// typos looked for in the whole decoded value and not around the pieces of the text (Core::typosAt), must give the same matches and scores (to the last bit) on random queries and values: accents, combining marks,
 // bytes that are not UTF-8, whitespace, wildcards, exclusions and long values.
 // Usage: php php/tests/fastPaths.php [iterations] [seed]
 
@@ -10,6 +10,7 @@ declare(strict_types=1);
 use Jnsl\Search\Column;
 use Jnsl\Search\Query;
 use Jnsl\Search\Score;
+use Jnsl\Search\Typos;
 
 spl_autoload_register(function (string $class): void {
     require __DIR__ . "/../src/" . str_replace("\\", "/", substr($class, strlen("Jnsl\\"))) . ".php";
@@ -71,13 +72,35 @@ function query(bool $wildcards): string
     return $text;
 }
 
-/** The query as the reference matcher searches it: no pattern within the bounds of an expression. */
+/** Text of the value's letters, some missing, added, replaced or swapped. */
+function misspelled(string $value): string
+{
+    $letters = preg_split("//u", $value, -1, PREG_SPLIT_NO_EMPTY) ?: ["x"];
+    $letters = array_slice($letters, (int) floor(random() * count($letters)), 4 + (int) floor(random() * 10));
+    for ($count = 1 + (int) floor(random() * 3); $count > 0 && count($letters) > 1; $count--) {
+        $at = (int) floor(random() * (count($letters) - 1));
+        $kind = random();
+        if ($kind < 0.25) {
+            array_splice($letters, $at, 1);
+        } elseif ($kind < 0.5) {
+            array_splice($letters, $at, 0, [pick(["a", "o", "ö", "l", " "])]);
+        } elseif ($kind < 0.75) {
+            $letters[$at] = pick(["a", "o", "ö", "l", "E"]);
+        } else {
+            [$letters[$at], $letters[$at + 1]] = [$letters[$at + 1], $letters[$at]];
+        }
+    }
+    return implode("", $letters);
+}
+
+/** The query as the reference matcher searches it: no pattern within the bounds of an expression, or with pieces. */
 function withoutFast(Query $query): Query
 {
     foreach ($query->parts as $part) {
         foreach ($part as $term) {
             foreach ($term->patterns as $pattern) {
                 $pattern->fastLongest = -1;
+                $pattern->typoPieces = null;
             }
         }
     }
@@ -97,11 +120,11 @@ $fastChecks = 0;
 /**
  * @param array<int, array<int, string|null>> $rows
  */
-function compare(string $text, array $rows, float $looseWeight): void
+function compare(string $text, array $rows, float $looseWeight, string $typos = Typos::FALLBACK): void
 {
     global $columns, $differences, $checks;
-    $fast = Query::compile($text, $columns, $looseWeight);
-    $reference = withoutFast(Query::compile($text, $columns, $looseWeight));
+    $fast = Query::compile($text, $columns, $looseWeight, $typos);
+    $reference = withoutFast(Query::compile($text, $columns, $looseWeight, $typos));
     foreach ($rows as $row) {
         $checks += 2;
         if ($fast->matchesValues($row) !== $reference->matchesValues($row)) {
@@ -132,7 +155,9 @@ foreach ($boundaries as [$text, $marked]) {
 for ($iteration = 0; $iteration < $iterations && $differences < 10; $iteration++) {
     $text = query($iteration % 2 === 1);
     $looseWeight = random() < 0.5 ? Query::LOOSE_WEIGHT : 1.0;
-    compare($text, [[value(), value(), value()], [value(), value(), value()], [value(), value(), value()]], $looseWeight);
+    $rows = [[value(), value(), value()], [value(), value(), value()], [value(), value(), value()]];
+    compare($text, $rows, $looseWeight);
+    compare(misspelled($rows[0][0] ?? "göteborg"), $rows, $looseWeight, Typos::ALWAYS);
 }
-echo $differences === 0 ? "The PCRE fast path gives the reference's answers: $checks checks.\n" : "$differences differences.\n";
+echo $differences === 0 ? "The fast paths give the reference's answers: $checks checks.\n" : "$differences differences.\n";
 exit($differences === 0 ? 0 : 1);

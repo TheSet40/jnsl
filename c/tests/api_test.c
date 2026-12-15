@@ -525,8 +525,8 @@ static double similarity_of(string query, string text, const jnsl_search_options
 
 static void test_direct_matches(void) {
   const jnsl_search_options defaults = JNSL_SEARCH_DEFAULT_OPTIONS;
-  const jnsl_search_options as_direct = { 1.0 };
-  const jnsl_search_options half = { 0.5 };
+  const jnsl_search_options as_direct = { 1.0, JNSL_SEARCH_TYPOS_FALLBACK };
+  const jnsl_search_options half = { 0.5, JNSL_SEARCH_TYPOS_FALLBACK };
   CHECK(defaults.loose_weight == 0.9 && JNSL_SEARCH_LOOSE_WEIGHT == 0.9);
 
   /* A match of exactly what was written, whatever its case, ranks in full; one found through an accent or spacing less. */
@@ -648,6 +648,55 @@ static void test_literal_types(void) {
   CHECK(jnsl_search_compile_literal("dhl", 3, NULL, 0, (jnsl_search_type)-1) == NULL);
 }
 
+static void test_typos(void) {
+  static const jnsl_search_column columns[] = { { "name", 4, NULL, 0, false, 1.0 }, { "city", 4, NULL, 0, false, 1.0 } };
+  static const jnsl_search_value values[] = { { "Lund", 4 }, { NULL, 0 }, { "i Skellefte\xc3\xa5", 13 }, { "x", 1 } };
+  jnsl_search_query *query = jnsl_search_compile("skelelf", 7, columns, 2);
+  const jnsl_search_query *tolerant = jnsl_search_with_typos(query);
+  CHECK(tolerant != NULL && jnsl_search_with_typos(tolerant) == NULL);
+  CHECK(!jnsl_search_finds_typos(query) && jnsl_search_finds_typos(tolerant));
+  CHECK(!jnsl_search_matches(query, values + 2, 2) && jnsl_search_matches(tolerant, values + 2, 2));
+  CHECK(jnsl_search_for_rows(query, values, 2, 2) == tolerant);
+  jnsl_search_ranked ranked[2];
+  CHECK(jnsl_search_rank(query, values, 2, 2, ranked) == 1 && ranked[0].row == 1 && ranked[0].column == 0);
+  jnsl_search_hit hits[2] = { { 77, 77, JNSL_SEARCH_DIRECT, 77 }, { 77, 77, JNSL_SEARCH_DIRECT, 77 } };
+  CHECK(jnsl_search_explain(tolerant, values + 2, 2, NULL, 0) == 1);
+  CHECK(jnsl_search_explain(tolerant, values + 2, 2, hits, 2) == 1 && hits[0].term == 0 && hits[0].column == 0 && hits[0].match == JNSL_SEARCH_TYPO && hits[0].typos == 1 && hits[1].term == 77);
+  struct jnsl_search_highlight *highlight = jnsl_search_highlight(tolerant, "name", 4);
+  jnsl_search_query_free(query);
+  jnsl_search_mark mark = { 77, 77, true };
+  CHECK(jnsl_search_marks(highlight, values[2].text, values[2].length, NULL, 0) == 1);
+  CHECK(jnsl_search_marks(highlight, values[2].text, values[2].length, &mark, 1) == 1 && mark.start == 2 && mark.end == 9 && !mark.wildcard);
+  jnsl_search_highlight_free(highlight);
+
+  jnsl_search_options options = JNSL_SEARCH_DEFAULT_OPTIONS;
+  options.typos = JNSL_SEARCH_TYPOS_OFF;
+  query = jnsl_search_compile_with_options("skelelf", 7, columns, 2, &options);
+  CHECK(jnsl_search_with_typos(query) == NULL && jnsl_search_rank(query, values, 2, 2, ranked) == 0);
+  jnsl_search_query_free(query);
+  options.typos = JNSL_SEARCH_TYPOS_ALWAYS;
+  query = jnsl_search_compile_with_options("skelelf", 7, columns, 2, &options);
+  CHECK(jnsl_search_with_typos(query) == NULL && jnsl_search_matches(query, values + 2, 2));
+  jnsl_search_query_free(query);
+  options.typos = (jnsl_search_typos)3;
+  CHECK(jnsl_search_compile_with_options("skelelf", 7, columns, 2, &options) == NULL);
+}
+
+static void test_describe(void) {
+  static const jnsl_search_column columns[] = { { "name", 4, NULL, 0, false, 1.0 }, { "city", 4, NULL, 0, false, 1.0 } };
+  jnsl_search_query *query = jnsl_search_compile("city:x & cty:oslo|!y", 20, columns, 2);
+  jnsl_search_term terms[3];
+  CHECK(jnsl_search_describe(query, NULL, 0) == 3 && jnsl_search_describe(query, terms, 3) == 3);
+  CHECK(terms[1].part == 0 && terms[1].text.start == 9 && terms[1].text.end == 17 && terms[1].unknown_column && terms[1].kind == JNSL_SEARCH_FILTER);
+  CHECK(terms[2].part == 1 && terms[2].kind == JNSL_SEARCH_EXCLUDE && !terms[2].unknown_column);
+  size_t searched[2] = { 77, 77 };
+  CHECK(jnsl_search_term_columns(query, 0, false, searched, 2) == 2 && searched[0] == 0 && searched[1] == 1);
+  CHECK(jnsl_search_term_columns(query, 0, true, searched, 2) == 1 && searched[0] == 1);
+  CHECK(jnsl_search_term_columns(query, 2, true, searched, 2) == 0);
+  CHECK(jnsl_search_term_columns(query, 3, false, searched, 2) == 0);
+  jnsl_search_query_free(query);
+}
+
 static void test_parts_and_order(void) {
   const string query = TEXT(" dhl | ups ||x");
   jnsl_search_range parts[4] = { { 77, 77 }, { 77, 77 }, { 77, 77 }, { 77, 77 } };
@@ -678,6 +727,8 @@ int main(void) {
   test_empty_queries_and_columns();
   test_long_queries();
   test_literal_types();
+  test_typos();
+  test_describe();
   test_parts_and_order();
   for (size_t index = 0; index < kept_count; index++) {
     free(kept[index]);

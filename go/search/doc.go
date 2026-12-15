@@ -32,6 +32,10 @@
 // through an optional accent or spacing ("goteborg" in Göteborg) ranks at 0.9 of that: the loose weight, which
 // CompileWith and CompileLiteralWith take in their Options.
 //
+// A list where no row matches is searched again for what is written almost as the query ("skelelf" finds Skellefteå):
+// Rank does that itself, ForRows gives the query for a loop of your own. Options.Typos makes it always or never so.
+// Describe tells what a query searches, Explain which columns of a row it matched.
+//
 // Strings are byte strings, read as UTF-8: every byte that is not part of a well-formed sequence counts as U+FFFD.
 // The positions of marks are byte offsets.
 //

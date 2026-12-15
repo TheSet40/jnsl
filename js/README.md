@@ -4,12 +4,13 @@ The reference implementation of the [search](../spec/search.md): TypeScript with
 The npm package is the repository root.
 
 ```
-npm install https://github.com/TheSet40/jnsl/releases/download/v3.6.0/jnsl-3.6.0.tgz
-npm install github:TheSet40/jnsl#v3.6.0     (a git dependency, built on install)
+npm install https://github.com/TheSet40/jnsl/releases/download/v4.0.0/jnsl-4.0.0.tgz
+npm install github:TheSet40/jnsl#v4.0.0     (a git dependency, built on install)
 ```
 
 ```ts
-import { createMatcher, searchItems, rankItems, searchItemsWithScoring, matchHighlight, literalHighlight, findMarks, splitQuery, compareText } from "jnsl/search";
+import { createMatcher, searchItems, rankItems, searchItemsWithScoring, matchHighlight, literalHighlight, findMarks, splitQuery, compareText,
+  searchList, compile, forRows, withTypos, describe, explain } from "jnsl/search";
 ```
 
 ## Filtering rows
@@ -54,6 +55,40 @@ literalHighlight(query);   // for a search that is done elsewhere as plain text 
 ```
 
 Positions are string indexes. Without a column key, column terms mark nothing and the rest marks any text.
+
+## Typos
+
+When no item matches, `searchItems`, `rankItems` and `searchItemsWithScoring` search again for items that are written
+almost as the query (`skelelf` finds Skellefteå). Their last argument decides when: `{ typos: "fallback" }` (the default),
+`"always"` or `"off"`. `createMatcher` and `matchHighlight` see one row or text, so they find typos only with `"always"`.
+
+A list that shows its results with marks uses `searchList`, which also gives the query that found them:
+
+```ts
+const { results, query, onlyTypos } = searchList(items, "skelelf", columns);   // results in the items' order, as searchItemsWithScoring
+if (onlyTypos) {
+  // "No exact matches. Showing similar:"
+}
+const highlight = highlightOf(query, "name");   // import { highlight as highlightOf }: marks that agree with the results
+```
+
+With a loop of your own: `const query = forRows(compile(text, columns), rows)`, then `matches`, `score`, `highlight` and
+`explain` with that query. Or, when rows come one at a time, search with `withTypos(query)` (null: nothing more to find) if
+there were none.
+
+## Showing what was searched
+
+```ts
+describe(query);
+// for "cty:oslo & prio:8": [{ part: 0, start: 0, end: 8, kind: "filter", columns: [0, 1], namedColumns: [], unknownColumn: true, typos: 0 },
+//                           { part: 0, start: 11, end: 17, kind: "filter", columns: [0, 1], namedColumns: [1], unknownColumn: false, typos: 0 }]
+explain(query, [item.name, item.prio]);
+// [{ term: 1, column: 1, match: "direct", typos: 0 }]; match: "direct", "loose" (an accent or spacing) or "typo"
+```
+
+`start` and `end` place the term in the query string, `columns` are indexes in the columns given. `unknownColumn` is also
+true for text that merely has a colon, as `12:30`: it is a hint, not an error. Explain only the rows you show: it looks at
+every column for every term.
 
 ## Marking without filtering
 

@@ -25,6 +25,7 @@ drawn by a fixed generator (`tools/gen-bench.mjs`).
 | 4-rank | about 20 queries ranked: the matched column and similarity of every row |
 | 5-mark | 4 000 values marked |
 | 6-wildcards-on-long-values | 6 queries with several wildcards against 200 values of 2 000 characters |
+| 7-typos | 10 misspelled queries ranked over the whole list: two searches as written, then one with typos |
 
 ## 2.0.0 and 2.1.0
 
@@ -265,6 +266,20 @@ The bench on 2026-12-13 (best of 5; this PHP has no PCRE JIT):
 Comparisons and marks do not use it, and ranking still decodes a matching value for its similarity. The worst case
 of the bound, `a*!b` on 999 `a` and a `b`, costs 7 ms a value, where the elements take 173 ms.
 `php/tests/fastPaths.php` gave the elements' answers on 3.6 million checks (three seeds of 200 000 queries).
+
+## Typos
+
+A list in which nothing matches is searched again with typos, so workload 7 is what a misspelled query costs. Per query
+over 20 000 rows of seven values, on 2026-12-15 (best of 3–5): C, C++, Rust and Go 50–75 ms, WebAssembly 110, JavaScript
+150, PHP 370–530. The bench asks twice whether anything matches as written; a caller does so once. A value that lacks more of the
+query's letters than it may have typos is ruled out before the table of typos is made.
+
+PHP took 1 700 ms at first, decoding every value and filling the table unit by unit. It now looks for pieces of the query of
+which any match has at least one unchanged, natively in the value's plain form, and makes the table only around them
+(`Core::typosAt`; `php/tests/fastPaths.php` checks it against the whole table).
+
+Searches that find something as written are as fast as in 3.6: in alternating runs of JavaScript and PHP against 3.6
+(workloads 1, 2, 4 and 5, 9 runs each), the medians differed by −7 to +6 %, in both directions.
 
 ## Where it is still slow
 

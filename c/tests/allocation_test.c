@@ -57,6 +57,10 @@ static struct jnsl_search_highlight *highlight = NULL;
 
 /* Each operation tells whether it gave its real answer; false is what it answers when memory has run out. */
 
+/* "dhl" as written, and a typo. */
+static jnsl_search_query *typo_query;
+static struct jnsl_search_highlight *typo_highlight;
+
 static bool compiles(void) {
   jnsl_search_query *compiled = jnsl_search_compile(QUERY, sizeof(QUERY) - 1, COLUMNS, 3);
   jnsl_search_query_free(compiled);
@@ -88,7 +92,7 @@ static bool scores_loosely(void) {
 }
 
 static bool compiles_with_options(void) {
-  const jnsl_search_options options = { 0.5 };
+  const jnsl_search_options options = { 0.5, JNSL_SEARCH_TYPOS_FALLBACK };
   jnsl_search_query *compiled = jnsl_search_compile_with_options("b*ang*!q w e r t y u", 20, COLUMNS, 3, &options);
   jnsl_search_query_free(compiled);
   return compiled != NULL;
@@ -125,6 +129,33 @@ static bool compares(void) {
   return jnsl_search_compare_text("item 2", 6, "item 10", 7) == -1;
 }
 
+static const jnsl_search_value ALMOST[] = { { "dhl i Skellefte\xc3\xa5", 17 }, { "9", 1 }, { "x", 1 } };
+
+static bool matches_typos(void) {
+  return jnsl_search_matches(jnsl_search_with_typos(typo_query), ALMOST, 3);
+}
+
+static bool ranks_typos(void) {
+  jnsl_search_ranked ranked;
+  return jnsl_search_rank(typo_query, ALMOST, 1, 3, &ranked) == 1;
+}
+
+static bool explains(void) {
+  jnsl_search_hit hits[4];
+  return jnsl_search_explain(jnsl_search_with_typos(typo_query), ALMOST, 3, hits, 4) == 2;
+}
+
+static bool highlights_typos(void) {
+  struct jnsl_search_highlight *marked = jnsl_search_highlight(jnsl_search_with_typos(typo_query), NULL, 0);
+  jnsl_search_highlight_free(marked);
+  return marked != NULL;
+}
+
+static bool marks_typos(void) {
+  jnsl_search_mark marks[4];
+  return jnsl_search_marks(typo_highlight, ALMOST[0].text, ALMOST[0].length, marks, 4) == 2;
+}
+
 /* Runs the operation with room for 0, 1, 2 ... allocations, until it has enough. */
 static void exhaust(const char *name, bool (*operation)(void)) {
   const size_t blocks_before = blocks_in_use;
@@ -150,9 +181,11 @@ static void exhaust(const char *name, bool (*operation)(void)) {
 int main(void) {
   query = jnsl_search_compile(QUERY, sizeof(QUERY) - 1, COLUMNS, 3);
   highlight = query == NULL ? NULL : jnsl_search_highlight(query, "weight", 6);
-  const jnsl_search_options options = { 0.5 };
+  const jnsl_search_options options = { 0.5, JNSL_SEARCH_TYPOS_FALLBACK };
   loose_query = jnsl_search_compile_with_options("b*ang*!q w e r t y u", 20, COLUMNS, 3, &options);
-  if (highlight == NULL || loose_query == NULL) {
+  typo_query = jnsl_search_compile("dhl & skelelf", 13, COLUMNS, 3);
+  typo_highlight = typo_query == NULL ? NULL : jnsl_search_highlight(jnsl_search_with_typos(typo_query), NULL, 0);
+  if (highlight == NULL || loose_query == NULL || typo_highlight == NULL) {
     fprintf(stderr, "Out of memory\n");
     return 1;
   }
@@ -166,11 +199,18 @@ int main(void) {
   exhaust("literal_highlight", highlights_literal);
   exhaust("marks of a comparison", marks_comparison);
   exhaust("marks of patterns", marks_patterns);
+  exhaust("matches with typos", matches_typos);
+  exhaust("rank with typos", ranks_typos);
+  exhaust("explain", explains);
+  exhaust("highlight of typos", highlights_typos);
+  exhaust("marks of typos", marks_typos);
   exhaust("split_query", splits);
   exhaust("compare_text", compares);
   jnsl_search_highlight_free(highlight);
   jnsl_search_query_free(query);
   jnsl_search_query_free(loose_query);
+  jnsl_search_highlight_free(typo_highlight);
+  jnsl_search_query_free(typo_query);
   checks++;
   if (blocks_in_use != 0) {
     failures++;

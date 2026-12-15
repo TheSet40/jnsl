@@ -10,6 +10,7 @@ use Jnsl\Search\Mark;
 use Jnsl\Search\Query;
 use Jnsl\Search\Search;
 use Jnsl\Search\SearchType;
+use Jnsl\Search\Typos;
 
 spl_autoload_register(function (string $class): void {
     require __DIR__ . "/../src/" . str_replace("\\", "/", substr($class, strlen("Jnsl\\"))) . ".php";
@@ -208,6 +209,23 @@ check(array_keys($ranked) === ["b", "d", "a"], "rank puts the best first, ties i
 check($ranked["b"]->column === 0 && $ranked["b"]->similarity === 1.0 && $ranked["a"]->similarity < 1.0, "rank gives each row's score");
 check(array_keys($cities->rankValues([[8], ["Oslo"], [null]])) === [1], "rankValues takes values of any type");
 check(Query::compile("", [["key" => "name"]])->rank([["Oslo"]]) === [], "a blank query ranks nothing");
+
+// Typos, and telling what a query searched and matched.
+$misspelled = Query::compile("skelelf", [["key" => "name"], ["key" => "number"]]);
+check(!$misspelled->matches(["Skellefteå", "1"]), "one row is matched as written");
+check(array_keys($misspelled->rank(["a" => ["Lund", "1"], "b" => ["Skellefteå", "1"]])) === ["b"], "a list without a match is searched with typos");
+check(array_keys($misspelled->rankValues([["Lund", 1], ["Skellefteå", 2]])) === [1], "also with values of any type");
+$used = $misspelled->forRowsValues([["Skellefteå", 1]]);
+check($used->findsTypos && $used->withTypos() === null && $used->matchesValues(["Skellefteå", 1]), "forRows gives the query that finds them");
+check($misspelled->forRows([["skelelf", null]]) === $misspelled, "and the query itself when a row matches");
+check(offsets($used->highlight("name")->marks("i Skellefteå")) === [[2, 9, false]], "a typo is marked");
+$hits = $used->explainValues(["Skellefteå", 1]);
+check(count($hits) === 1 && $hits[0]->column === 0 && $hits[0]->match === "typo" && $hits[0]->typos === 1, "and explained");
+check(Query::compile("skelelf", [["key" => "name"]], typos: Typos::OFF)->rank([["Skellefteå"]]) === [], "typos can be off");
+check(Query::compile("skelelf", typos: Typos::ALWAYS)->matches(["Skellefteå"]), "or always on");
+check(throws(fn () => Query::compile("a", typos: "sometimes")), "and nothing else");
+$term = Query::compile("å & cty:oslo", [["key" => "city"]])->describe()[1];
+check([$term->start, $term->end, $term->unknownColumn, $term->columns, $term->namedColumns] === [5, 13, true, [0], []], "describe places a term in the bytes of the query");
 
 // The query's parts and alphabetical order.
 check(Search::splitQuery(" a | b || ö ") === ["a", "b", "ö"] && Search::splitQuery(" | ") === [] && Search::splitQuery("") === [], "the parts, trimmed, without empty ones");

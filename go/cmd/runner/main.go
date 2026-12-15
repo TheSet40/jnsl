@@ -15,7 +15,7 @@ import (
 	"strings"
 	"unicode/utf16"
 
-	"github.com/TheSet40/jnsl/go/v3/search"
+	"github.com/TheSet40/jnsl/go/v4/search"
 )
 
 var searchTypes = map[string]search.SearchType{
@@ -74,6 +74,58 @@ func joined(items []string) string {
 		return "="
 	}
 	return strings.Join(items, ",")
+}
+
+var typosModes = map[string]search.Typos{"fallback": search.TyposFallback, "always": search.TyposAlways, "off": search.TyposOff}
+
+func indexes(list []int) string {
+	if len(list) == 0 {
+		return "-"
+	}
+	written := []string{}
+	for _, index := range list {
+		written = append(written, strconv.Itoa(index))
+	}
+	return strings.Join(written, ".")
+}
+
+// ranked gives whether typos were needed, and the rows that Rank returns.
+func ranked(query *search.Query, rows [][]*string) string {
+	found := []string{}
+	for _, row := range query.Rank(rows) {
+		found = append(found, fmt.Sprintf("%d:%d:%016x", row.Row, row.Column, math.Float64bits(row.Similarity)))
+	}
+	typos := "0 "
+	if query.ForRows(rows).FindsTypos() {
+		typos = "1 "
+	}
+	return typos + joined(found)
+}
+
+// described gives the query's terms.
+func described(query *search.Query, text string) string {
+	terms := []string{}
+	for _, term := range query.Describe() {
+		unknown := 0
+		if term.UnknownColumn {
+			unknown = 1
+		}
+		kind := []string{"filter", "exclude", "mark"}[term.Kind]
+		terms = append(terms, fmt.Sprintf("%d:%x:%s:%s:%s:%d:%d", term.Part, text[term.Start:term.End], kind, indexes(term.Columns), indexes(term.NamedColumns), unknown, term.Typos))
+	}
+	return joined(terms)
+}
+
+// explained gives what matched in each row.
+func explained(query *search.Query, rows [][]*string) string {
+	used := query.ForRows(rows)
+	hits := []string{}
+	for index, row := range rows {
+		for _, hit := range used.Explain(row) {
+			hits = append(hits, fmt.Sprintf("%d:%d:%d:%s:%d", index, hit.Term, hit.Column, []string{"direct", "loose", "typo"}[hit.Match], hit.Typos))
+		}
+	}
+	return joined(hits)
 }
 
 // segments gives the text as plain (p), written (m) and wildcard (w) segments, each as the hex of its bytes.
@@ -152,7 +204,14 @@ func main() {
 			options = search.Options{}
 			continue
 		case "W":
-			options = search.Options{LooseWeight: weight(fields[1])}
+			options.LooseWeight = weight(fields[1])
+			continue
+		case "T":
+			mode, known := typosModes[fields[1]]
+			if !known {
+				log.Fatalf("unknown typos: %s", fields[1])
+			}
+			options.Typos = mode
 			continue
 		case "C":
 			column := search.Column{Key: textOf(fields[1]), NamedOnly: fields[3] == "1", Weight: weight(fields[4])}
@@ -173,16 +232,31 @@ func main() {
 		// UTF-16 that is not Unicode cannot be a Go string.
 		if fields[1] != "u" {
 			switch kind {
-			case "M":
-				answer = "M " + matching(search.CompileWith(textOf(fields[2]), columns, options), rows)
-			case "X":
-				answer = "X " + ranking(search.CompileWith(textOf(fields[2]), columns, options), rows)
-			case "LM":
-				answer = "LM " + matching(search.CompileLiteralWith(textOf(fields[3]), searchType(fields[2]), columns, options), rows)
-			case "LX":
-				answer = "LX " + ranking(search.CompileLiteralWith(textOf(fields[3]), searchType(fields[2]), columns, options), rows)
+			case "M", "X", "K", "D", "E", "LM", "LX", "LK", "LD", "LE":
+				var text string
+				var query *search.Query
+				if kind[0] == 'L' {
+					text = textOf(fields[3])
+					query = search.CompileLiteralWith(text, searchType(fields[2]), columns, options)
+				} else {
+					text = textOf(fields[2])
+					query = search.CompileWith(text, columns, options)
+				}
+				switch kind[len(kind)-1] {
+				case 'M':
+					answer = matching(query, rows)
+				case 'X':
+					answer = ranking(query, rows)
+				case 'K':
+					answer = ranked(query, rows)
+				case 'D':
+					answer = described(query, text)
+				case 'E':
+					answer = explained(query, rows)
+				}
+				answer = kind + " " + answer
 			case "H":
-				answer = "H " + segments(textOf(fields[4]), search.Compile(textOf(fields[2]), columns).Highlight(value(fields[3])))
+				answer = "H " + segments(textOf(fields[4]), search.CompileWith(textOf(fields[2]), columns, options).Highlight(value(fields[3])))
 			case "I":
 				answer = "I " + segments(textOf(fields[3]), search.LiteralHighlight(textOf(fields[2])))
 			case "P":

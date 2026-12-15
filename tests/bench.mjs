@@ -42,7 +42,7 @@ export const matchHighlight = old.matchHighlight;
 export const literalHighlight = old.literalHighlight;
 export const findMarks = old.findMarks;
 `);
-  candidates["regex-1.3"] = { tools: [], runner: (cases) => [process.execPath, ["js/test/runner.mjs", cases, join(directory, "regex13.mjs")]], unsupported: ["3-filter-compare"] };
+  candidates["regex-1.3"] = { tools: [], runner: (cases) => [process.execPath, ["js/test/runner.mjs", cases, join(directory, "regex13.mjs")]], unsupported: ["3-filter-compare", "7-typos"] };
 }
 
 function time(command, parameters) {

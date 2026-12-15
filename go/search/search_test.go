@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/TheSet40/jnsl/go/v3/search"
+	"github.com/TheSet40/jnsl/go/v4/search"
 )
 
 func row(values ...string) []*string {
@@ -783,6 +783,56 @@ func TestNestedWildcardsAreNotSlow(t *testing.T) {
 	search.Compile("a"+strings.Repeat(" ", 200000)+"b", nil)
 	if elapsed := time.Since(started); elapsed > 20*time.Second {
 		t.Errorf("took %v", elapsed)
+	}
+}
+
+func TestTypos(t *testing.T) {
+	columns := []search.Column{{Key: "name"}}
+	rows := [][]*string{row("Lund"), row("i Skellefteå")}
+	query := search.Compile("skelelf", columns)
+	if query.FindsTypos() || query.Matches(rows[1]) {
+		t.Error("one row should be matched as written")
+	}
+	if ranked := query.Rank(rows); len(ranked) != 1 || ranked[0].Row != 1 {
+		t.Errorf("a list without a match should be searched with typos: %v", ranked)
+	}
+	used := query.ForRows(rows)
+	if !used.FindsTypos() || used.WithTypos() != nil || !used.MatchesStrings([]string{"Skellefteå"}) {
+		t.Error("ForRows should give the query that finds them")
+	}
+	if query.ForRows([][]*string{row("skelelf")}) != query {
+		t.Error("ForRows should give the query itself when a row matches")
+	}
+	if hits := used.Explain(rows[1]); !reflect.DeepEqual(hits, []search.Hit{{Term: 0, Column: 0, Match: search.Typo, Typos: 1}}) {
+		t.Errorf("explained as %v", hits)
+	}
+	name := "name"
+	if marks := used.Highlight(&name).Marks(*rows[1][0]); !reflect.DeepEqual(marks, []search.Mark{{Start: 2, End: 9}}) {
+		t.Errorf("marked as %v", marks)
+	}
+	if ranked := search.CompileWith("skelelf", columns, search.Options{Typos: search.TyposOff}).Rank(rows); len(ranked) != 0 {
+		t.Errorf("found %v with typos off", ranked)
+	}
+	if !search.CompileWith("skelelf", columns, search.Options{Typos: search.TyposAlways}).Matches(rows[1]) {
+		t.Error("not found with typos always")
+	}
+	defer func() {
+		if recover() == nil {
+			t.Error("Typos that is none should panic")
+		}
+	}()
+	search.CompileWith("a", columns, search.Options{Typos: 3})
+}
+
+func TestDescribe(t *testing.T) {
+	query := "å & cty:oslo | !name:x"
+	terms := search.Compile(query, []search.Column{{Key: "name"}, {Key: "city"}}).Describe()
+	if len(terms) != 3 || query[terms[1].Start:terms[1].End] != "cty:oslo" || !terms[1].UnknownColumn || len(terms[1].NamedColumns) != 0 {
+		t.Fatalf("described as %v", terms)
+	}
+	expected := search.TermDescription{Part: 1, Start: terms[2].Start, End: len(query), Kind: search.Exclude, Columns: []int{0, 1}, NamedColumns: []int{0}}
+	if !reflect.DeepEqual(terms[2], expected) {
+		t.Errorf("described as %v, not %v", terms[2], expected)
 	}
 }
 

@@ -9,6 +9,7 @@ use Jnsl\Search\Column;
 use Jnsl\Search\Highlight;
 use Jnsl\Search\Query;
 use Jnsl\Search\Search;
+use Jnsl\Search\Typos;
 
 spl_autoload_register(function (string $class): void {
     require __DIR__ . "/../src/" . str_replace("\\", "/", substr($class, strlen("Jnsl\\"))) . ".php";
@@ -46,9 +47,22 @@ function segments(string $text, ?Highlight $highlight): string
     return count($parts) === 0 ? "=" : implode(",", $parts);
 }
 
+/** An answer's items, or "=" for none. */
+function joined(array $items): string
+{
+    return count($items) === 0 ? "=" : implode(",", $items);
+}
+
+/** @param int[] $indexes */
+function indexes(array $indexes): string
+{
+    return count($indexes) === 0 ? "-" : implode(".", $indexes);
+}
+
 $columns = [];
 $rows = [];
 $looseWeight = Query::LOOSE_WEIGHT;
+$typos = Typos::FALLBACK;
 $output = [];
 foreach (file($argv[1], FILE_IGNORE_NEW_LINES) as $line) {
     $fields = explode(" ", trim($line));
@@ -60,6 +74,11 @@ foreach (file($argv[1], FILE_IGNORE_NEW_LINES) as $line) {
         $columns = [];
         $rows = [];
         $looseWeight = Query::LOOSE_WEIGHT;
+        $typos = Typos::FALLBACK;
+        continue;
+    }
+    if ($kind === "T") {
+        $typos = $fields[1];
         continue;
     }
     if ($kind === "W") {
@@ -79,12 +98,39 @@ foreach (file($argv[1], FILE_IGNORE_NEW_LINES) as $line) {
         $output[] = "SKIP";
         continue;
     }
-    $literal = $kind === "LM" || $kind === "LX";
-    if ($kind === "M" || $kind === "LM" || $kind === "X" || $kind === "LX") {
-        $query = $literal ? Query::compileLiteral(value($fields[3]), $fields[2], $columns, $looseWeight) : Query::compile(value($fields[2]), $columns, $looseWeight);
+    $literal = $kind[0] === "L";
+    $check = $literal ? $kind[1] : $kind;
+    if (str_contains("MXKDE", $check)) {
+        $queryText = value($fields[$literal ? 3 : 2]);
+        $query = $literal ? Query::compileLiteral($queryText, $fields[2], $columns, $looseWeight, $typos) : Query::compile($queryText, $columns, $looseWeight, $typos);
         $found = [];
+        if ($check === "K") {
+            foreach ($query->rank($rows) as $index => $scored) {
+                $found[] = $index . ":" . $scored->column . ":" . bits($scored->similarity);
+            }
+            $output[] = $kind . " " . ($query->forRows($rows)->findsTypos ? 1 : 0) . " " . joined($found);
+            continue;
+        }
+        if ($check === "D") {
+            foreach ($query->describe() as $term) {
+                $found[] = implode(":", [$term->part, bin2hex(substr($queryText, $term->start, $term->end - $term->start)), $term->kind,
+                    indexes($term->columns), indexes($term->namedColumns), $term->unknownColumn ? 1 : 0, $term->typos]);
+            }
+            $output[] = $kind . " " . joined($found);
+            continue;
+        }
+        if ($check === "E") {
+            $used = $query->forRows($rows);
+            foreach ($rows as $index => $row) {
+                foreach ($used->explain($row) as $hit) {
+                    $found[] = implode(":", [$index, $hit->term, $hit->column, $hit->match, $hit->typos]);
+                }
+            }
+            $output[] = $kind . " " . joined($found);
+            continue;
+        }
         foreach ($rows as $index => $row) {
-            if ($kind === "M" || $kind === "LM") {
+            if ($check === "M") {
                 if ($query->matches($row)) {
                     $found[] = $index;
                 }
@@ -95,9 +141,9 @@ foreach (file($argv[1], FILE_IGNORE_NEW_LINES) as $line) {
                 }
             }
         }
-        $output[] = $kind . " " . (count($found) === 0 ? "=" : implode(",", $found));
+        $output[] = $kind . " " . joined($found);
     } elseif ($kind === "H") {
-        $output[] = "H " . segments(value($fields[4]), Query::compile(value($fields[2]), $columns)->highlight(value($fields[3])));
+        $output[] = "H " . segments(value($fields[4]), Query::compile(value($fields[2]), $columns, $looseWeight, $typos)->highlight(value($fields[3])));
     } elseif ($kind === "I") {
         $output[] = "I " . segments(value($fields[3]), Highlight::literal(value($fields[2])));
     } elseif ($kind === "P") {

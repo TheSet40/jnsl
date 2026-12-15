@@ -67,10 +67,14 @@ written: "Oslo"
 |---|---|
 | `jnsl_search_compile(query, length, columns, column_count)` | a query in the search syntax |
 | `jnsl_search_compile_literal(query, length, columns, column_count, type)` | a query as plain text: `JNSL_SEARCH_CONTAINS`, `_EQUALS`, `_NOT_EQUALS`, `_STARTS_WITH`, `_ENDS_WITH` |
-| `jnsl_search_compile_with_options(…, options)`, `jnsl_search_compile_literal_with_options(…, type, options)` | the same with `jnsl_search_options` (the loose weight); `NULL` options are the defaults |
+| `jnsl_search_compile_with_options(…, options)`, `jnsl_search_compile_literal_with_options(…, type, options)` | the same with `jnsl_search_options` (the loose weight, and when to find typos); `NULL` options are the defaults |
 | `jnsl_search_matches(query, values, value_count)` | whether a row matches |
 | `jnsl_search_score(query, values, value_count, &column, &similarity)` | the row's matched column and similarity; false when it does not match |
 | `jnsl_search_rank(query, values, row_count, value_count, ranked)` | the rows that match, best first, into `ranked` (room for `row_count`): `row`, `column`, `similarity`; returns how many. `values` holds the rows one after another; a blank query ranks nothing |
+| `jnsl_search_for_rows(query, values, row_count, value_count)` | the query to search these rows with: one that also finds typos when none matches and typos are the fallback; a part of `query`, not to be freed |
+| `jnsl_search_with_typos(query)`, `jnsl_search_finds_typos(query)` | the query as it also finds typos (`NULL`: that finds nothing more; not to be freed), and whether a query does |
+| `jnsl_search_describe(query, terms, capacity)`, `jnsl_search_term_columns(query, term, named, columns, capacity)` | what each term searches: its place in the query, `kind`, `unknown_column`, `typos`; and its columns |
+| `jnsl_search_explain(query, values, value_count, hits, capacity)` | which columns of a row each term matched: `term`, `column`, `match`, `typos` |
 | `jnsl_search_highlight(query, column_key, key_length)` | what the query marks, in any text (a `NULL` key) or in a column's; `NULL` when nothing |
 | `jnsl_search_literal_highlight(query, length)` | what a plain text search marks; `NULL` when nothing |
 | `jnsl_search_marks(highlight, text, length, marks, capacity)` | the marked pieces: `start`, `end` (byte offsets), `wildcard` |
@@ -84,7 +88,8 @@ The header documents each of them, and the syntax.
   UTF-8: every byte that is not part of a well-formed sequence counts as one U+FFFD, so any text can be searched and
   its marks still point at the right bytes. An empty text may be a `NULL` pointer with length 0, except for a value,
   where `NULL` is a missing value.
-- **Counting.** `jnsl_search_marks` and `jnsl_search_split_query` return how many items there are and write the
+- **Counting.** `jnsl_search_marks`, `jnsl_search_split_query`, `jnsl_search_describe`, `jnsl_search_term_columns` and
+  `jnsl_search_explain` return how many items there are and write the
   first `capacity` of them: call them with a capacity of 0 to count, or with a buffer and check the count.
 - **A column's weight** multiplies the similarity: give 1 for a column like any other. (A column that is all zero
   bytes has the weight 0.)
@@ -103,6 +108,9 @@ The header documents each of them, and the syntax.
   ```
 
   Begin with `JNSL_SEARCH_DEFAULT_OPTIONS`: options that are all zero bytes have the loose weight 0.
+- **Typos.** When no row matches, `jnsl_search_rank` searches again for rows written almost as the query (`skelelf` for
+  Skellefteå). `options.typos` is `JNSL_SEARCH_TYPOS_FALLBACK`, `_ALWAYS` (also for one row) or `_OFF`. For marks and
+  scores that agree with such a list, use the query of `jnsl_search_for_rows`; free only the one you compiled, last.
 - **When memory runs out**, a function that returns a pointer returns `NULL`, one that returns a count 0 and one
   that returns a truth value false; nothing leaks.
 - **A query may be of any length.** Nothing recurses, and a call uses a fixed amount of stack (16 KB of room for

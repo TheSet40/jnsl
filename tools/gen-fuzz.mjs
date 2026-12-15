@@ -9,6 +9,8 @@ import { writeFileSync } from "node:fs";
 const checks = Number(process.argv[2] ?? 2400);
 let state = Number(process.argv[3] ?? 20261208);
 const torture = process.argv[4] === "wildcards";
+// "typos" writes tests/cases/92-fuzz-typos.json: the words of the rows with letters missing, added, replaced and swapped.
+const misspelling = process.argv[4] === "typos";
 const random = () => {
   // A linear congruential generator: integers only, so every platform draws the same numbers.
   state = (Math.imul(state, 1103515245) + 12345) & 0x7fffffff;
@@ -27,6 +29,36 @@ function randomText(letters, most) {
     text += pick(letters);
   }
   return text;
+}
+
+const places = ["Skellefteå", "Göteborg", "Go\u0308teborg", "Örnsköldsvik", "Malmö Central", "PostNord Lager", "orderVikt", "Łódź", "Sundsvall", "Lund", "straße", "ab-cd.ef", "Trollhättan\u00a0C", "aabbaabb", "abababab", "E4 Norr", "🚚 truck"];
+
+function misspelled() {
+  const letters = [...pick(places)];
+  const from = random() < 0.3 ? Math.floor(random() * letters.length / 2) : 0;
+  const query = letters.slice(from);
+  for (let typos = Math.floor(random() * 4); typos > 0; typos--) {
+    const at = Math.floor(random() * query.length);
+    const kind = random();
+    if (kind < 0.25) {
+      query.splice(at, 1);
+    } else if (kind < 0.5) {
+      query.splice(at, 0, pick(["a", "b", "e", "ö", " ", "l"]));
+    } else if (kind < 0.75) {
+      query[at] = pick(["a", "b", "e", "ö", "l", "X"]);
+    } else if (at + 1 < query.length) {
+      [query[at], query[at + 1]] = [query[at + 1], query[at]];
+    }
+  }
+  return query.join("");
+}
+
+function misspelledQuery() {
+  let query = pick(["", "", "", "", "", "name:", "dold:", "nme:", "~", "!", "\\value:"]) + misspelled();
+  if (random() < 0.25) {
+    query += pick([" & ", "|", " & ~", " & !"]) + misspelled();
+  }
+  return query;
 }
 
 function randomQuery() {
@@ -51,12 +83,18 @@ const perGroup = 60;
 for (let done = 0; done < checks; done += perGroup) {
   const rows = [];
   for (let row = 0; row < 12; row++) {
-    rows.push(columns.map(() => torture ? randomText(["a", "a", "b", "b", "o", "ö", " ", "A", "B", "x"], 22) : pick(values)));
+    rows.push(columns.map(() => misspelling ? (random() < 0.2 ? pick([null, "", "x", "8"]) : (random() < 0.3 ? misspelled() + " " : "") + pick(places)) : torture ? randomText(["a", "a", "b", "b", "o", "ö", " ", "A", "B", "x"], 22) : pick(values)));
   }
-  const group = { name: `${torture ? "random wildcards" : "random queries"} ${groups.length + 1}`, columns, rows, checks: [] };
+  const group = { name: `${misspelling ? "random typos" : torture ? "random wildcards" : "random queries"} ${groups.length + 1}`, ...(misspelling && { typos: pick(["always", "fallback"]) }), columns, rows, checks: [] };
   for (let index = 0; index < perGroup; index++) {
-    const query = randomQuery();
+    const query = misspelling ? misspelledQuery() : randomQuery();
     const kind = random();
+    if (misspelling) {
+      const asks = kind < 0.4 ? { ranked: "?" } : kind < 0.5 ? { matches: "?" } : kind < 0.6 ? { terms: "?" } : kind < 0.8 ? { hits: "?" }
+        : { column: pick(["name", "value", "hidden", null]), text: misspelled() + " " + pick(places), marks: "?" };
+      group.checks.push({ query, ...asks });
+      continue;
+    }
     if (kind < 0.4) {
       group.checks.push({ query, matches: "?" });
     } else if (kind < 0.65) {
@@ -73,9 +111,10 @@ for (let done = 0; done < checks; done += perGroup) {
 }
 
 const one = (value) => JSON.stringify(value);
-const file = torture ? "91-fuzz-wildcards.json" : "90-fuzz.json";
+const file = misspelling ? "92-fuzz-typos.json" : torture ? "91-fuzz-wildcards.json" : "90-fuzz.json";
 writeFileSync(new URL(`../tests/cases/${file}`, import.meta.url), "[\n" + groups.map((group) => "  {\n" + [
   `    "name": ${one(group.name)}`,
+  ...(group.typos ? [`    "typos": ${one(group.typos)}`] : []),
   `    "columns": [${group.columns.map(one).join(", ")}]`,
   `    "rows": [\n${group.rows.map((row) => "      " + one(row)).join(",\n")}\n    ]`,
   `    "checks": [\n${group.checks.map((check) => "      " + one(check)).join(",\n")}\n    ]`,

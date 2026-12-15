@@ -64,6 +64,10 @@ Everything is in the namespace `jnsl::search`:
 | `query.matches(values)` | whether a row matches |
 | `query.score(values)` | the row's `Score` (`column`, `similarity`), or `std::nullopt` when it does not match |
 | `query.rank(rows)` | the rows that match, best first, as `std::vector<Ranked>` (`row`, `column`, `similarity`); a blank query ranks nothing |
+| `query.forRows(rows)` | the `Query` to search these rows with: one that also finds typos when none matches and typos are the fallback (`findsTypos()` tells) |
+| `query.withTypos()` | the query as it also finds typos, or `std::nullopt` when that finds nothing more |
+| `query.describe()` | what each term searches, as `std::vector<TermDescription>`: its place in the query, `kind`, `columns`, `namedColumns`, `unknownColumn`, `typos` |
+| `query.explain(values)` | which columns of a row each term matched, as `std::vector<Hit>`: `term`, `column`, `match`, `typos` |
 | `query.highlight(columnKey = std::nullopt)` | the `Highlight`: what the query marks, in any text or in a column's |
 | `literalHighlight(query)` | what a plain text search marks |
 | `highlight.marks(text)` | the marked pieces as `std::vector<Mark>`: `start`, `end` (byte offsets), `wildcard` |
@@ -75,7 +79,8 @@ Everything is in the namespace `jnsl::search`:
   `std::optional<std::string_view>`: `std::nullopt` is a missing value, an empty text is a value.
 - **Text is bytes** (UTF-8, though it need not be valid: see the C core) and may contain NULs; positions are byte
   offsets.
-- **`Query` and `Highlight` own what they hold** and are move-only. Neither keeps anything of the strings or
+- **`Query` and `Highlight` own what they hold** and are move-only (a query from `forRows` or `withTypos` shares the
+  memory of the one it came from, and may outlive it). Neither keeps anything of the strings or
   columns it was made from, and a `Highlight` does not depend on its `Query`. A `Query` that was moved from can only
   be assigned to or destroyed.
 - **A `Highlight` may have nothing to mark** (`!highlight`); its `marks()` are then empty. A default-constructed
@@ -87,6 +92,9 @@ Everything is in the namespace `jnsl::search`:
   only through an optional accent or optional spacing (`goteborg` for Göteborg) is multiplied by the query's loose
   weight: `Options::looseWeight`, 0.9 unless given. `Query(text, columns, Options{1.0})` ranks such matches as
   direct ones.
+- **Typos.** When no row matches, `rank` searches again for rows written almost as the query (`skelelf` for Skellefteå), so
+  its rows must allow being iterated over twice. `Options::typos` is `Typos::fallback`, `always` (also for one row) or
+  `off`. For marks and scores that agree with such a list, use the query of `forRows`.
 - **When the core runs out of memory**, compiling a query throws `std::bad_alloc`; the other functions answer as
   the core does then (no match, no score, nothing to mark, no parts).
 

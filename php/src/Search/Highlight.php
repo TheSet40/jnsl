@@ -12,10 +12,12 @@ final class Highlight
      *
      * @param Pattern[] $patterns
      * @param Comparison[] $comparisons
+     * @param bool $findsTypos Whether a pattern that a text does not have is marked where the text has it with typos.
      */
     public function __construct(
         public readonly array $patterns,
         public readonly array $comparisons,
+        public readonly bool $findsTypos = false,
     ) {
     }
 

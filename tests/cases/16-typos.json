@@ -1,0 +1,93 @@
+[
+  {
+    "name": "typos, when nothing matches as written",
+    "columns": [{"key":"city","name":"Ort"}, {"key":"note","name":"Not"}, {"key":"hidden","name":"Dold","namedOnly":true}],
+    "rows": [
+      ["Skellefteå","x",null],
+      ["Stockholm","till Skellefteå","Göteborg"],
+      ["PostNord Lager","12345",""],
+      ["Lund","order vikt",null],
+      ["Sundsvall","Oslo",null]
+    ],
+    "checks": [
+      {"name":"a row alone is matched as written","query":"skelelf","matches":[]},
+      {"query":"skelelf","scores":[]},
+      {"name":"swapped letters","query":"skelelf","ranked":{"typos":true,"scores":[[0,0,0.20785714285714288],[1,1,0.19142857142857148]]}},
+      {"name":"a missing letter","query":"skeleft","ranked":{"typos":true,"scores":[[0,0,0.21000000000000002],[1,1,0.1942857142857143]]}},
+      {"name":"an added letter","query":"skelllefteå","ranked":{"typos":true,"scores":[[0,0,0.22727272727272727],[1,1,0.21212121212121213]]}},
+      {"name":"a wrong letter","query":"skallefteå","ranked":{"typos":true,"scores":[[0,0,0.225],[1,1,0.21000000000000002]]}},
+      {"name":"a wrong first letter","query":"dkelleft","ranked":{"typos":true,"scores":[[0,0,0.21437499999999998],[1,1,0.19833333333333336]]}},
+      {"name":"two typos from eight letters","query":"skelelfeå","ranked":{"typos":true,"scores":[[0,0,0.19444444444444445],[1,1,0.1814814814814815]]}},
+      {"name":"not two in seven","query":"kselelf","ranked":{"typos":true,"scores":[]}},
+      {"name":"not one in three","query":"lnd","ranked":{"typos":false,"scores":[]}},
+      {"name":"one in four","query":"lnud","ranked":{"typos":true,"scores":[[3,0,0.1875]]}},
+      {"name":"nothing more is found when a row matches","query":"lund","ranked":{"typos":false,"scores":[[3,0,1]]}},
+      {"name":"nor for another part","query":"oslo|skelelf","ranked":{"typos":false,"scores":[[4,1,1]]}},
+      {"name":"a digit is exact","query":"12354","ranked":{"typos":false,"scores":[]}},
+      {"query":"skelelf2","ranked":{"typos":false,"scores":[]}},
+      {"name":"an anchor asks for exactly this","query":"^skelelf","ranked":{"typos":false,"scores":[]}},
+      {"query":"skelelfteå$","ranked":{"typos":false,"scores":[]}},
+      {"name":"so do wildcards and exclusions","query":"skelelf*å","ranked":{"typos":false,"scores":[]}},
+      {"query":"skelelf*!x","ranked":{"typos":false,"scores":[]}},
+      {"name":"spacing stays optional","query":"post nrod","ranked":{"typos":true,"scores":[[2,0,0.2126984126984127]]}},
+      {"query":"postnrod lager","ranked":{"typos":true,"scores":[[2,0,0.23214285714285715]]}},
+      {"query":"ordervkit","ranked":{"typos":true,"scores":[[3,1,0.19444444444444445]]}},
+      {"name":"an accent is no typo","query":"skellfetea","ranked":{"typos":true,"scores":[[0,0,0.225],[1,1,0.21000000000000002]]}},
+      {"name":"only in the column","query":"\\not:skelelf","ranked":{"typos":true,"scores":[[1,1,0.19142857142857148]]}},
+      {"name":"a hidden column only when named","query":"gotebrog","ranked":{"typos":true,"scores":[]}},
+      {"query":"dold:gotebrog","ranked":{"typos":true,"scores":[[1,2,0.21875]]}},
+      {"name":"each term has its own","query":"stokholm & skelelf","ranked":{"typos":true,"scores":[[1,1,0.19142857142857148]]}},
+      {"name":"an excluded term is exact","query":"skelelf & !stockhlom","ranked":{"typos":true,"scores":[[0,0,0.20785714285714288],[1,1,0.19142857142857148]]}},
+      {"query":"skelelf & !stockholm","ranked":{"typos":true,"scores":[[0,0,0.20785714285714288]]}},
+      {"name":"a term that only marks keeps every row, so nothing is missing","query":"~skelelf","ranked":{"typos":false,"scores":[[0,0,0],[1,0,0],[2,0,0],[3,0,0],[4,0,0]]}},
+      {"query":"","ranked":{"typos":false,"scores":[]}},
+      {"query":"^","ranked":{"typos":false,"scores":[[0,0,1],[1,0,1],[2,0,1],[3,0,1],[4,0,1]]}},
+      {"name":"plain text","query":"skelelf","type":"contains","ranked":{"typos":true,"scores":[[0,0,0.20785714285714288],[1,1,0.19142857142857148]]}},
+      {"query":"skelelf","type":"startsWith","ranked":{"typos":false,"scores":[]}},
+      {"query":"skelelfteå","type":"equals","ranked":{"typos":false,"scores":[]}},
+      {"query":"skelelfteå","type":"notEquals","ranked":{"typos":false,"scores":[[0,0,1],[1,0,1],[3,0,1],[4,0,1],[2,0,0.7142857142857143]]}},
+      {"name":"a text alone is marked as written","query":"skelelf","column":"city","text":"Skellefteå","marks":[["Skellefteå","plain"]]}
+    ]
+  },
+  {
+    "name": "typos, always",
+    "typos": "always",
+    "columns": [{"key":"city","name":"Ort"}, {"key":"note","name":"Not","weight":0.5}],
+    "rows": [
+      ["Lund","x"],
+      ["Sundsvall","Lund"],
+      ["Sundsvall","x"],
+      ["",null],
+      ["L u n d","lnud"]
+    ],
+    "checks": [
+      {"query":"lund","matches":[0,1,2,4]},
+      {"query":"lund","scores":[[0,0,1],[1,1,0.5],[2,0,0.17708333333333331],[4,1,0.09375]]},
+      {"query":"lund","ranked":{"typos":true,"scores":[[0,0,1],[1,1,0.5],[2,0,0.17708333333333331],[4,1,0.09375]]}},
+      {"name":"a mark-only term","query":"~lund","scores":[[0,0,1],[1,1,0.5],[2,0,0.17708333333333331],[3,0,0],[4,1,0.09375]]},
+      {"query":"!lund","matches":[2,3,4]},
+      {"query":"lund","column":"city","text":"Lund, Sundsvall","marks":[["Lund","written"],[", Sundsvall","plain"]]},
+      {"query":"lund","column":"city","text":"i Sundsvall","marks":[["i ","plain"],["Sund","written"],["svall","plain"]]},
+      {"name":"typos beside what is written","query":"sundsvall & skelelf","column":"city","text":"Skellefteå och Sundsvall","marks":[["Skellef","written"],["teå och ","plain"],["Sundsvall","written"]]},
+      {"name":"not over another mark","query":"sunds & lund","column":"city","text":"Sundsvall","marks":[["Sunds","written"],["vall","plain"]]},
+      {"name":"a swap","query":"gotebrog","column":"city","text":"i Göteborg!","marks":[["i ","plain"],["Göteborg","written"],["!","plain"]]},
+      {"name":"the longest with as few typos","query":"skellefte","column":"city","text":"skellefta","marks":[["skellefta","written"]]},
+      {"name":"no space at the edges","query":"xlund","column":"city","text":"i lund","marks":[["i ","plain"],["lund","written"]]},
+      {"name":"a comparison marks it all","query":"ort > a & lnud","column":"city","text":" Lund ","marks":[[" ","plain"],["Lund","written"],[" ","plain"]]},
+      {"name":"an emoji","query":"truckx","column":"city","text":"🚚 truck 🚚","marks":[["🚚 ","plain"],["truck","written"],[" 🚚","plain"]]}
+    ]
+  },
+  {
+    "name": "typos, off",
+    "typos": "off",
+    "columns": [{"key":"city"}],
+    "rows": [
+      ["Skellefteå"]
+    ],
+    "checks": [
+      {"query":"skelelf","ranked":{"typos":false,"scores":[]}},
+      {"query":"skelelf","hits":[]},
+      {"query":"skelleft","hits":[[0,0,0,"direct",0]]}
+    ]
+  }
+]

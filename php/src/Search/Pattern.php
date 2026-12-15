@@ -53,6 +53,18 @@ final class Pattern
     /** The elements as a PCRE expression, made on first use (Core::fastOf); null before. */
     public ?string $fast = null;
 
+    /** @var int[] What a typo match compares (Core::setTypos): the plain form of each written character, and the optional spaces. */
+    public array $typoUnits = [];
+
+    /** The most typos a match may have; 0 for a pattern that is only matched as written. */
+    public int $mostTypos = 0;
+
+    /**
+     * @var array<int, array{0: string, 1: int}>|null Pieces of the text, each with its place in it, of which a match has
+     * at least one as it is (Core::typoPieces); null when nothing can be told.
+     */
+    public ?array $typoPieces = null;
+
     /**
      * @param int[]|null $columns
      */

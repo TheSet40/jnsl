@@ -14,6 +14,7 @@ use Jnsl\Search\Highlight;
 use Jnsl\Search\Query;
 use Jnsl\Search\Search;
 use Jnsl\Search\SearchType;
+use Jnsl\Search\Typos;
 ```
 
 ## Search
@@ -51,7 +52,7 @@ search box is empty (`$query->blank`).
 
 A match of exactly what was written (whatever the case) is a direct match and ranks in full. One found only through
 an optional accent or optional spacing is multiplied by the query's loose weight, 0.9 unless given, so `goteborg`
-ranks Goteborg before Göteborg. Both `compile()` and `compileLiteral()` take it as their last parameter:
+ranks Goteborg before Göteborg. Both `compile()` and `compileLiteral()` take it:
 
 ```php
 Query::compile("goteborg", $columns)->score([null, "Göteborg", null])->similarity;                    // 0.45: 1 × 0.9 × the column's 0.5
@@ -62,6 +63,33 @@ A search box with its own "contains / equals / …" choice searches plain text, 
 
 ```php
 Query::compileLiteral("50%", SearchType::STARTS_WITH, $columns)->matches(["50% off", null, null]);   // true
+```
+
+## Typos
+
+When no row matches, `rank()` searches again for rows that are written almost as the query. `compile()` and
+`compileLiteral()` take when: `Typos::FALLBACK` (the default), `Typos::ALWAYS` or `Typos::OFF`. `matches()` and `score()`
+see one row, so they find typos only with `ALWAYS`, or with the query that `forRows()` gives for the list:
+
+```php
+$query = Query::compile("skelelf", $columns, typos: Typos::FALLBACK)->forRows($rows);   // forRowsValues() for values of any type
+$query->findsTypos;                                  // true: nothing matched as written, so this query finds similar rows
+$found = array_filter($rows, $query->matches(...));
+$query->highlight("city");                           // marks that agree with the rows
+```
+
+`withTypos()` gives the tolerant query itself (null when it would find nothing more), for rows that come one at a time.
+
+## What was searched
+
+```php
+foreach ($query->describe() as $term) {
+    // $term->start, ->end (bytes in the query), ->kind ("filter", "exclude", "mark"), ->columns, ->namedColumns (indexes),
+    // ->unknownColumn (as "cty:oslo": no such column, searched as text), ->typos (how many a match may have)
+}
+foreach ($query->explain(["DHL Express", "Oslo", "3"]) as $hit) {      // explainValues() for values of any type
+    // $hit->term (index in describe()), ->column, ->match ("direct", "loose", "typo"), ->typos
+}
 ```
 
 ## Marks

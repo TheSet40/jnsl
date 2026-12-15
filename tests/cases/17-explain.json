@@ -1,0 +1,54 @@
+[
+  {
+    "name": "what a query searches",
+    "columns": [{"key":"name","name":"Namn"}, {"key":"prio","name":"Prioritet"}, {"key":"city","name":"Ort"}, {"key":"hidden","name":"Dold","namedOnly":true}],
+    "checks": [
+      {"query":"dhl","terms":[[0,"dhl","filter",[0,1,2],[],false,0]]},
+      {"query":" dhl & prio:8 |  !oslo ","terms":[[0,"dhl","filter",[0,1,2],[],false,0],[0,"prio:8","filter",[0,1,2],[1],false,0],[1,"!oslo","exclude",[0,1,2],[],false,0]]},
+      {"query":"\\prio:8","terms":[[0,"\\prio:8","filter",[1],[1],false,0]]},
+      {"query":"prio:!8","terms":[[0,"prio:!8","exclude",[1],[1],false,0]]},
+      {"query":"!prio:!8","terms":[[0,"!prio:!8","filter",[1],[1],false,0]]},
+      {"query":"dold:x","terms":[[0,"dold:x","filter",[0,1,2,3],[3],false,0]]},
+      {"query":"or:oslo","terms":[[0,"or:oslo","filter",[0,1,2],[2],false,0]]},
+      {"name":"a name that is no column","query":"cty:oslo","terms":[[0,"cty:oslo","filter",[0,1,2],[],true,0]]},
+      {"query":"cty < 5","terms":[[0,"cty < 5","filter",[0,1,2],[],true,0]]},
+      {"query":"city < 5","terms":[[0,"city < 5","filter",[2],[2],false,0]]},
+      {"query":":x","terms":[[0,":x","filter",[0,1,2],[],false,0]]},
+      {"query":"a*b:x","terms":[[0,"a*b:x","filter",[0,1,2],[],false,0]]},
+      {"query":"~oslo & \\&b","terms":[[0,"~oslo","mark",[0,1,2],[],false,0],[0,"\\&b","filter",[0,1,2],[],false,0]]},
+      {"query":"~~dhl && !x","terms":[[0,"~~dhl","mark",[0,1,2],[],false,0],[0,"!x","mark",[0,1,2],[],false,0]]},
+      {"name":"a term that asks for nothing is left out","query":"prio: | ^ | å","terms":[[0,"å","filter",[0,1,2],[],false,0]]},
+      {"query":"","terms":[]},
+      {"query":" a | B c ","type":"contains","terms":[[0,"a","filter",[0,1,2],[],false,0],[1,"B c","filter",[0,1,2],[],false,0]]}
+    ]
+  },
+  {
+    "name": "what a query searches with typos",
+    "typos": "always",
+    "columns": [{"key":"name"}, {"key":"city"}],
+    "checks": [
+      {"query":"dhl & oslo & göteborg & oslo1 & ^oslo & !oslo","terms":[[0,"dhl","filter",[0,1],[],false,0],[0,"oslo","filter",[0,1],[],false,1],[0,"göteborg","filter",[0,1],[],false,2],[0,"oslo1","filter",[0,1],[],false,0],[0,"^oslo","filter",[0,1],[],false,0],[0,"!oslo","exclude",[0,1],[],false,0]]}
+    ]
+  },
+  {
+    "name": "what matched in a row",
+    "columns": [{"key":"name","name":"Namn"}, {"key":"city","name":"Ort"}, {"key":"hidden","name":"Dold","namedOnly":true}],
+    "rows": [
+      ["Goteborg","Göteborg","Göteborg"],
+      ["till Göteborg",null,"8"],
+      ["DHL","Oslo","9"]
+    ],
+    "checks": [
+      {"query":"goteborg","hits":[[0,0,0,"direct",0],[0,0,1,"loose",0],[1,0,0,"loose",0]]},
+      {"query":"dold:göteborg","hits":[[0,0,2,"direct",0]]},
+      {"query":"dhl & oslo | dold < 9","hits":[[1,2,2,"direct",0],[2,0,0,"direct",0],[2,1,1,"direct",0]]},
+      {"name":"an excluded term has no hits","query":"!oslo & dhl","hits":[[2,1,0,"direct",0]]},
+      {"name":"a term that only marks","query":"~oslo","hits":[[2,0,1,"direct",0]]},
+      {"name":"typos when no row matches","query":"gotebrog","hits":[[0,0,0,"typo",1],[0,0,1,"typo",1],[1,0,0,"typo",1]]},
+      {"name":"a missing value is before everything","query":"ort < 1","hits":[[1,0,1,"direct",0]]},
+      {"query":"^dhl$","hits":[[2,0,0,"direct",0]]},
+      {"query":"dhl","type":"notEquals","hits":[[0,0,0,"direct",0],[0,0,1,"direct",0],[1,0,0,"direct",0],[2,0,1,"direct",0]]},
+      {"query":"","hits":[]}
+    ]
+  }
+]

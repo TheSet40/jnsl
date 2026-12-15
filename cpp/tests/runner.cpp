@@ -104,6 +104,19 @@ search::SearchType searchTypeOf(const std::string &name) {
   throw std::runtime_error("Unknown search type: " + name);
 }
 
+search::Typos typosOf(const std::string &name) {
+  if (name == "always") {
+    return search::Typos::always;
+  }
+  if (name == "off") {
+    return search::Typos::off;
+  }
+  if (name != "fallback") {
+    throw std::runtime_error("Unknown typos: " + name);
+  }
+  return search::Typos::fallback;
+}
+
 /// The text as plain (p), written (m) and wildcard (w) segments, each as the hex of its bytes.
 std::string segments(const search::Highlight &highlight, std::string_view text) {
   if (!highlight) {
@@ -138,20 +151,69 @@ std::string joined(const std::vector<std::string> &items) {
   return written.empty() ? "=" : written;
 }
 
+std::string indexes(const std::vector<std::size_t> &items) {
+  std::string written;
+  for (const std::size_t item : items) {
+    written += (written.empty() ? "" : ".") + std::to_string(item);
+  }
+  return written.empty() ? "-" : written;
+}
+
+std::string described(const search::Query &query, std::string_view text) {
+  std::vector<std::string> terms;
+  for (const search::TermDescription &term : query.describe()) {
+    const std::string kind = term.kind == search::TermKind::mark ? "mark" : term.kind == search::TermKind::exclude ? "exclude" : "filter";
+    terms.push_back(std::to_string(term.part) + ":" + hex(text.substr(term.start, term.end - term.start)) + ":" + kind + ":" + indexes(term.columns)
+      + ":" + indexes(term.namedColumns) + ":" + (term.unknownColumn ? "1" : "0") + ":" + std::to_string(term.typos));
+  }
+  return joined(terms);
+}
+
+std::string explained(const search::Query &query, const std::vector<std::vector<Text>> &rows) {
+  const search::Query used = query.forRows(rows);
+  std::vector<std::string> hits;
+  for (std::size_t index = 0; index < rows.size(); index++) {
+    for (const search::Hit &hit : used.explain(rows[index])) {
+      const std::string match = hit.match == search::Match::typo ? "typo" : hit.match == search::Match::loose ? "loose" : "direct";
+      hits.push_back(std::to_string(index) + ":" + std::to_string(hit.term) + ":" + std::to_string(hit.column) + ":" + match + ":" + std::to_string(hit.typos));
+    }
+  }
+  return joined(hits);
+}
+
+std::string ranked(const search::Query &query, const std::vector<std::vector<Text>> &rows) {
+  std::vector<std::string> found;
+  for (const search::Ranked &row : query.rank(rows)) {
+    found.push_back(std::to_string(row.row) + ":" + std::to_string(row.column) + ":" + bitsOf(row.similarity));
+  }
+  return (query.forRows(rows).findsTypos() ? "1 " : "0 ") + joined(found);
+}
+
 std::string answer(const std::vector<std::string> &fields, const std::vector<search::Column> &columns, const std::vector<std::vector<Text>> &rows, const search::Options &options) {
   const std::string &kind = fields.at(0);
   // UTF-16 that is not Unicode cannot be a byte string.
   if (fields.at(1) == "u") {
     return "SKIP";
   }
-  const bool literal = kind == "LM" || kind == "LX";
-  if (kind == "M" || kind == "LM" || kind == "X" || kind == "LX") {
+  const bool literal = kind[0] == 'L';
+  const std::string check = literal ? kind.substr(1) : kind;
+  if (check == "M" || check == "X" || check == "K" || check == "D" || check == "E") {
+    const std::string text = requiredText(fields.at(literal ? 3 : 2));
     const search::Query query = literal
-      ? search::Query::literal(requiredText(fields.at(3)), searchTypeOf(fields.at(2)), columns, options)
-      : search::Query(requiredText(fields.at(2)), columns, options);
+      ? search::Query::literal(text, searchTypeOf(fields.at(2)), columns, options)
+      : search::Query(text, columns, options);
+    if (check == "K") {
+      return kind + " " + ranked(query, rows);
+    }
+    if (check == "D") {
+      return kind + " " + described(query, text);
+    }
+    if (check == "E") {
+      return kind + " " + explained(query, rows);
+    }
     std::vector<std::string> found;
     for (std::size_t index = 0; index < rows.size(); index++) {
-      if (kind == "M" || kind == "LM") {
+      if (check == "M") {
         if (query.matches(rows[index])) {
           found.push_back(std::to_string(index));
         }
@@ -163,7 +225,7 @@ std::string answer(const std::vector<std::string> &fields, const std::vector<sea
   }
   if (kind == "H") {
     const Text columnKey = textOf(fields.at(3));
-    const search::Query query(requiredText(fields.at(2)), columns);
+    const search::Query query(requiredText(fields.at(2)), columns, options);
     const search::Highlight highlight = columnKey.has_value() ? query.highlight(*columnKey) : query.highlight();
     return "H " + segments(highlight, requiredText(fields.at(4)));
   }
@@ -187,7 +249,7 @@ std::string answer(const std::vector<std::string> &fields, const std::vector<sea
 std::string answers(std::istream &cases) {
   std::vector<search::Column> columns;
   std::vector<std::vector<Text>> rows;
-  // How the group's queries rank: the defaults, or what a "W" line says.
+  // How the group's queries search and rank: the defaults, or what "W" and "T" lines say.
   search::Options options;
   std::string output;
   std::string line;
@@ -207,6 +269,8 @@ std::string answers(std::istream &cases) {
       options = search::Options();
     } else if (kind == "W") {
       options.looseWeight = doubleOf(fields.at(1));
+    } else if (kind == "T") {
+      options.typos = typosOf(fields.at(1));
     } else if (kind == "C") {
       columns.push_back({requiredText(fields.at(1)), textOf(fields.at(2)), fields.at(3) == "1", doubleOf(fields.at(4))});
     } else if (kind == "R") {

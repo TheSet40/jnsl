@@ -8,7 +8,7 @@ as every other language of the library ([spec/search.md](../spec/search.md)). No
 ```rust
 use std::cmp::Ordering;
 
-use jnsl::search::{compare_text, split_query, Column, Highlight, Options, Query, Ranked, SearchType};
+use jnsl::search::{compare_text, split_query, Column, Highlight, Hit, Match, Options, Query, Ranked, SearchType};
 
 // The columns describe a row's values, in order.
 let columns = [
@@ -40,8 +40,20 @@ assert_eq!(ranked.iter().map(|ranked| ranked.row).collect::<Vec<_>>(), [0, 1]);
 // optional spacing is multiplied by the loose weight: 0.9 unless the options say otherwise.
 let similarity = |query: &Query| query.score(&rows[1]).unwrap().similarity;
 assert!(similarity(&Query::compile("göteborg", &columns)) > similarity(&Query::compile("goteborg", &columns)));
-let same = Options { loose_weight: 1.0 };
+let same = Options { loose_weight: 1.0, ..Options::default() };
 assert_eq!(similarity(&Query::compile_with("goteborg", &columns, &same)), similarity(&Query::compile("göteborg", &columns)));
+
+// When no row matches, `rank` searches again for rows written almost as the query. `for_rows` gives the query for it, so
+// that scores, marks and explanations agree; `Options::typos` is `Fallback`, `Always` (also for one row) or `Off`.
+let misspelled = Query::compile("gotebrog", &columns);
+assert!(!misspelled.matches(&rows[1]));
+assert_eq!(misspelled.rank(&rows).len(), 1);
+let used = misspelled.for_rows(&rows);
+assert!(used.finds_typos() && used.matches(&rows[1]));
+
+// What matched in a row, and what a query searches: here a column that does not exist, so it is searched as text.
+assert_eq!(used.explain(&rows[1]), [Hit { term: 0, column: 0, kind: Match::Typo(1) }]);
+assert!(Query::compile("nmae:dhl", &columns).describe()[0].unknown_column);
 
 // Mark what a query found in a column's text. Positions are byte offsets.
 let text = "DHL Express Oslo";

@@ -505,6 +505,11 @@ typedef struct pattern {
   size_t plain_count;
   /* Whether a search remembers where it failed (remembers_failures). */
   bool remembers;
+  /* What a typo match compares (set_typos): the plain form of each written character, and OPTIONAL_SPACE. */
+  const int32_t *typo_units;
+  size_t typo_unit_count;
+  /* The most typos a match may have; 0 for a pattern that is only matched as written. */
+  size_t most_typos;
 } pattern;
 
 /* A term matches when any of its patterns matches one of its columns, or, `negated`, when none does. */
@@ -514,6 +519,10 @@ typedef struct term {
   bool negated;
   /* Written with a leading "~" (or in a query that begins with "~~"): marked and ranked, but never removes a row. */
   bool mark_only;
+  /* Written with a name ("cty:oslo", "cty < 5") that is not one of the columns, so searched as text. */
+  bool unknown_column;
+  /* Where the term is in the query text. */
+  range source;
 } term;
 
 static const bool NOT_A_WILDCARD[] = { false };
@@ -1875,7 +1884,56 @@ static pattern pattern_of(search_type type, column_list columns) {
   created.plain_runs = NULL;
   created.plain_count = 0;
   created.remembers = false;
+  created.typo_units = NULL;
+  created.typo_unit_count = 0;
+  created.most_typos = 0;
   return created;
+}
+
+/* In a pattern's `typo_units`: whitespace the value may have here, or not. */
+#define OPTIONAL_SPACE (-1)
+/* The fewest written characters a match may have one typo in, and two. */
+#define ONE_TYPO_FROM 4
+#define TWO_TYPOS_FROM 8
+
+/* A unit as typos are counted: without case and accent. */
+static int32_t plain_unit(int32_t folded) {
+  return folded < 0x80 ? folded : fold(strip_accents(folded));
+}
+
+/*
+ * The pattern's `typo_units` and `most_typos`. Only plain text has typos: an anchor, a wildcard or a search type
+ * asks for exactly what is written, and one digit more or less is another number.
+ */
+static void set_typos(memory *owner, pattern *built) {
+  if (built->type != TYPE_CONTAINS) {
+    return;
+  }
+  /* The text's characters, with the optional spaces of the elements between them. */
+  int32_t *units = memory_allocate(owner, built->element_count, sizeof(int32_t));
+  if (units == NULL) {
+    return;
+  }
+  size_t written = 0;
+  size_t at = 0;
+  for (size_t index = 0; index < built->element_count; index++) {
+    if (built->elements[index].kind == KIND_SPACES) {
+      units[index] = OPTIONAL_SPACE;
+      continue;
+    }
+    while (at < built->text.length && is_whitespace(built->text.items[at])) {
+      at++;
+    }
+    if (at == built->text.length || (built->text.items[at] >= 0x30 && built->text.items[at] <= 0x39)) {
+      return;
+    }
+    units[index] = plain_unit(built->text.items[at]);
+    written++;
+    at++;
+  }
+  built->typo_units = units;
+  built->typo_unit_count = built->element_count;
+  built->most_typos = written >= TWO_TYPOS_FROM ? 2 : written >= ONE_TYPO_FROM ? 1 : 0;
 }
 
 /* A pattern as it is put together, piece by piece:
@@ -1997,6 +2055,7 @@ static pattern build_pattern(memory *owner, span marked, bool starts_with, bool 
   built.required = required_text(owner, built.elements, built.element_count, &built.required_length);
   set_plain(owner, &built);
   built.remembers = remembers_failures(built.elements, built.element_count);
+  set_typos(owner, &built);
   return built;
 }
 
@@ -2038,6 +2097,16 @@ typedef struct comparison_term {
   relation relation;
   span operand;
 } comparison_term;
+
+/* Whether this can be the name of a column: text without markers that is more than whitespace. */
+static bool can_name(memory *owner, span name) {
+  for (size_t index = 0; index < name.length; index++) {
+    if (name.items[index] < 0) {
+      return false;
+    }
+  }
+  return normalize_name(owner, name).length > 0;
+}
 
 /* `name < value`, with or without a colon after the name, the name starting at `from`: the shortest name that fits. */
 static bool comparison_from(span body, size_t from, comparison_term *found) {
@@ -2161,6 +2230,7 @@ static bool parse_term(memory *owner, span source, const parsed_column *columns,
   }
   parsed->negated = negated;
   parsed->pattern_count = 1;
+  parsed->unknown_column = false;
 
   /* A comparison: only when the name before the operator is a column. */
   bool has_marker = false;
@@ -2187,6 +2257,7 @@ static bool parse_term(memory *owner, span source, const parsed_column *columns,
         parsed->patterns[0].comparison = comparison_of(owner, compared.relation, operand);
         return true;
       }
+      parsed->unknown_column = can_name(owner, compared.name);
     }
   }
 
@@ -2202,8 +2273,10 @@ static bool parse_term(memory *owner, span source, const parsed_column *columns,
     return true;
   }
   const bool columns_only = body.items[0] == 0x5c;
-  const column_list named = named_columns(owner, slice(body, columns_only ? 1 : 0, colon), columns, column_count);
+  const span name = slice(body, columns_only ? 1 : 0, colon);
+  const column_list named = named_columns(owner, name, columns, column_count);
   if (named.length == 0) {
+    parsed->unknown_column = parsed->unknown_column || can_name(owner, name);
     return true;
   }
   const span value = trim_marked(slice(body, colon + 1, body.length));
@@ -2288,6 +2361,9 @@ struct jnsl_search_query {
   bool blank;
   /* See jnsl_search_options. */
   double loose_weight;
+  bool finds_typos;
+  /* The same query finding typos, in this one's memory; NULL when there is none (jnsl_search_with_typos). */
+  const jnsl_search_query *with_typos;
 };
 
 static const parsed_column *parse_columns(memory *owner, const jnsl_search_column *columns, size_t column_count) {
@@ -2309,8 +2385,11 @@ static const parsed_column *parse_columns(memory *owner, const jnsl_search_colum
   return parsed;
 }
 
-/* A query for these columns, still without parts; NULL when memory has run out. */
+/* A query for these columns, still without parts; NULL for options that are none, and when memory has run out. */
 static jnsl_search_query *new_query(memory *owner, const jnsl_search_column *columns, size_t column_count, const jnsl_search_options *options) {
+  if (options != NULL && ((int)options->typos < (int)JNSL_SEARCH_TYPOS_FALLBACK || (int)options->typos > (int)JNSL_SEARCH_TYPOS_OFF)) {
+    return NULL;
+  }
   jnsl_search_query *query = memory_allocate(owner, 1, sizeof(jnsl_search_query));
   const parsed_column *parsed = parse_columns(owner, columns, column_count);
   if (query == NULL || parsed == NULL) {
@@ -2322,7 +2401,39 @@ static jnsl_search_query *new_query(memory *owner, const jnsl_search_column *col
   query->column_count = column_count;
   query->blank = true;
   query->loose_weight = options == NULL ? JNSL_SEARCH_LOOSE_WEIGHT : options->loose_weight;
+  query->finds_typos = options != NULL && options->typos == JNSL_SEARCH_TYPOS_ALWAYS;
+  query->with_typos = NULL;
   return query;
+}
+
+/* Whether a term of the query may match with typos. */
+static bool can_have_typos(const jnsl_search_query *query) {
+  for (size_t index = 0; index < query->part_count; index++) {
+    for (size_t tested = 0; tested < query->parts[index].term_count; tested++) {
+      const term *current = &query->parts[index].terms[tested];
+      for (size_t each = 0; !current->negated && each < current->pattern_count; each++) {
+        if (current->patterns[each].most_typos > 0) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/* Gives a finished query whose fallback is typos the one that finds them. */
+static void set_with_typos(memory *owner, jnsl_search_query *query, const jnsl_search_options *options) {
+  const bool falls_back = options == NULL || options->typos == JNSL_SEARCH_TYPOS_FALLBACK;
+  if (!falls_back || !can_have_typos(query)) {
+    return;
+  }
+  jnsl_search_query *tolerant = memory_allocate(owner, 1, sizeof(jnsl_search_query));
+  if (tolerant != NULL) {
+    *tolerant = *query;
+    tolerant->memory = NO_MEMORY;
+    tolerant->finds_typos = true;
+    query->with_typos = tolerant;
+  }
 }
 
 /* The query as the owner of everything that was allocated for it; NULL, with nothing kept, when memory ran out. */
@@ -2342,7 +2453,7 @@ jnsl_search_query *jnsl_search_compile(const char *query_text, size_t length, co
 jnsl_search_query *jnsl_search_compile_with_options(const char *query_text, size_t length, const jnsl_search_column *columns, size_t column_count, const jnsl_search_options *options) {
   memory owner = NO_MEMORY;
   jnsl_search_query *query = new_query(&owner, columns, column_count, options);
-  const text decoded = decode(&owner, query_text, length, false);
+  const text decoded = decode(&owner, query_text, length, true);
   const span units = raw_of(&decoded);
   const size_t range_count = split_parts(units, NULL, 0);
   range *ranges = memory_allocate(&owner, range_count, sizeof(range));
@@ -2364,7 +2475,8 @@ jnsl_search_query *jnsl_search_compile_with_options(const char *query_text, size
     split_terms(part_units, sources, source_count);
     size_t term_count = 0;
     for (size_t source = 0; source < source_count; source++) {
-      const span trimmed = trim_units(slice(part_units, sources[source].start, sources[source].end));
+      const range place = trimmed_range(part_units, sources[source].start, sources[source].end);
+      const span trimmed = slice(part_units, place.start, place.end);
       /* A leading "~" marks the term without filtering; "~~" at the start of the query does so for every term. */
       size_t tildes = 0;
       while (tildes < trimmed.length && trimmed.items[tildes] == 0x7e) {
@@ -2376,6 +2488,8 @@ jnsl_search_query *jnsl_search_compile_with_options(const char *query_text, size
       const span source_units = trim_units(slice(trimmed, tildes, trimmed.length));
       if (parse_term(&owner, source_units, query->columns, query->column_count, &terms[term_count])) {
         terms[term_count].mark_only = every_term_marks_only || tildes > 0;
+        terms[term_count].source.start = decoded.offsets[ranges[index].start + place.start];
+        terms[term_count].source.end = decoded.offsets[ranges[index].start + place.end];
         term_count++;
       }
     }
@@ -2388,6 +2502,9 @@ jnsl_search_query *jnsl_search_compile_with_options(const char *query_text, size
   query->parts = parts;
   query->part_count = part_count;
   query->blank = range_count == 0;
+  if (!owner.failed) {
+    set_with_typos(&owner, query, options);
+  }
   return finished_query(&owner, query);
 }
 
@@ -2418,7 +2535,7 @@ jnsl_search_query *jnsl_search_compile_literal_with_options(const char *query_te
   }
   memory owner = NO_MEMORY;
   jnsl_search_query *query = new_query(&owner, columns, column_count, options);
-  const text decoded = decode(&owner, query_text, length, false);
+  const text decoded = decode(&owner, query_text, length, true);
   const span units = raw_of(&decoded);
   const size_t range_count = split_parts(units, NULL, 0);
   range *ranges = memory_allocate(&owner, range_count, sizeof(range));
@@ -2463,16 +2580,23 @@ jnsl_search_query *jnsl_search_compile_literal_with_options(const char *query_te
       set_plain(&owner, &plain);
     }
     plain.remembers = remembers_failures(plain.elements, plain.element_count);
+    set_typos(&owner, &plain);
     terms[index].patterns[0] = plain;
     terms[index].pattern_count = 1;
     terms[index].negated = false;
     terms[index].mark_only = false;
+    terms[index].unknown_column = false;
+    terms[index].source.start = decoded.offsets[ranges[index].start];
+    terms[index].source.end = decoded.offsets[ranges[index].end];
     parts[index].terms = &terms[index];
     parts[index].term_count = 1;
   }
   query->parts = parts;
   query->part_count = range_count;
   query->blank = range_count == 0;
+  if (!owner.failed) {
+    set_with_typos(&owner, query, options);
+  }
   return finished_query(&owner, query);
 }
 
@@ -2497,6 +2621,144 @@ size_t jnsl_search_split_query(const char *query, size_t length, jnsl_search_ran
   }
   memory_release(&owner);
   return count;
+}
+
+/* --------------------------------------------------------------------------------------------------------------------
+ * Typos: a value that has almost what was written. */
+
+/* A bit for each letter a-z; 0 for any other unit. */
+static uint32_t letter_bit(int32_t unit) {
+  return unit >= 0x61 && unit <= 0x7a ? (uint32_t)1 << (unit - 0x61) : 0;
+}
+
+static size_t least(size_t a, size_t b) {
+  return a < b ? a : b;
+}
+
+typedef struct typo_match {
+  size_t typos;
+  size_t start;
+  size_t end;
+} typo_match;
+
+/*
+ * The part of the value that is the pattern's text with the fewest typos, at most `most_typos`; false without one.
+ * Of those with as few, the one that starts first, and of those the longest. A typo is a character missing, added,
+ * replaced by another that is not whitespace, or swapped with the one after it.
+ *
+ * A table with a row per written character and a column per position: the fewest typos, then the first start, of the
+ * text so far ending there. Both are one number, typos * width + start, so the lower number is the better match.
+ */
+static bool find_typos(memory *owner, const pattern *searching, const text *value, typo_match *found_match) {
+  const size_t most = searching->most_typos;
+  const size_t length = value->length;
+  const size_t width = length + 1;
+  if (most == 0 || width > SIZE_MAX / (most + 3)) {
+    return false;
+  }
+  /* Every written letter that the value does not have anywhere is a typo of its own: this rules most values out. */
+  uint32_t letters = 0;
+  for (size_t index = 0; index < length; index++) {
+    letters |= letter_bit(plain_unit(value->folded[index]));
+  }
+  size_t missing = 0;
+  for (size_t index = 0; index < searching->typo_unit_count; index++) {
+    if ((letter_bit(searching->typo_units[index]) & ~letters) != 0) {
+      missing++;
+    }
+  }
+  if (missing > most) {
+    return false;
+  }
+  int32_t *plain = memory_allocate(owner, length, sizeof(int32_t));
+  size_t *before_last = memory_allocate(owner, width, sizeof(size_t));
+  size_t *last = memory_allocate(owner, width, sizeof(size_t));
+  size_t *current = memory_allocate(owner, width, sizeof(size_t));
+  if (plain == NULL || before_last == NULL || last == NULL || current == NULL) {
+    return false;
+  }
+  for (size_t index = 0; index < length; index++) {
+    plain[index] = plain_unit(value->folded[index]);
+  }
+  for (size_t position = 0; position <= length; position++) {
+    last[position] = position;
+  }
+  const size_t too_many = (most + 1) * width;
+  bool last_fits = true;
+  int32_t before = OPTIONAL_SPACE;
+  for (size_t index = 0; index < searching->typo_unit_count; index++) {
+    const int32_t unit = searching->typo_units[index];
+    /* What is too many stays it, so no number grows past too_many + width. */
+    current[0] = least(unit == OPTIONAL_SPACE ? last[0] : last[0] + width, too_many);
+    bool fits = current[0] < too_many;
+    for (size_t position = 1; position <= length; position++) {
+      const int32_t unit_there = plain[position - 1];
+      size_t best = last[position];
+      if (unit == OPTIONAL_SPACE) {
+        if (current[position - 1] < best && is_whitespace(unit_there)) {
+          best = current[position - 1];
+        }
+      } else {
+        /* The character missing in the value, or one added there. */
+        best = least(best, current[position - 1]) + width;
+        if (unit_there == unit) {
+          best = least(best, last[position - 1]);
+        } else if (last[position - 1] + width < best && !is_whitespace(unit_there)) {
+          best = last[position - 1] + width;
+        }
+        if (position > 1 && unit_there == before && plain[position - 2] == unit) {
+          best = least(best, before_last[position - 2] + width);
+        }
+      }
+      current[position] = least(best, too_many);
+      fits = fits || best < too_many;
+    }
+    /* A row comes from the two before it, so nothing fits after two that do not. */
+    if (!fits && !last_fits) {
+      return false;
+    }
+    last_fits = fits;
+    size_t *reused = before_last;
+    before_last = last;
+    last = current;
+    current = reused;
+    before = unit;
+  }
+  size_t best = too_many;
+  for (size_t position = 0; position <= length; position++) {
+    if (last[position] < too_many && last[position] <= best) {
+      best = last[position];
+      found_match->end = position;
+    }
+  }
+  found_match->typos = best / width;
+  found_match->start = best % width;
+  return best < too_many;
+}
+
+const jnsl_search_query *jnsl_search_with_typos(const jnsl_search_query *query) {
+  return query->with_typos;
+}
+
+bool jnsl_search_finds_typos(const jnsl_search_query *query) {
+  return query->finds_typos;
+}
+
+/* The values of the row at `index` of rows that follow one another. */
+static const jnsl_search_value *row_values_at(const jnsl_search_value *values, size_t value_count, size_t index) {
+  return value_count == 0 ? NULL : values + index * value_count;
+}
+
+const jnsl_search_query *jnsl_search_for_rows(const jnsl_search_query *query, const jnsl_search_value *values, size_t row_count, size_t value_count) {
+  if (query->with_typos == NULL) {
+    return query;
+  }
+  for (size_t index = 0; index < row_count; index++) {
+    if (jnsl_search_matches(query, row_values_at(values, value_count, index), value_count)) {
+      return query;
+    }
+  }
+  return query->with_typos;
 }
 
 /* --------------------------------------------------------------------------------------------------------------------
@@ -2584,6 +2846,23 @@ static bool test_pattern(const pattern *tested, row *searched, size_t column) {
 }
 
 /*
+ * The first pattern and column where a term that is not negated matches with typos; NULL without one.
+ */
+static const pattern *find_term_typos(const term *tested, const jnsl_search_query *query, row *searched, size_t column_count, size_t *column, typo_match *match) {
+  for (size_t index = 0; index < tested->pattern_count; index++) {
+    const pattern *current = &tested->patterns[index];
+    for (size_t each = 0; current->most_typos > 0 && each < column_count; each++) {
+      const text *value = searches_column(current, query, each) ? text_at(searched, each) : NULL;
+      if (value != NULL && find_typos(&searched->memory, current, value, match)) {
+        *column = each;
+        return current;
+      }
+    }
+  }
+  return NULL;
+}
+
+/*
  * Whether the term matches the row. A row is read with its columns: one that has fewer values than there are columns
  * has missing values for the rest.
  */
@@ -2597,7 +2876,9 @@ static bool term_matches(const term *tested, const jnsl_search_query *query, row
       }
     }
   }
-  return tested->negated;
+  size_t typo_column = 0;
+  typo_match typos = { 0, 0, 0 };
+  return tested->negated || (query->finds_typos && find_term_typos(tested, query, searched, count, &typo_column, &typos) != NULL);
 }
 
 bool jnsl_search_matches(const jnsl_search_query *query, const jnsl_search_value *values, size_t value_count) {
@@ -2625,6 +2906,25 @@ typedef struct score {
   size_t column;
   double similarity;
 } score;
+
+/* How alike the value and a match in it, from unit `start` up to `end`, are. */
+static double span_similarity(const text *value, size_t start, size_t end) {
+  const double length = (double)value->length;
+  const double matched = (double)(end - start) / length;
+  if (start == 0) {
+    return 0.9 + matched * 0.1;
+  }
+  if (value->raw[start - 1] == 0x20) {
+    return 0.8 + matched * 0.2;
+  }
+  const double base = 0.7 + matched * 0.3;
+  const double penalty = ((double)start / length) * 0.5;
+  const double lowered = base * (1.0 - penalty);
+  return lowered > 0.3 ? lowered : 0.3;
+}
+
+/* Below the lowest similarity of any other match (0.3 times the default loose weight). */
+#define TYPO_WEIGHT 0.25
 
 /*
  * How alike the value and what the pattern found in it are: 1 for the value itself, less the less of it matched and
@@ -2668,21 +2968,7 @@ static double similarity_of(memory *owner, const pattern *matching, const text *
         start = find(&loose, start + 1, &end);
       }
     }
-    if (start == NONE) {
-      similarity = 0.3;
-    } else {
-      const double matched = (double)(end - start) / length;
-      if (start == 0) {
-        similarity = 0.9 + matched * 0.1;
-      } else if (value->raw[start - 1] == 0x20) {
-        similarity = 0.8 + matched * 0.2;
-      } else {
-        const double base = 0.7 + matched * 0.3;
-        const double penalty = ((double)start / length) * 0.5;
-        const double lowered = base * (1.0 - penalty);
-        similarity = lowered > 0.3 ? lowered : 0.3;
-      }
-    }
+    similarity = start == NONE ? 0.3 : span_similarity(value, start, end);
   }
   return direct_start != NONE ? similarity : similarity * loose_weight;
 }
@@ -2710,6 +2996,17 @@ static bool score_filtering_term(const term *scored, const jnsl_search_query *qu
         return true;
       }
     }
+  }
+  typo_match typos = { 0, 0, 0 };
+  size_t column = 0;
+  const pattern *almost = query->finds_typos ? find_term_typos(scored, query, searched, query->column_count, &column, &typos) : NULL;
+  if (almost != NULL) {
+    /* As another match at its place, less the larger a share of the text is typos. */
+    const double right = 1.0 - (double)typos.typos / (double)almost->text.length;
+    const double similarity = span_similarity(text_at(searched, column), typos.start, typos.end) * right * TYPO_WEIGHT;
+    found->column = column;
+    found->similarity = similarity * query->columns[column].weight;
+    return true;
   }
   return false;
 }
@@ -2783,17 +3080,132 @@ static int compare_ranked(const void *a, const void *b) {
 size_t jnsl_search_rank(const jnsl_search_query *query, const jnsl_search_value *values, size_t row_count, size_t value_count, jnsl_search_ranked *ranked) {
   size_t count = 0;
   for (size_t row = 0; row < row_count; row++) {
-    const jnsl_search_value *row_values = value_count == 0 ? NULL : values + row * value_count;
+    const jnsl_search_value *row_values = row_values_at(values, value_count, row);
     jnsl_search_ranked *found = &ranked[count];
     if (jnsl_search_score(query, row_values, value_count, &found->column, &found->similarity)) {
       found->row = row;
       count++;
     }
   }
+  if (count == 0 && query->with_typos != NULL) {
+    return jnsl_search_rank(query->with_typos, values, row_count, value_count, ranked);
+  }
   if (count > 1) {
     qsort(ranked, count, sizeof *ranked, compare_ranked);
   }
   return count;
+}
+
+/* --------------------------------------------------------------------------------------------------------------------
+ * Telling what a query searches, and what it found in a row. */
+
+size_t jnsl_search_describe(const jnsl_search_query *query, jnsl_search_term *terms, size_t capacity) {
+  size_t count = 0;
+  for (size_t index = 0; index < query->part_count; index++) {
+    for (size_t each = 0; each < query->parts[index].term_count; each++) {
+      const term *current = &query->parts[index].terms[each];
+      if (count < capacity) {
+        jnsl_search_term *described = &terms[count];
+        described->part = index;
+        described->text = current->source;
+        described->kind = current->mark_only ? JNSL_SEARCH_MARK : current->negated ? JNSL_SEARCH_EXCLUDE : JNSL_SEARCH_FILTER;
+        described->unknown_column = current->unknown_column;
+        described->typos = 0;
+        for (size_t tried = 0; query->finds_typos && !current->negated && tried < current->pattern_count; tried++) {
+          if (current->patterns[tried].most_typos > described->typos) {
+            described->typos = current->patterns[tried].most_typos;
+          }
+        }
+      }
+      count++;
+    }
+  }
+  return count;
+}
+
+size_t jnsl_search_term_columns(const jnsl_search_query *query, size_t described, bool named, size_t *columns, size_t capacity) {
+  size_t first = 0;
+  for (size_t index = 0; index < query->part_count; index++) {
+    const part *current = &query->parts[index];
+    if (described - first >= current->term_count) {
+      first += current->term_count;
+      continue;
+    }
+    const term *asked = &current->terms[described - first];
+    size_t count = 0;
+    for (size_t column = 0; column < query->column_count; column++) {
+      /* Only a term's first pattern can be for named columns. */
+      bool searched = searches_column(&asked->patterns[0], query, column) && (!named || asked->patterns[0].columns != NULL);
+      if (!searched && !named && asked->pattern_count > 1) {
+        searched = searches_column(&asked->patterns[1], query, column);
+      }
+      if (searched) {
+        if (count < capacity) {
+          columns[count] = column;
+        }
+        count++;
+      }
+    }
+    return count;
+  }
+  return 0;
+}
+
+/* How the term matches the row's value in this column, by its first pattern that does; false when none does. */
+static bool hit_of(const term *tested, const jnsl_search_query *query, row *searched, size_t column, jnsl_search_hit *hit) {
+  hit->column = column;
+  hit->typos = 0;
+  for (size_t index = 0; index < tested->pattern_count; index++) {
+    const pattern *current = &tested->patterns[index];
+    if (!searches_column(current, query, column) || !test_pattern(current, searched, column)) {
+      continue;
+    }
+    hit->match = JNSL_SEARCH_DIRECT;
+    if (!current->compares && !current->inverted) {
+      matcher strict = matcher_of(&searched->memory, current->strict, current->strict_count, current->longest_exclusion, current->remembers, text_at(searched, column));
+      size_t end = NONE;
+      if (find(&strict, 0, &end) == NONE) {
+        hit->match = JNSL_SEARCH_LOOSE;
+      }
+    }
+    return true;
+  }
+  const text *value = query->finds_typos ? text_at(searched, column) : NULL;
+  for (size_t index = 0; value != NULL && index < tested->pattern_count; index++) {
+    typo_match typos = { 0, 0, 0 };
+    if (searches_column(&tested->patterns[index], query, column) && find_typos(&searched->memory, &tested->patterns[index], value, &typos)) {
+      hit->match = JNSL_SEARCH_TYPO;
+      hit->typos = typos.typos;
+      return true;
+    }
+  }
+  return false;
+}
+
+size_t jnsl_search_explain(const jnsl_search_query *query, const jnsl_search_value *values, size_t value_count, jnsl_search_hit *hits, size_t capacity) {
+  block room[CALL_ROOM_BLOCKS];
+  row searched = row_of(memory_in(room, CALL_ROOM_BLOCKS), values, value_count);
+  size_t count = 0;
+  size_t described = 0;
+  for (size_t index = 0; index < query->part_count; index++) {
+    for (size_t each = 0; each < query->parts[index].term_count; each++) {
+      const term *current = &query->parts[index].terms[each];
+      for (size_t column = 0; !current->negated && column < query->column_count; column++) {
+        jnsl_search_hit hit;
+        hit.term = described;
+        if (hit_of(current, query, &searched, column, &hit)) {
+          if (count < capacity) {
+            hits[count] = hit;
+          }
+          count++;
+        }
+      }
+      described++;
+    }
+  }
+  const bool answered = !searched.memory.failed;
+  memory_release(&searched.memory);
+  return answered ? count : 0;
 }
 
 /* --------------------------------------------------------------------------------------------------------------------
@@ -2806,6 +3218,8 @@ struct jnsl_search_highlight {
   size_t pattern_count;
   comparison *comparisons;
   size_t comparison_count;
+  /* Whether a pattern that a text does not have is marked where the text has it with typos. */
+  bool finds_typos;
 };
 
 #define MIN_MARKED_LENGTH 2
@@ -2839,6 +3253,7 @@ static pattern copy_pattern(memory *owner, const pattern *copied) {
   copy.elements = copy_elements(owner, copied->elements, copied->element_count);
   copy.wildcards = copy_items(owner, copied->wildcards, copied->piece_count, sizeof(bool));
   copy.text = copy_units(owner, copied->text);
+  copy.typo_units = copy_items(owner, copied->typo_units, copied->typo_unit_count, sizeof(int32_t));
   if (copied->columns != NULL) {
     copy.columns = copy_items(owner, copied->columns, copied->column_count, sizeof(size_t));
   }
@@ -2857,6 +3272,7 @@ static struct jnsl_search_highlight *new_highlight(memory *owner, size_t capacit
   marked->pattern_count = 0;
   marked->comparisons = comparisons;
   marked->comparison_count = 0;
+  marked->finds_typos = false;
   return marked;
 }
 
@@ -2892,6 +3308,7 @@ struct jnsl_search_highlight *jnsl_search_highlight(const jnsl_search_query *que
   if (marked == NULL) {
     return finished_highlight(&owner, NULL);
   }
+  marked->finds_typos = query->finds_typos;
   for (size_t index = 0; index < query->part_count; index++) {
     for (size_t marking = 0; marking < query->parts[index].term_count; marking++) {
       const term *current = &query->parts[index].terms[marking];
@@ -3034,6 +3451,44 @@ static void find_marks(memory *owner, const struct jnsl_search_highlight *marked
   }
 }
 
+/* In the text's order: no two marks overlap. */
+static int compare_marks(const void *a, const void *b) {
+  const jnsl_search_mark *left = a;
+  const jnsl_search_mark *right = b;
+  return left->start < right->start ? -1 : (left->start > right->start ? 1 : 0);
+}
+
+/*
+ * Adds the place of each pattern that matches nowhere in the text but does with typos, unless something there is
+ * marked already. `found` has every mark so far, and room for one more per pattern.
+ */
+static void add_typo_marks(memory *owner, const struct jnsl_search_highlight *marked, const text *value, mark_list *found) {
+  for (size_t index = 0; index < marked->pattern_count; index++) {
+    const pattern *candidate = &marked->patterns[index];
+    if (candidate->most_typos == 0) {
+      continue;
+    }
+    matcher search = matcher_of(owner, candidate->elements, candidate->element_count, candidate->longest_exclusion, candidate->remembers, value);
+    size_t match_end = NONE;
+    typo_match typos = { 0, 0, 0 };
+    if (find(&search, 0, &match_end) != NONE || !find_typos(owner, candidate, value, &typos)) {
+      continue;
+    }
+    const size_t start = value->offsets[typos.start];
+    const size_t end = value->offsets[typos.end];
+    bool is_free = true;
+    for (size_t each = 0; each < found->count; each++) {
+      is_free = is_free && (found->items[each].end <= start || found->items[each].start >= end);
+    }
+    if (is_free) {
+      add_mark(found, start, end, false);
+    }
+  }
+  if (found->count > 1) {
+    qsort(found->items, found->count, sizeof(jnsl_search_mark), compare_marks);
+  }
+}
+
 size_t jnsl_search_marks(const struct jnsl_search_highlight *highlight, const char *marked_text, size_t length, jnsl_search_mark *marks, size_t capacity) {
   if (highlight == NULL) {
     return 0;
@@ -3055,7 +3510,7 @@ size_t jnsl_search_marks(const struct jnsl_search_highlight *highlight, const ch
     }
   }
   mark_list found = { marks, capacity, 0 };
-  if (!owner.failed && (marking_count > 0 || highlight->comparison_count > 0)) {
+  if (!owner.failed && (marking_count > 0 || highlight->comparison_count > 0 || highlight->finds_typos)) {
     const text value = decode(&owner, marked_text, length, true);
     size_t *bounds = memory_allocate(&owner, most_pieces + 1, sizeof(size_t));
     for (size_t index = 0; index < marking_count; index++) {
@@ -3064,6 +3519,19 @@ size_t jnsl_search_marks(const struct jnsl_search_highlight *highlight, const ch
     }
     if (!owner.failed) {
       find_marks(&owner, highlight, &value, markings, marking_count, bounds, &found);
+    }
+    if (!owner.failed && highlight->finds_typos) {
+      /* Every mark is needed to add to them: found again, with room for all. */
+      const size_t most = found.count + highlight->pattern_count;
+      mark_list all = { memory_allocate(&owner, most, sizeof(jnsl_search_mark)), most, 0 };
+      if (all.items != NULL) {
+        find_marks(&owner, highlight, &value, markings, marking_count, bounds, &all);
+        add_typo_marks(&owner, highlight, &value, &all);
+        found.count = all.count;
+        if (least(all.count, capacity) > 0) {
+          memcpy(marks, all.items, least(all.count, capacity) * sizeof(jnsl_search_mark));
+        }
+      }
     }
   }
   const bool answered = !owner.failed;
