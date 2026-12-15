@@ -96,4 +96,4 @@ Announce which step you are starting.
 - always use curly braces for all control flow statements, even if they are single
 - always use camelcase when naming things,
 - always write code and comments in english
-- always follow semver for versioning.
+- always follow semantic versioning.
