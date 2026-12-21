@@ -93,6 +93,10 @@ for (const line of readFileSync(casesPath, "utf8").split("\n")) {
     options.typos = fields[1];
     continue;
   }
+  if (kind === "S") {
+    options.separators = fields[1];
+    continue;
+  }
   if (kind === "C") {
     columns.push({ key: value(fields[1]), name: value(fields[2]), namedOnly: fields[3] === "1", weight: Buffer.from(fields[4], "hex").readDoubleBE(0) });
     continue;

@@ -1,0 +1,178 @@
+[
+  {
+    "name": "separators as written (the default): a hyphen or underscore is a character",
+    "columns": [{"key":"name","name":"Namn"}, {"key":"record","name":"Post"}, {"key":"class","name":"Klass"}],
+    "rows": [
+      ["X-wing Squadron","X_Wing_Squadron","fighter squadron"],
+      ["TIE Fighter Squadron","TIE_Fighter_Squadron","fighter squadron"],
+      ["Imperial II Star Destroyer","Imperial_II_Star_Destroyer","capital"],
+      ["Mon Calamari MC80","MC80","capital"],
+      ["PostNord Lager","PostNord_Lager",""]
+    ],
+    "checks": [
+      {"query":"xwing","matches":[]},
+      {"query":"x-wing","matches":[0]},
+      {"query":"tie fighter","matches":[1]},
+      {"query":"tiefighter","matches":[]},
+      {"query":"post nord","matches":[4]}
+    ]
+  },
+  {
+    "name": "separators ignored: whitespace, underscore and hyphen are optional between written characters",
+    "separators": "ignore",
+    "columns": [{"key":"name","name":"Namn"}, {"key":"record","name":"Post"}, {"key":"class","name":"Klass"}],
+    "rows": [
+      ["X-wing Squadron","X_Wing_Squadron","fighter squadron"],
+      ["TIE Fighter Squadron","TIE_Fighter_Squadron","fighter squadron"],
+      ["Imperial II Star Destroyer","Imperial_II_Star_Destroyer","capital"],
+      ["Mon Calamari MC80","MC80","capital"],
+      ["PostNord Lager","PostNord_Lager",""],
+      ["Göteborg","Goteborg","port"],
+      [null,"",""]
+    ],
+    "checks": [
+      {"query":"xwing","matches":[0]},
+      {"query":"x wing","matches":[0]},
+      {"query":"x-wing","matches":[0]},
+      {"query":"x_wing","matches":[0]},
+      {"query":"XWing","matches":[0]},
+      {"query":"tiefighter","matches":[1]},
+      {"query":"tie fighter","matches":[1]},
+      {"query":"tie_fighter","matches":[1]},
+      {"query":"stardestroyer","matches":[2]},
+      {"query":"star destroyer","matches":[2]},
+      {"query":"mc 80","matches":[3]},
+      {"query":"mc-80","matches":[3]},
+      {"query":"post nord","matches":[4]},
+      {"query":"postnord","matches":[4]},
+      {"query":"goteborg","matches":[5]},
+      {"query":"xwingx","matches":[]},
+      {"query":"wing squadron","matches":[0]},
+      {"query":"xwing & squad","matches":[0]},
+      {"query":"xwing | tiefighter","matches":[0,1]},
+      {"query":"!xwing","matches":[1,2,3,4,5,6]},
+      {"query":"^xwing","matches":[0]},
+      {"query":"^wing","matches":[]},
+      {"query":"squadron$","matches":[0,1]},
+      {"query":"^mc80$","matches":[3]},
+      {"query":"x%squad","matches":[0]},
+      {"query":"x*squad","matches":[0]},
+      {"query":"imp*destroyer","matches":[2]},
+      {"query":"star*!defender","matches":[2]},
+      {"query":"star*!destroyer","matches":[]},
+      {"query":"name:xwing","matches":[0]},
+      {"query":"\\name:xwing","matches":[0]},
+      {"query":"class:fighter & xwing","matches":[0]},
+      {"query":"~xwing","matches":[0,1,2,3,4,5,6]},
+      {"query":"-xwing","matches":[0]},
+      {"query":"-wing","matches":[]},
+      {"query":"\\-wing","matches":[]},
+      {"query":" - ","matches":[0,1,2,3,4,5,6]},
+      {"query":"xwing","scores":[[0,0,0.8460000000000001]]},
+      {"query":"x-wing","scores":[[0,0,0.9400000000000001]]},
+      {"query":"tie fighter","scores":[[1,0,0.9550000000000001]]},
+      {"query":"tiefighter","scores":[[1,0,0.8595]]},
+      {"query":"wing","scores":[[0,0,0.8533333333333334]]},
+      {"query":"fighter","scores":[[0,2,0.94375],[1,0,0.87]]},
+      {"query":"destroyer","scores":[[2,0,0.8692307692307693]]},
+      {"query":"xwing","type":"contains","matches":[0]},
+      {"query":"xwing","type":"equals","matches":[]},
+      {"query":"xwingsquadron","type":"equals","matches":[0]},
+      {"query":"xwing","type":"startsWith","matches":[0]},
+      {"query":"squadron","type":"endsWith","matches":[0,1]},
+      {"query":"xwing","type":"notEquals","matches":[0,1,2,3,4,5,6]},
+      {"query":"xwing","type":"contains","scores":[[0,0,0.8460000000000001]]},
+      {"name":"a list ranked at once","query":"xwing","ranked":{"typos":false,"scores":[[0,0,0.8460000000000001]]}},
+      {"query":"xwing","hits":[[0,0,0,"loose",0],[0,0,1,"loose",0]]},
+      {"query":"x-wing & squad","terms":[[0,"x-wing","filter",[0,1,2],[],false,0],[0,"squad","filter",[0,1,2],[],false,0]]},
+      {"query":"xwing","column":"name","text":"X-wing Squadron","marks":[["X-wing","written"],[" Squadron","plain"]]},
+      {"query":"xwing","column":"record","text":"X_Wing_Squadron","marks":[["X_Wing","written"],["_Squadron","plain"]]},
+      {"query":"x-wing","column":"name","text":"The X wing Squadron","marks":[["The ","plain"],["X wing","written"],[" Squadron","plain"]]},
+      {"query":"x%squad","column":"name","text":"X-wing Squadron","marks":[["X","written"],["-wing ","wildcard"],["Squad","written"],["ron","plain"]]}
+    ]
+  },
+  {
+    "name": "separators ignored, direct matches ranked as written",
+    "looseWeight": 1,
+    "separators": "ignore",
+    "columns": [{"key":"name","name":"Namn"}],
+    "rows": [
+      ["X-wing"],
+      ["X_Wing"],
+      ["Xwing"],
+      ["x wing"]
+    ],
+    "checks": [
+      {"query":"x-wing","scores":[[0,0,1],[1,0,1],[2,0,1],[3,0,1]]},
+      {"query":"xwing","scores":[[0,0,1],[1,0,1],[2,0,1],[3,0,1]]},
+      {"query":"X_Wing","scores":[[0,0,1],[1,0,1],[2,0,1],[3,0,1]]}
+    ]
+  },
+  {
+    "name": "separators ignored, typos",
+    "separators": "ignore",
+    "columns": [{"key":"name","name":"Namn"}],
+    "rows": [
+      ["Star Destroyer"],
+      ["Star_Destroyer"],
+      ["Stardestroyer"],
+      ["Venator"],
+      ["X-wing"]
+    ],
+    "checks": [
+      {"query":"star destroer","ranked":{"typos":true,"scores":[[0,0,0.23076923076923078],[2,0,0.23076923076923078],[1,0,0.21153846153846154]]}},
+      {"query":"stardestroer","ranked":{"typos":true,"scores":[[2,0,0.22916666666666666],[0,0,0.20833333333333334],[1,0,0.20833333333333334]]}},
+      {"query":"venatr","ranked":{"typos":true,"scores":[[3,0,0.20833333333333334]]}},
+      {"query":"x wng","ranked":{"typos":true,"scores":[]}},
+      {"query":"xwing","matches":[4]}
+    ]
+  },
+  {
+    "name": "separators ignored, always finding typos",
+    "typos": "always",
+    "separators": "ignore",
+    "columns": [{"key":"name","name":"Namn"}],
+    "rows": [
+      ["Star Destroyer"],
+      ["Star_Destroyer"],
+      ["Venator"],
+      ["X-wing"],
+      ["Z95 Headhunter"]
+    ],
+    "checks": [
+      {"query":"star destroer","scores":[[0,0,0.23076923076923078],[1,0,0.21153846153846154]]},
+      {"query":"x wng","scores":[]},
+      {"query":"headhunter","scores":[[4,0,0.942857142857143]]}
+    ]
+  },
+  {
+    "name": "separators ignored, values that need care",
+    "separators": "ignore",
+    "columns": [{"key":"v","name":"V"}, {"key":"t","name":"T"}],
+    "rows": [
+      ["- - -","_"],
+      ["a-b","a_b"],
+      ["  ab","ab  "],
+      ["12-05","2026-12-05"],
+      ["Ünï-cödé","UNI_CODE"],
+      ["ab","a b"]
+    ],
+    "checks": [
+      {"query":"ab","matches":[1,2,5]},
+      {"query":"a b","matches":[1,2,5]},
+      {"query":"a-b","matches":[1,2,5]},
+      {"query":"^ab","matches":[1,2,5]},
+      {"query":"ab$","matches":[1,2,5]},
+      {"query":"^ab$","matches":[1,2,5]},
+      {"query":"1205","matches":[3]},
+      {"query":"unicode","matches":[4]},
+      {"query":"ünï-cödé","matches":[4]},
+      {"query":"t < 2026-12-06","matches":[3]},
+      {"query":"_","matches":[0,1,2,3,4,5]},
+      {"query":"a_","matches":[1,2,5]},
+      {"query":"ab","scores":[[1,0,0.9],[2,0,0.9],[5,0,1]]},
+      {"query":"a b","scores":[[1,0,0.9],[2,0,0.81],[5,0,0.9]]},
+      {"query":"abc","column":"v","text":"ab-c","marks":[["ab-c","written"]]}
+    ]
+  }
+]

@@ -32,6 +32,9 @@ literal except:
 
 There is no way to write a literal `|`.
 
+A query may be compiled so that **separators are ignored** (section 14): whitespace, `_` and `-` are then optional between
+any two written characters, so `xwing`, `x wing` and `x-wing` all find `X-wing` and `X_Wing`.
+
 When no row of a list matches, the list is searched again with **typos** (section 12): `skelelf` finds Skellefteå.
 
 ## 2. Text
@@ -129,6 +132,11 @@ list has any marker; else `equals` if `startsWith` and `endsWith`; else `startsW
    else just `fold(c)`. An alternative is a sequence of items; an item is a folded code point, matching a value unit
    `v` when `fold(v)` equals it, or *one whitespace unit*; the empty alternative always succeeds, covering no unit
    (so an accented letter in the query is optional).
+4. **Separators ignored** (section 14) changes steps 2 and 3 for the loose form only: a run of whitespace, `_` or `-`
+   units in the written text is one element *optional separators* (any number of separator units, whitespace, `_` or `-`,
+   as many as possible first), and one such element also stands between every two written characters that have no
+   element between them; at an implied space (step 1) it replaces the *optional whitespace*, and a separator run that
+   is already there takes the place of the one that would be added. The strict form is as written, separators included.
 
 Written text with no elements is a piece that always succeeds, covering no unit, at its place.
 
@@ -240,7 +248,7 @@ similarity(pattern, value), with `L` the value's length, `T` the pattern text's 
    without any, `0.3`. With `start` and `end` of that match and `matched = (end − start) / L`:
 
    - `start = 0`: `0.9 + matched × 0.1`
-   - the unit before `start` is U+0020: `0.8 + matched × 0.2`
+   - the unit before `start` is U+0020 (with separators ignored: whitespace, `_` or `-`): `0.8 + matched × 0.2`
    - else `max(0.3, (0.7 + matched × 0.3) × (1 − (start / L) × 0.5))`
 3. If the value has no direct match, multiply by the query's **loose weight**.
 
@@ -303,7 +311,9 @@ A query is compiled with one of three ways to find typos: `fallback` (the defaul
 **Which patterns.** Only a pattern of search type `contains` without an ASCII digit in its text may have typos. Its
 written characters are its text's units that are not whitespace; with 4–7 of them it may have **1** typo, from 8 **2**,
 with fewer none. Each is compared in its plain form, `fold(strip(fold(c)))`, with the value's units in theirs. Where the
-pattern has *optional whitespace*, also an implied one, the value may have any whitespace.
+pattern has *optional whitespace*, also an implied one, the value may have any whitespace. With separators ignored (section
+14), an *optional separators* element stands for that only where a separator was written (a value's `_` or `-` there is a
+typo, as in section 14), and the written characters and the swapped pairs are those of the text without separators.
 
 **A typo** is one of: a written character that the value lacks; a unit of the value that is not written (whitespace too);
 a written character in place of which the value has another unit that is not whitespace; two written characters next to
@@ -337,3 +347,25 @@ default loose weight and equal column weights this is below every other match.
 row's value there, whether or not the row matches. The first pattern that searches the column and matches the value tells how:
 **direct** when the value has a direct match, and always for a comparison and `notEquals`; else **loose**. Without one, in a
 query that finds typos, the first pattern that has a typo match there: **typo**, with how many typos.
+
+## 14. Separators
+
+An option of compiling a query, `separators`: `literal` (when not given) or `ignore`. `literal` is everything above.
+
+With `ignore`, whitespace, `_` and `-` do not have to be written: the loose form of a pattern (section 5, step 4) has an
+element *optional separators* between every two written characters, so a value's separators are free wherever the query
+has none, and a separator written in the query stands for any run of them (or none). A search type, a column term, a
+wildcard, an exclusion, `^`/`$` and marks work as before, on those elements:
+
+- **Direct matches.** The strict form keeps every character as written, so `x-wing` is a direct match of `X-wing` and
+  `xwing` is a loose one (it ranks by the loose weight; with 1, as a direct one).
+- **Leading `-`.** A `-` at the start of a term is `^` (section 4), whatever the option; a `-` after that is a separator.
+- **Comparisons** (section 6) and alphabetical order are not changed: the value is compared as it is.
+- **Marks** (section 9) cover from the first written character found to the last, separators between them included, and
+  not the separators around the match.
+- **Typos** (section 12): the written characters are the text's units that are not separators; a value's separator is a
+  typo unless the query wrote one at that place (then it, like any whitespace, may be absent or another separator run).
+  So `star destroer` finds `Star_Destroyer` with two typos, `stardestroer` the same value with two.
+- **A single character** has no element between its characters: `x` finds every `x`.
+- **Speed.** Separators between every character are more elements to match: JavaScript and PHP do not use their `RegExp`
+  and PCRE fast paths for such a pattern, and the others match as they do for any pattern.

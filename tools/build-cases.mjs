@@ -101,6 +101,7 @@ function bitsOf(number) {
 
 const KINDS = { plain: "p", written: "m", wildcard: "w" };
 const TYPOS = ["fallback", "always", "off"];
+const SEPARATORS = ["literal", "ignore"];
 const SEARCH_TYPES = ["contains", "equals", "notEquals", "startsWith", "endsWith"];
 
 function segmentsLine(marks) {
@@ -155,7 +156,7 @@ async function record(group, check) {
   const search = await loadReference();
   const columns = group.columns ?? [];
   const rows = (group.rows ?? []).map((row) => row.map(jsValue));
-  const options = { looseWeight: group.looseWeight, typos: group.typos };
+  const options = { looseWeight: group.looseWeight, typos: group.typos, separators: group.separators };
   const compile = () => check.type ? search.compileLiteral(jsValue(check.query), check.type, columns, options) : search.compile(jsValue(check.query), columns, options);
   if (check.matches === "?") {
     const query = compile();
@@ -290,6 +291,12 @@ for (const file of readdirSync(casesDir).filter((name) => name.endsWith(".json")
       }
       cases.push(`T ${group.typos}`);
     }
+    if (group.separators !== undefined) {
+      if (!SEPARATORS.includes(group.separators)) {
+        throw new Error(`${file} › ${group.name}: unknown separators: ${group.separators}`);
+      }
+      cases.push(`S ${group.separators}`);
+    }
     for (const column of group.columns ?? []) {
       cases.push(`C ${token(column.key)} ${token(column.name ?? null)} ${column.namedOnly ? 1 : 0} ${bitsOf(column.weight ?? 1)}`);
     }
@@ -333,6 +340,9 @@ function formatCases(groups) {
     }
     if (group.typos !== undefined) {
       lines.push(`    "typos": ${one(group.typos)}`);
+    }
+    if (group.separators !== undefined) {
+      lines.push(`    "separators": ${one(group.separators)}`);
     }
     if (group.columns) {
       lines.push(`    "columns": [${group.columns.map(one).join(", ")}]`);

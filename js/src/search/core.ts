@@ -136,6 +136,11 @@ export function decode(text: string): Text {
   return { raw, folded, offsets };
 }
 
+/** A separator: whitespace, "_" or "-". Where separators are ignored (Options.separators), a value's may be skipped and a query's are optional. */
+function isSeparator(codePoint: number): boolean {
+  return codePoint === 0x5f || codePoint === 0x2d || isWhitespace(codePoint);
+}
+
 /** [start, end) of the units without the whitespace around them. */
 function trimmedRange(units: number[], start: number, end: number): [number, number] {
   while (start < end && isWhitespace(units[start])) {
@@ -168,6 +173,8 @@ const KIND_GREEDY = 3;
 const KIND_NOT_AFTER = 4;
 const KIND_START = 5;
 const KIND_END = 6;
+/** Like KIND_SPACES, but any run of separators: made only where separators are ignored. */
+const KIND_SEPARATORS = 7;
 
 /** In an alternative: one whitespace character. */
 const ANY_WHITESPACE = -1;
@@ -224,6 +231,8 @@ interface Pattern {
   comparison: Comparison | null;
   /** A value matches when the elements do not (the literal notEquals). */
   inverted: boolean;
+  /** Separators are ignored (Options.separators): the elements have KIND_SEPARATORS between written characters, and no RegExp searches. */
+  separators: boolean;
   /**
    * The elements with every written character standing only for itself, whatever its case: no accent
    * alternatives, no optional or implied spacing. A match of these is a direct match.
@@ -317,7 +326,7 @@ function isUpper(codePoint: number): boolean {
  * Written text as elements: camel case counts as words ("orderVikt" is "order Vikt"), any whitespace is optional
  * whitespace, and every character finds its accent alternatives.
  */
-function literalElements(written: number[], strict: boolean): Element[] {
+function literalElements(written: number[], strict: boolean, separators: boolean): Element[] {
   const elements: Element[] = [];
   let spaced = false;
   for (let index = 0; index < written.length; index++) {
@@ -329,15 +338,20 @@ function literalElements(written: number[], strict: boolean): Element[] {
       elements.push(char);
       continue;
     }
-    if (isWhitespace(codePoint)) {
+    if (separators ? isSeparator(codePoint) : isWhitespace(codePoint)) {
       if (!spaced) {
-        elements.push(element(KIND_SPACES));
+        elements.push(element(separators ? KIND_SEPARATORS : KIND_SPACES));
         spaced = true;
       }
       continue;
     }
     if (index > 0 && isUpper(codePoint) && isLowerOrDigit(written[index - 1])) {
-      elements.push(element(KIND_SPACES));
+      if (!spaced || !separators) {
+        elements.push(element(separators ? KIND_SEPARATORS : KIND_SPACES));
+      }
+    } else if (separators && !spaced && elements.length > 0) {
+      // Where separators are ignored, a value's may stand between any two written characters.
+      elements.push(element(KIND_SEPARATORS));
     }
     spaced = false;
     const char = element(KIND_CHAR);
@@ -414,11 +428,11 @@ function run(elements: Element[], text: Text, start: number, positions: number[]
         alternative++;
       }
       tried[index] = alternative;
-    } else if (current.kind === KIND_SPACES) {
-      // tried: the end to try next, from the most whitespace down to none.
+    } else if (current.kind === KIND_SPACES || current.kind === KIND_SEPARATORS) {
+      // tried: the end to try next, from the most whitespace (or separators) down to none.
       if (entering) {
         let most = position;
-        while (most < length && isWhitespace(text.folded[most])) {
+        while (most < length && (current.kind === KIND_SPACES ? isWhitespace(text.folded[most]) : isSeparator(text.folded[most]))) {
           most++;
         }
         tried[index] = most;
@@ -671,7 +685,7 @@ function remembersFailures(elements: Element[]): boolean {
     if (current.kind === KIND_LAZY || current.kind === KIND_GREEDY) {
       return true;
     }
-    if (current.kind === KIND_SPACES || (current.kind === KIND_CHAR && current.alternatives.some((alternative) => alternative.length !== current.alternatives[0].length))) {
+    if (current.kind === KIND_SPACES || current.kind === KIND_SEPARATORS || (current.kind === KIND_CHAR && current.alternatives.some((alternative) => alternative.length !== current.alternatives[0].length))) {
       varying++;
       if (varying >= MOST_VARYING) {
         return true;
@@ -847,7 +861,7 @@ const MOST_FAST_WILDCARD_LENGTH = 1000;
 
 /** Pattern.fastLongest: which values, if any, the pattern's RegExps search. */
 function setFast(pattern: Pattern): void {
-  if (pattern.elements.length > MOST_FAST_ELEMENTS || pattern.strict.length > MOST_FAST_ELEMENTS) {
+  if (pattern.separators || pattern.elements.length > MOST_FAST_ELEMENTS || pattern.strict.length > MOST_FAST_ELEMENTS) {
     return;
   }
   let wildcards = 0;
@@ -869,7 +883,7 @@ function setFast(pattern: Pattern): void {
   let varying = 0;
   for (let index = 0; index < elements.length; index++) {
     const current = elements[index];
-    if (current.kind === KIND_SPACES || (current.kind === KIND_CHAR && current.alternatives.some((alternative) => alternative.length !== current.alternatives[0].length))) {
+    if (current.kind === KIND_SPACES || current.kind === KIND_SEPARATORS || (current.kind === KIND_CHAR && current.alternatives.some((alternative) => alternative.length !== current.alternatives[0].length))) {
       varying++;
     }
   }
@@ -1808,13 +1822,13 @@ function emptyPiece(): Element[] {
   return [nothing];
 }
 
-function newPattern(searchType: SearchType, columns: number[] | null): Pattern {
-  return { elements: [], wildcards: [], text: [], searchType, columns, comparison: null, inverted: false, strict: [], required: "", plain: [], plainRuns: [], remembers: false, fastLongest: 0, fast: null, fastStrict: null, chains: false, chain: null, strictChain: null, fastPieces: null, fastReadsToEnd: true, fastOrUnfit: null, searched: [], typoUnits: [], mostTypos: 0 };
+function newPattern(searchType: SearchType, columns: number[] | null, separators = false): Pattern {
+  return { elements: [], wildcards: [], text: [], searchType, columns, comparison: null, inverted: false, separators, strict: [], required: "", plain: [], plainRuns: [], remembers: false, fastLongest: 0, fast: null, fastStrict: null, chains: false, chain: null, strictChain: null, fastPieces: null, fastReadsToEnd: true, fastOrUnfit: null, searched: [], typoUnits: [], mostTypos: 0 };
 }
 
 /** A term's text (code points and markers) as a pattern in `columns`. */
-function buildPattern(text: number[], startsWith: boolean, endsWith: boolean, columns: number[] | null): Pattern {
-  const pattern = newPattern(SearchType.contains, columns);
+function buildPattern(text: number[], startsWith: boolean, endsWith: boolean, columns: number[] | null, separators: boolean): Pattern {
+  const pattern = newPattern(SearchType.contains, columns, separators);
   // A piece: its elements as the search matches them, and as a direct match has them.
   const addPiece = (elements: Element[], strict: Element[], wildcard: boolean) => {
     elements[0].piece = pattern.wildcards.length;
@@ -1827,8 +1841,8 @@ function buildPattern(text: number[], startsWith: boolean, endsWith: boolean, co
     }
   };
   const addWritten = (written: number[]) => {
-    const elements = literalElements(written, false);
-    addPiece(elements.length > 0 ? elements : emptyPiece(), literalElements(written, true), false);
+    const elements = literalElements(written, false, separators);
+    addPiece(elements.length > 0 ? elements : emptyPiece(), literalElements(written, true, separators), false);
     for (let index = 0; index < written.length; index++) {
       pattern.text.push(fold(written[index]));
     }
@@ -1859,7 +1873,7 @@ function buildPattern(text: number[], startsWith: boolean, endsWith: boolean, co
       const excluded = trimUnits(parts[index + 1]);
       if (excluded.length > 0) {
         const notAfter = element(KIND_NOT_AFTER);
-        notAfter.excluded = literalElements(excluded, false);
+        notAfter.excluded = literalElements(excluded, false, separators);
         const strict = element(KIND_NOT_AFTER);
         strict.excluded = notAfter.excluded;
         addPiece([notAfter], [strict], false);
@@ -1944,7 +1958,7 @@ function newTerm(patterns: Pattern[], negated: boolean, unknownColumn: boolean):
 }
 
 /** null for a term that asks for nothing (yet), e.g. "^" or "prio:". */
-function parseTerm(source: number[], columns: ParsedColumn[]): Term | null {
+function parseTerm(source: number[], columns: ParsedColumn[], separators: boolean): Term | null {
   // A leading "-" is "^"; a trailing "@", "£" or "€" is "$".
   let startsWith = source.length > 0 && source[0] === 0x2d;
   const lastUnit = source.length > 0 ? source[source.length - 1] : 0;
@@ -2046,7 +2060,7 @@ function parseTerm(source: number[], columns: ParsedColumn[]): Term | null {
     }
   }
 
-  const anywhere = buildPattern(body, startsWith, endsWith, null);
+  const anywhere = buildPattern(body, startsWith, endsWith, null, separators);
   let colon = -1;
   for (let unit = 0; unit < body.length && colon < 0; unit++) {
     if (body[unit] === 0x3a) {
@@ -2068,7 +2082,7 @@ function parseTerm(source: number[], columns: ParsedColumn[]): Term | null {
   if (excluded.length === 0) {
     return null;
   }
-  const inColumns = buildPattern(excluded, startsWith, endsWith, named);
+  const inColumns = buildPattern(excluded, startsWith, endsWith, named, separators);
   if (valueNegated) {
     return newTerm([inColumns], !negated, false);
   }
@@ -2149,8 +2163,27 @@ export const Typos = {
 } as const;
 export type Typos = (typeof Typos)[keyof typeof Typos];
 
+/** What a query does with the separators of a value and of what was written: whitespace, "_" and "-". */
+export const Separators = {
+  /** As written: only whitespace is optional ("post nord" finds PostNord, "x-wing" needs the hyphen). */
+  literal: "literal",
+  /** Optional between any two written characters, so "xwing", "x wing" and "x-wing" all find "X_Wing" and "X-wing". */
+  ignore: "ignore",
+} as const;
+export type Separators = (typeof Separators)[keyof typeof Separators];
+
+function separatorsOf(options: Options | undefined): boolean {
+  const separators = options?.separators ?? Separators.literal;
+  if (!Object.prototype.hasOwnProperty.call(Separators, separators)) {
+    throw new RangeError(`Not a way to treat separators: ${String(separators)}`);
+  }
+  return separators === Separators.ignore;
+}
+
 /** How a query searches and ranks. */
 export interface Options {
+  /** What separators are: `literal` (when not given) or `ignore`. */
+  separators?: Separators;
   /** When typos are found: `fallback` (when not given), `always` or `off`. */
   typos?: Typos;
   /**
@@ -2201,6 +2234,7 @@ function newQuery(parts: Term[][], parsedColumns: ParsedColumn[], columns: reado
 
 /** The query in the search syntax. `columns` describes a row's values in order. */
 export function compile(query: string, columns: readonly Column[], options?: Options): Query {
+  const separators = separatorsOf(options);
   const text = decode(query);
   const units = text.raw;
   const parsedColumns = parseColumns(columns);
@@ -2221,7 +2255,7 @@ export function compile(query: string, columns: readonly Column[], options?: Opt
       if (index === 0 && source === 0 && tildes >= 2) {
         everyTermMarksOnly = true;
       }
-      const term = parseTerm(trimUnits(trimmed.slice(tildes)), parsedColumns);
+      const term = parseTerm(trimUnits(trimmed.slice(tildes)), parsedColumns, separators);
       if (term !== null) {
         term.markOnly = everyTermMarksOnly || tildes > 0;
         term.start = text.offsets[start];
@@ -2244,13 +2278,14 @@ export function compileLiteral(query: string, searchType: LiteralSearchType, col
   if ((searchType as SearchType) === SearchType.regex || !Object.prototype.hasOwnProperty.call(SearchType, searchType)) {
     throw new RangeError(`Not a search type for plain text: ${String(searchType)}`);
   }
+  const separators = separatorsOf(options);
   const text = decode(query);
   const units = text.raw;
   const ranges = splitParts(units);
   const parts: Term[][] = [];
   for (let index = 0; index < ranges.length; index++) {
     const written = units.slice(ranges[index][0], ranges[index][1]);
-    const pattern = newPattern(searchType, null);
+    const pattern = newPattern(searchType, null, separators);
     pattern.wildcards = [false];
     pattern.text = foldAll(written);
     pattern.inverted = searchType === SearchType.notEquals;
@@ -2260,11 +2295,11 @@ export function compileLiteral(query: string, searchType: LiteralSearchType, col
       pattern.elements.push(element(KIND_START));
       pattern.strict.push(element(KIND_START));
     }
-    const elements = literalElements(written, false);
+    const elements = literalElements(written, false, separators);
     for (let unit = 0; unit < elements.length; unit++) {
       pattern.elements.push(elements[unit]);
     }
-    const strict = literalElements(written, true);
+    const strict = literalElements(written, true, separators);
     for (let unit = 0; unit < strict.length; unit++) {
       pattern.strict.push(strict[unit]);
     }
@@ -2328,7 +2363,14 @@ function setTypos(pattern: Pattern): void {
       units.push(OPTIONAL_SPACE);
       continue;
     }
-    while (at < pattern.text.length && isWhitespace(pattern.text[at])) {
+    if (pattern.elements[index].kind === KIND_SEPARATORS) {
+      // Between written characters only a value's separators may stand; what was written as one is optional space.
+      if (at < pattern.text.length && isSeparator(pattern.text[at])) {
+        units.push(OPTIONAL_SPACE);
+      }
+      continue;
+    }
+    while (at < pattern.text.length && (pattern.separators ? isSeparator(pattern.text[at]) : isWhitespace(pattern.text[at]))) {
       at++;
     }
     if (at === pattern.text.length || (pattern.text[at] >= 0x30 && pattern.text[at] <= 0x39)) {
@@ -2743,19 +2785,19 @@ function similarityOf(pattern: Pattern, row: Row, column: number, looseWeight: n
       similarity = 0.3;
     } else {
       const before = span[0] === 0 ? 0 : fast !== null ? fast.charCodeAt(span[0] - 1) : decoded.raw[span[0] - 1];
-      similarity = spanSimilarity(span[0], span[1], length, before);
+      similarity = spanSimilarity(span[0], span[1], length, before, pattern.separators);
     }
   }
   return direct !== null ? similarity : similarity * looseWeight;
 }
 
 /** How alike a value of this length and a match in it are; `before` is the unit before the match. */
-function spanSimilarity(start: number, end: number, length: number, before: number): number {
+function spanSimilarity(start: number, end: number, length: number, before: number, separators: boolean): number {
   const matched = (end - start) / length;
   if (start === 0) {
     return 0.9 + matched * 0.1;
   }
-  if (before === 0x20) {
+  if (before === 0x20 || (separators && isSeparator(before))) {
     return 0.8 + matched * 0.2;
   }
   const base = 0.7 + matched * 0.3;
@@ -2770,7 +2812,7 @@ const TYPO_WEIGHT = 0.25;
 function typoSimilarity(pattern: Pattern, match: TypoMatch, text: Text): number {
   const before = match.start === 0 ? 0 : text.raw[match.start - 1];
   const right = 1 - match.typos / pattern.text.length;
-  return spanSimilarity(match.start, match.end, text.raw.length, before) * right * TYPO_WEIGHT;
+  return spanSimilarity(match.start, match.end, text.raw.length, before, pattern.separators) * right * TYPO_WEIGHT;
 }
 
 function scoreTerm(term: Term, query: Query, row: Row): Score | null {
@@ -3047,8 +3089,8 @@ export function literalHighlight(query: string): Highlight | null {
       continue;
     }
     const pattern = newPattern(SearchType.contains, null);
-    pattern.elements = literalElements(written, false);
-    pattern.strict = literalElements(written, true);
+    pattern.elements = literalElements(written, false, false);
+    pattern.strict = literalElements(written, true, false);
     pattern.wildcards = [false];
     pattern.text = foldAll(written);
     pattern.elements[0].piece = 0;
