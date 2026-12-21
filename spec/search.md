@@ -318,7 +318,9 @@ typo, as in section 14), and the written characters and the swapped pairs are th
 **A typo** is one of: a written character that the value lacks; a unit of the value that is not written (whitespace too);
 a written character in place of which the value has another unit that is not whitespace; two written characters next to
 each other, without optional whitespace between them, that the value has next to each other the other way round (neither
-is part of another typo).
+is part of another typo). With separators ignored (section 14) a unit of the value that is whitespace, `_` or `-`, and
+comes after a written character is not a typo, whatever the query wrote: it is skipped, and a separator written in the
+query stands for any run of them (or none).
 
 The **typo match** of a pattern in a value is the part of the value that is the text with the fewest typos, if those are
 no more than the pattern may have; of several such parts the one that starts first, and of those the longest.
@@ -363,9 +365,9 @@ wildcard, an exclusion, `^`/`$` and marks work as before, on those elements:
 - **Comparisons** (section 6) and alphabetical order are not changed: the value is compared as it is.
 - **Marks** (section 9) cover from the first written character found to the last, separators between them included, and
   not the separators around the match.
-- **Typos** (section 12): the written characters are the text's units that are not separators; a value's separator is a
-  typo unless the query wrote one at that place (then it, like any whitespace, may be absent or another separator run).
-  So `star destroer` finds `Star_Destroyer` with two typos, `stardestroer` the same value with two.
+- **Typos** (section 12): the written characters are the text's units that are not separators, and a value's separators
+  cost nothing: `xwng` finds `X-wing` with one typo (the missing `i`), `star destroer` finds `Star_Destroyer` with one.
+  A typo match may end after separators it skipped, as it may end after any unit that costs nothing.
 - **A single character** has no element between its characters: `x` finds every `x`.
 - **Speed.** Separators between every character are more elements to match: JavaScript and PHP do not use their `RegExp`
   and PCRE fast paths for such a pattern, and the others match as they do for any pattern.

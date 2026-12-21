@@ -2410,6 +2410,8 @@ function typoMatch(pattern: Pattern, text: Text): TypoMatch | null {
   }
   const length = text.folded.length;
   const units = pattern.typoUnits;
+  // Where separators are ignored, a value's cost nothing between the characters matched, and a written one is any run of them.
+  const skipsSeparators = pattern.separators;
   const width = length + 1;
   const tooMany = (most + 1) * width;
   const value: number[] = new Array(length);
@@ -2447,7 +2449,7 @@ function typoMatch(pattern: Pattern, text: Text): TypoMatch | null {
       const found = value[position - 1];
       let best = last[position];
       if (unit === OPTIONAL_SPACE) {
-        if (current[position - 1] < best && isWhitespace(found)) {
+        if (current[position - 1] < best && (skipsSeparators ? isSeparator(found) : isWhitespace(found))) {
           best = current[position - 1];
         }
       } else {
@@ -2460,6 +2462,9 @@ function typoMatch(pattern: Pattern, text: Text): TypoMatch | null {
         }
         if (position > 1 && before !== OPTIONAL_SPACE && found === before && value[position - 2] === unit) {
           best = Math.min(best, beforeLast[position - 2] + width);
+        }
+        if (skipsSeparators && current[position - 1] < best && isSeparator(found)) {
+          best = current[position - 1];
         }
       }
       current[position] = best;

@@ -120,10 +120,10 @@
       ["X-wing"]
     ],
     "checks": [
-      {"query":"star destroer","ranked":{"typos":true,"scores":[[0,0,0.23076923076923078],[2,0,0.23076923076923078],[1,0,0.21153846153846154]]}},
-      {"query":"stardestroer","ranked":{"typos":true,"scores":[[2,0,0.22916666666666666],[0,0,0.20833333333333334],[1,0,0.20833333333333334]]}},
+      {"query":"star destroer","ranked":{"typos":true,"scores":[[0,0,0.23076923076923078],[1,0,0.23076923076923078],[2,0,0.23076923076923078]]}},
+      {"query":"stardestroer","ranked":{"typos":true,"scores":[[0,0,0.22916666666666666],[1,0,0.22916666666666666],[2,0,0.22916666666666666]]}},
       {"query":"venatr","ranked":{"typos":true,"scores":[[3,0,0.20833333333333334]]}},
-      {"query":"x wng","ranked":{"typos":true,"scores":[]}},
+      {"query":"x wng","ranked":{"typos":true,"scores":[[4,0,0.2]]}},
       {"query":"xwing","matches":[4]}
     ]
   },
@@ -140,8 +140,8 @@
       ["Z95 Headhunter"]
     ],
     "checks": [
-      {"query":"star destroer","scores":[[0,0,0.23076923076923078],[1,0,0.21153846153846154]]},
-      {"query":"x wng","scores":[]},
+      {"query":"star destroer","scores":[[0,0,0.23076923076923078],[1,0,0.23076923076923078]]},
+      {"query":"x wng","scores":[[3,0,0.2]]},
       {"query":"headhunter","scores":[[4,0,0.942857142857143]]}
     ]
   },
