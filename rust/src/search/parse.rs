@@ -82,20 +82,27 @@ impl Pattern {
 
     /// A piece of written text: its elements as the search matches them, and as a direct match has them.
     fn add_written(&mut self, written: &[i32]) {
+        let separators = self.separators;
         let first = self.elements.list.len();
-        self.elements.push_written(written, false);
+        self.elements.push_written(written, false, separators);
         if self.elements.list.len() == first {
             self.elements.push_nothing();
         }
-        self.strict.push_written(written, true);
+        self.strict.push_written(written, true, separators);
         self.begin_piece(first, false);
         self.text.extend(written.iter().map(|&unit| fold(unit)));
     }
 }
 
 /// A term's text (code points and markers) as a pattern in `columns`.
-fn build_pattern(text: &[i32], starts_with: bool, ends_with: bool, columns: Option<Vec<usize>>) -> Pattern {
-    let mut pattern = Pattern::new(PatternType::Contains, columns);
+fn build_pattern(
+    text: &[i32],
+    starts_with: bool,
+    ends_with: bool,
+    columns: Option<Vec<usize>>,
+    separators: bool,
+) -> Pattern {
+    let mut pattern = Pattern::new(PatternType::Contains, columns, separators);
 
     // The text between the markers: parts[0], then one part after each marker.
     let parts: Vec<&[i32]> = text.split(|&unit| unit < 0).collect();
@@ -114,7 +121,7 @@ fn build_pattern(text: &[i32], starts_with: bool, ends_with: bool, columns: Opti
             let excluded = trim_units(parts[index + 1]);
             if !excluded.is_empty() {
                 let mut elements = Elements::default();
-                elements.push_written(excluded, false);
+                elements.push_written(excluded, false, separators);
                 elements.finish();
                 pattern.add_piece([Kind::NotAfter(elements)], false);
             }
@@ -186,7 +193,7 @@ fn can_name(name: &[i32]) -> bool {
 }
 
 /// `None` for a term that asks for nothing (yet), e.g. "^" or "prio:".
-pub(crate) fn parse_term(source: &[i32], columns: &[ParsedColumn]) -> Option<Term> {
+pub(crate) fn parse_term(source: &[i32], columns: &[ParsedColumn], separators: bool) -> Option<Term> {
     // A leading "-" is "^"; a trailing "@", "£" or "€" is "$".
     let mut starts_with = source.first() == Some(&0x2d);
     let mut ends_with = matches!(source.last(), Some(0x40 | 0xa3 | 0x20ac));
@@ -273,7 +280,7 @@ pub(crate) fn parse_term(source: &[i32], columns: &[ParsedColumn]) -> Option<Ter
                 if operand.is_empty() {
                     return None;
                 }
-                let mut pattern = Pattern::new(PatternType::Equals, Some(named));
+                let mut pattern = Pattern::new(PatternType::Equals, Some(named), separators);
                 pattern.comparison = Some(Comparison::new(comparison.operator, operand));
                 return Some(Term::new(vec![pattern], negated));
             }
@@ -281,7 +288,7 @@ pub(crate) fn parse_term(source: &[i32], columns: &[ParsedColumn]) -> Option<Ter
         }
     }
 
-    let anywhere = build_pattern(body, starts_with, ends_with, None);
+    let anywhere = build_pattern(body, starts_with, ends_with, None, separators);
     let Some(colon) = body.iter().position(|&unit| unit == 0x3a) else {
         return Some(Term { unknown_column, ..Term::new(vec![anywhere], negated) });
     };
@@ -298,7 +305,7 @@ pub(crate) fn parse_term(source: &[i32], columns: &[ParsedColumn]) -> Option<Ter
     if excluded.is_empty() {
         return None;
     }
-    let in_columns = build_pattern(excluded, starts_with, ends_with, Some(named));
+    let in_columns = build_pattern(excluded, starts_with, ends_with, Some(named), separators);
     if value_negated {
         return Some(Term::new(vec![in_columns], !negated));
     }

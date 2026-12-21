@@ -42,7 +42,14 @@ func (pattern *termPattern) setTypos() {
 			units = append(units, optionalSpace)
 			continue
 		}
-		for at < len(pattern.text) && isWhitespace(pattern.text[at]) {
+		if pattern.elements[index].kind == kindSeparators {
+			// Between written characters only a value's separators may stand; what was written as one is optional space.
+			if at < len(pattern.text) && isSeparator(pattern.text[at]) {
+				units = append(units, optionalSpace)
+			}
+			continue
+		}
+		for at < len(pattern.text) && (pattern.separators && isSeparator(pattern.text[at]) || !pattern.separators && isWhitespace(pattern.text[at])) {
 			at++
 		}
 		if at == len(pattern.text) || isDigit(pattern.text[at]) {

@@ -24,6 +24,8 @@
 import * as core from "./core.ts";
 
 export { SearchType, Separators, Typos } from "./core.ts";
+export { syntaxGroups, syntaxTips } from "./syntax.ts";
+export type { SyntaxGroup, SyntaxTip } from "./syntax.ts";
 export type { Column, Highlight, Hit, LiteralSearchType, Mark, MatchKind, Options, Query, Ranked, Score, TermDescription, TermKind } from "./core.ts";
 export { compile, compileLiteral, describe, explain, forRows, highlight, marks, matches, rank, score, withTypos } from "./core.ts";
 

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use super::comparison::Comparison;
 use super::tables::ACCENTS;
-use super::text::{fold, is_whitespace};
+use super::text::{fold, is_separator, is_whitespace};
 use super::typos::TypoText;
 use super::SearchType;
 
@@ -17,6 +17,8 @@ pub(crate) enum Kind {
     /// The alternatives, tried in order: where they are in the elements' `alternatives`.
     Char(usize, usize),
     Spaces,
+    /// Like `Spaces`, but any run of separators: made only where separators are ignored.
+    Separators,
     Lazy,
     Greedy,
     /// What must not match anywhere from here on.
@@ -103,22 +105,28 @@ impl Elements {
     /// Written text as elements: camel case counts as words ("orderVikt" is "order Vikt"), any whitespace is
     /// optional whitespace, and every character finds its accent alternatives. `strict`: every character as it is
     /// written, only its case is free.
-    pub(crate) fn push_written(&mut self, written: &[i32], strict: bool) {
+    pub(crate) fn push_written(&mut self, written: &[i32], strict: bool, separators: bool) {
         let mut spaced = false;
+        let first = self.list.len();
         for (index, &code_point) in written.iter().enumerate() {
             if strict {
                 self.push_char(&[1, fold(code_point)]);
                 continue;
             }
-            if is_whitespace(code_point) {
+            if if separators { is_separator(code_point) } else { is_whitespace(code_point) } {
                 if !spaced {
-                    self.push(Kind::Spaces);
+                    self.push(if separators { Kind::Separators } else { Kind::Spaces });
                     spaced = true;
                 }
                 continue;
             }
             if index > 0 && is_upper(code_point) && is_lower_or_digit(written[index - 1]) {
-                self.push(Kind::Spaces);
+                if !spaced || !separators {
+                    self.push(if separators { Kind::Separators } else { Kind::Spaces });
+                }
+            } else if separators && !spaced && self.list.len() > first {
+                // Where separators are ignored, a value's may stand between any two written characters.
+                self.push(Kind::Separators);
             }
             spaced = false;
             let folded = fold(code_point);
@@ -195,6 +203,8 @@ pub(crate) struct Pattern {
     pub(crate) remembers: bool,
     /// What a match with typos is found by.
     pub(crate) typo_text: TypoText,
+    /// Separators are ignored (`Options::separators`): the elements have `Kind::Separators` between written characters.
+    pub(crate) separators: bool,
 }
 
 /// A run of elements that are one plain letter each: what a value has, one unit for each, when they match.
@@ -207,7 +217,7 @@ pub(crate) struct PlainRun {
 }
 
 impl Pattern {
-    pub(crate) fn new(search_type: PatternType, columns: Option<Vec<usize>>) -> Pattern {
+    pub(crate) fn new(search_type: PatternType, columns: Option<Vec<usize>>, separators: bool) -> Pattern {
         Pattern {
             elements: Elements::default(),
             wildcards: Vec::new(),
@@ -221,6 +231,7 @@ impl Pattern {
             plain: Vec::new(),
             remembers: false,
             typo_text: TypoText::default(),
+            separators,
         }
     }
 
@@ -394,11 +405,17 @@ fn run(
                     }
                     tried[index] = alternative;
                 }
-                Kind::Spaces => {
-                    // tried: one past the end to try next, from the most whitespace down to none.
+                kind @ (Kind::Spaces | Kind::Separators) => {
+                    // tried: one past the end to try next, from the most whitespace (or separators) down to none.
                     if entering {
                         let mut most = position;
-                        while most < length && is_whitespace(folded[most]) {
+                        while most < length
+                            && (if matches!(kind, Kind::Spaces) {
+                                is_whitespace(folded[most])
+                            } else {
+                                is_separator(folded[most])
+                            })
+                        {
                             most += 1;
                         }
                         tried[index] = most + 1;
@@ -484,7 +501,7 @@ fn remembers_failures(elements: &Elements) -> bool {
     for element in &elements.list {
         let varies = match &element.kind {
             Kind::Lazy | Kind::Greedy => return true,
-            Kind::Spaces => true,
+            Kind::Spaces | Kind::Separators => true,
             Kind::Char(..) => {
                 let mut lengths =
                     elements.alternatives_of(element).into_iter().flat_map(each_alternative).map(<[i32]>::len);
@@ -531,6 +548,12 @@ fn first_units(elements: &Elements) -> Option<First> {
             }
             Kind::Spaces => {
                 first.whitespace = true;
+                optional = true;
+            }
+            Kind::Separators => {
+                first.whitespace = true;
+                first.add(0x5f);
+                first.add(0x2d);
                 optional = true;
             }
             _ => return None,

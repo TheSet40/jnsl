@@ -62,6 +62,12 @@ func fold(codePoint rune) rune {
 	return folded
 }
 
+// isSeparator: whitespace, "_" or "-". Where separators are ignored (Options.Separators), a value's may be skipped and
+// a query's are optional.
+func isSeparator(codePoint rune) bool {
+	return codePoint == '_' || codePoint == '-' || isWhitespace(codePoint)
+}
+
 func isWhitespace(codePoint rune) bool {
 	// The table's ASCII entries, without looking them up: most units are ASCII.
 	if codePoint < 0x80 {
@@ -193,6 +199,8 @@ const (
 	kindNotAfter
 	kindStart
 	kindEnd
+	// Like kindSpaces, but any run of separators: made only where separators are ignored.
+	kindSeparators
 )
 
 // In an alternative: one whitespace character.
@@ -258,6 +266,8 @@ type termPattern struct {
 	comparison *valueComparison
 	// A value matches when the elements do not (the literal NotEquals).
 	inverted bool
+	// Separators are ignored (Options.Separators): the elements have kindSeparators between written characters.
+	separators bool
 	// The elements with every written character standing only for itself, whatever its case: no accent
 	// alternatives, no optional or implied spacing. A match of these is a direct match.
 	strict []element
@@ -350,7 +360,7 @@ func isUpper(codePoint rune) bool {
 // whitespace is optional whitespace, and every character finds its accent alternatives.
 //
 // The strict elements have every character as it is written: only its case is free.
-func literalElements(written []rune, strict bool) []element {
+func literalElements(written []rune, strict bool, separators bool) []element {
 	elements := make([]element, 0, len(written))
 	spaced := false
 	for index := 0; index < len(written); index++ {
@@ -361,15 +371,20 @@ func literalElements(written []rune, strict bool) []element {
 			elements = append(elements, char)
 			continue
 		}
-		if isWhitespace(codePoint) {
+		if (separators && isSeparator(codePoint)) || (!separators && isWhitespace(codePoint)) {
 			if !spaced {
-				elements = append(elements, newElement(kindSpaces))
+				elements = append(elements, newElement(separatorKind(separators)))
 				spaced = true
 			}
 			continue
 		}
 		if index > 0 && isUpper(codePoint) && isLowerOrDigit(written[index-1]) {
-			elements = append(elements, newElement(kindSpaces))
+			if !spaced || !separators {
+				elements = append(elements, newElement(separatorKind(separators)))
+			}
+		} else if separators && !spaced && len(elements) > 0 {
+			// Where separators are ignored, a value's may stand between any two written characters.
+			elements = append(elements, newElement(kindSeparators))
 		}
 		spaced = false
 		char := newElement(kindChar)
@@ -377,6 +392,14 @@ func literalElements(written []rune, strict bool) []element {
 		elements = append(elements, char)
 	}
 	return elements
+}
+
+// separatorKind is the element of a gap in written text: optional whitespace, or optional separators.
+func separatorKind(separators bool) int {
+	if separators {
+		return kindSeparators
+	}
+	return kindSpaces
 }
 
 // itemMatches tells whether an alternative's item matches a folded unit of the value.
@@ -438,7 +461,7 @@ func remembersFailures(elements []element) bool {
 		if current.kind == kindLazy || current.kind == kindGreedy {
 			return true
 		}
-		varies := current.kind == kindSpaces
+		varies := current.kind == kindSpaces || current.kind == kindSeparators
 		if current.kind == kindChar {
 			for alternative := 1; alternative < len(current.alternatives); alternative++ {
 				if len(current.alternatives[alternative]) != len(current.alternatives[0]) {
@@ -505,11 +528,11 @@ func run(elements []element, text *decodedText, start int, positions []int, trie
 				alternative++
 			}
 			tried[index] = alternative
-		case current.kind == kindSpaces:
-			// tried: the end to try next, from the most whitespace down to none.
+		case current.kind == kindSpaces || current.kind == kindSeparators:
+			// tried: the end to try next, from the most whitespace (or separators) down to none.
 			if entering {
 				most := position
-				for most < length && isWhitespace(folded[most]) {
+				for most < length && (current.kind == kindSpaces && isWhitespace(folded[most]) || current.kind == kindSeparators && isSeparator(folded[most])) {
 					most++
 				}
 				tried[index] = most
@@ -673,7 +696,7 @@ func planOf(elements []element) searchPlan {
 			if plan.mostBefore >= 0 {
 				plan.mostBefore += most
 			}
-		case kindSpaces, kindLazy, kindGreedy:
+		case kindSpaces, kindSeparators, kindLazy, kindGreedy:
 			plan.mostBefore = -1
 		}
 	}
@@ -1617,8 +1640,8 @@ func emptyPiece() []element {
 }
 
 // buildPattern gives a term's text (code points and markers) as a pattern in columns.
-func buildPattern(text []rune, startsWith bool, endsWith bool, columns []int) *termPattern {
-	pattern := &termPattern{columns: columns}
+func buildPattern(text []rune, startsWith bool, endsWith bool, columns []int, separators bool) *termPattern {
+	pattern := &termPattern{columns: columns, separators: separators}
 	// A piece: its elements as the search matches them, and as a direct match has them.
 	addPiece := func(elements []element, strict []element, wildcard bool) {
 		elements[0].piece = len(pattern.wildcards)
@@ -1637,11 +1660,11 @@ func buildPattern(text []rune, startsWith bool, endsWith bool, columns []int) *t
 		addPiece(elements, strict, wildcard)
 	}
 	addWritten := func(written []rune) {
-		elements := literalElements(written, false)
+		elements := literalElements(written, false, separators)
 		if len(elements) == 0 {
 			elements = emptyPiece()
 		}
-		addPiece(elements, literalElements(written, true), false)
+		addPiece(elements, literalElements(written, true, separators), false)
 		pattern.text = append(pattern.text, foldAll(written)...)
 	}
 
@@ -1670,7 +1693,7 @@ func buildPattern(text []rune, startsWith bool, endsWith bool, columns []int) *t
 			excluded := trimUnits(parts[index+1])
 			if len(excluded) > 0 {
 				notAfter := newElement(kindNotAfter)
-				notAfter.excluded = literalElements(excluded, false)
+				notAfter.excluded = literalElements(excluded, false, separators)
 				notAfter.excludedRemembers = remembersFailures(notAfter.excluded)
 				strict := notAfter
 				addPiece([]element{notAfter}, []element{strict}, false)
@@ -1760,7 +1783,7 @@ func canName(name []rune) bool {
 }
 
 // parseTerm returns nil for a term that asks for nothing (yet), e.g. "^" or "prio:".
-func parseTerm(source []rune, columns []parsedColumn) *queryTerm {
+func parseTerm(source []rune, columns []parsedColumn, separators bool) *queryTerm {
 	// A leading "-" is "^"; a trailing "@", "£" or "€" is "$".
 	startsWith := len(source) > 0 && source[0] == '-'
 	lastUnit := rune(0)
@@ -1881,7 +1904,7 @@ func parseTerm(source []rune, columns []parsedColumn) *queryTerm {
 		}
 	}
 
-	anywhere := buildPattern(body, startsWith, endsWith, nil)
+	anywhere := buildPattern(body, startsWith, endsWith, nil, separators)
 	colon := -1
 	for unit := 0; unit < len(body) && colon < 0; unit++ {
 		if body[unit] == ':' {
@@ -1910,7 +1933,7 @@ func parseTerm(source []rune, columns []parsedColumn) *queryTerm {
 	if len(excluded) == 0 {
 		return nil
 	}
-	inColumns := buildPattern(excluded, startsWith, endsWith, named)
+	inColumns := buildPattern(excluded, startsWith, endsWith, named, separators)
 	if valueNegated {
 		return &queryTerm{patterns: []*termPattern{inColumns}, negated: !negated}
 	}
@@ -1986,6 +2009,25 @@ type Query struct {
 	findsTypos bool
 }
 
+// Separators is what a query does with the separators of a value and of what was written: whitespace, "_" and "-".
+type Separators int
+
+const (
+	// SeparatorsLiteral takes them as written: only whitespace is optional ("post nord" finds PostNord, "x-wing"
+	// needs the hyphen).
+	SeparatorsLiteral Separators = iota
+	// SeparatorsIgnore makes them optional between any two written characters, so "xwing", "x wing" and "x-wing"
+	// all find "X_Wing" and "X-wing".
+	SeparatorsIgnore
+)
+
+func separatorsOf(options Options) bool {
+	if options.Separators < SeparatorsLiteral || options.Separators > SeparatorsIgnore {
+		panic(fmt.Sprintf("search: not a way to treat separators: %d", int(options.Separators)))
+	}
+	return options.Separators == SeparatorsIgnore
+}
+
 // Typos is when a search also finds values that are written almost as the query ("skelelf" for Skellefteå).
 type Typos int
 
@@ -2006,6 +2048,8 @@ type Options struct {
 	LooseWeight *float64
 	// Typos is when typos are found: TyposFallback, the default, TyposAlways or TyposOff.
 	Typos Typos
+	// Separators is what separators are: SeparatorsLiteral, the default, or SeparatorsIgnore.
+	Separators Separators
 }
 
 const defaultLooseWeight = 0.9
@@ -2060,8 +2104,9 @@ func newQuery(parts [][]*queryTerm, parsedColumns []parsedColumn, columns []Colu
 	return &Query{parts: parts, columns: parsedColumns, columnKeys: columnKeys(columns), blank: blank, looseWeight: looseWeightOf(options), typos: options.Typos, findsTypos: options.Typos == TyposAlways}
 }
 
-// CompileWith is Compile with Options. It panics when options.Typos is not one of the three constants.
+// CompileWith is Compile with Options. It panics when options.Typos or options.Separators is not one of its constants.
 func CompileWith(query string, columns []Column, options Options) *Query {
+	separators := separatorsOf(options)
 	text := decode(query, true)
 	units := text.raw
 	parsedColumns := parseColumns(columns)
@@ -2082,7 +2127,7 @@ func CompileWith(query string, columns []Column, options Options) *Query {
 			if index == 0 && source == 0 && tildes >= 2 {
 				everyTermMarksOnly = true
 			}
-			term := parseTerm(trimUnits(trimmed[tildes:]), parsedColumns)
+			term := parseTerm(trimUnits(trimmed[tildes:]), parsedColumns, separators)
 			if term != nil {
 				term.markOnly = everyTermMarksOnly || tildes > 0
 				term.start = text.offsets[start]
@@ -2111,21 +2156,22 @@ func CompileLiteralWith(query string, searchType SearchType, columns []Column, o
 	if searchType < Contains || searchType > EndsWith {
 		panic(fmt.Sprintf("search: not a search type for plain text: %d", int(searchType)))
 	}
+	separators := separatorsOf(options)
 	text := decode(query, true)
 	units := text.raw
 	ranges := splitParts(units)
 	parts := [][]*queryTerm{}
 	for index := 0; index < len(ranges); index++ {
 		written := units[ranges[index][0]:ranges[index][1]]
-		pattern := &termPattern{wildcards: []bool{false}, text: foldAll(written), searchType: searchType, inverted: searchType == NotEquals}
+		pattern := &termPattern{wildcards: []bool{false}, text: foldAll(written), searchType: searchType, inverted: searchType == NotEquals, separators: separators}
 		atStart := searchType == StartsWith || searchType == Equals || searchType == NotEquals
 		atEnd := searchType == EndsWith || searchType == Equals || searchType == NotEquals
 		if atStart {
 			pattern.elements = append(pattern.elements, newElement(kindStart))
 			pattern.strict = append(pattern.strict, newElement(kindStart))
 		}
-		pattern.elements = append(pattern.elements, literalElements(written, false)...)
-		pattern.strict = append(pattern.strict, literalElements(written, true)...)
+		pattern.elements = append(pattern.elements, literalElements(written, false, separators)...)
+		pattern.strict = append(pattern.strict, literalElements(written, true, separators)...)
 		if atEnd {
 			pattern.elements = append(pattern.elements, newElement(kindEnd))
 			pattern.strict = append(pattern.strict, newElement(kindEnd))
@@ -2414,7 +2460,7 @@ func similarityOf(pattern *termPattern, text *decodedText, looseWeight float64, 
 			similarity = 0.3
 			break
 		}
-		similarity = spanSimilarity(text, start, end)
+		similarity = spanSimilarity(text, start, end, pattern.separators)
 	}
 	if direct {
 		return similarity
@@ -2423,13 +2469,13 @@ func similarityOf(pattern *termPattern, text *decodedText, looseWeight float64, 
 }
 
 // spanSimilarity tells how alike the value and a match in it, from unit start up to end, are.
-func spanSimilarity(text *decodedText, start int, end int) float64 {
+func spanSimilarity(text *decodedText, start int, end int, separators bool) float64 {
 	length := float64(len(text.raw))
 	matched := float64(end-start) / length
 	if start == 0 {
 		return 0.9 + float64(matched*0.1)
 	}
-	if text.raw[start-1] == ' ' {
+	if before := text.raw[start-1]; before == ' ' || (separators && isSeparator(before)) {
 		return 0.8 + float64(matched*0.2)
 	}
 	base := 0.7 + float64(matched*0.3)
@@ -2482,7 +2528,7 @@ func scoreFilteringTerm(term *queryTerm, query *Query, row *searchedRow) (Score,
 	}
 	// As another match at its place, less the larger a share of the text is typos.
 	right := 1 - float64(found.typos)/float64(len(pattern.text))
-	similarity := spanSimilarity(textAt(row, column), found.start, found.end) * right * typoWeight
+	similarity := spanSimilarity(textAt(row, column), found.start, found.end, pattern.separators) * right * typoWeight
 	return Score{Column: column, Similarity: similarity * query.columns[column].weight}, true
 }
 
@@ -2637,7 +2683,7 @@ func LiteralHighlight(query string) *Highlight {
 		if len(written) < minMarkedLength {
 			continue
 		}
-		pattern := &termPattern{elements: literalElements(written, false), strict: literalElements(written, true), wildcards: []bool{false}, text: foldAll(written), searchType: Contains}
+		pattern := &termPattern{elements: literalElements(written, false, false), strict: literalElements(written, true, false), wildcards: []bool{false}, text: foldAll(written), searchType: Contains}
 		pattern.elements[0].piece = 0
 		pattern.finish()
 		marked.patterns = append(marked.patterns, pattern)

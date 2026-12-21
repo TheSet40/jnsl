@@ -10,6 +10,7 @@ declare(strict_types=1);
 use Jnsl\Search\Column;
 use Jnsl\Search\Query;
 use Jnsl\Search\Score;
+use Jnsl\Search\Separators;
 use Jnsl\Search\Typos;
 
 spl_autoload_register(function (string $class): void {
@@ -40,7 +41,7 @@ $atoms = [
     "dhl", "oslo", "göteborg", "goteborg", "Göteborg", "ö", "Göteborg", "ö", "oe", "å", "ä", "ø", "æ", "é", "é", "ß", "ss",
     "a\u{301}", "pa\u{301}ll", "n\u{303}", "x\u{301}", "İ", "ı", "K", "K", " ", "  ", "\t", "\n", " ", "😀", "a😀b", "\xed\xa0\x80", "\xff",
     "x", "pall", "post nord", "PostNord", "orderVikt", "12", "1.8.7", "2026-12-05", "-", "@", "€", "̈", "ͅ", "ŉ", "ǰ", "ﬁ", "ǅ",
-    "Ω", "ſ", "kk", "lager", "export", "b12", "Åkeri", "a", "b", "/", ".", "(", "[",
+    "_", "-", "x-wing", "X_Wing", "star_destroyer", "Ω", "ſ", "kk", "lager", "export", "b12", "Åkeri", "a", "b", "/", ".", "(", "[",
 ];
 $markers = ["*", "**", "%", "*!", "!", "^", "$", "&", "|", "~", "\\*", "a:", "b:", "prio:", "<", ">=", "  "];
 
@@ -120,22 +121,22 @@ $fastChecks = 0;
 /**
  * @param array<int, array<int, string|null>> $rows
  */
-function compare(string $text, array $rows, float $looseWeight, string $typos = Typos::FALLBACK): void
+function compare(string $text, array $rows, float $looseWeight, string $typos = Typos::FALLBACK, string $separators = Separators::LITERAL): void
 {
     global $columns, $differences, $checks;
-    $fast = Query::compile($text, $columns, $looseWeight, $typos);
-    $reference = withoutFast(Query::compile($text, $columns, $looseWeight, $typos));
+    $fast = Query::compile($text, $columns, $looseWeight, $typos, $separators);
+    $reference = withoutFast(Query::compile($text, $columns, $looseWeight, $typos, $separators));
     foreach ($rows as $row) {
         $checks += 2;
         if ($fast->matchesValues($row) !== $reference->matchesValues($row)) {
             $differences++;
-            echo "differs: matches ", json_encode([$text, $row], JSON_INVALID_UTF8_SUBSTITUTE), "\n";
+            echo "differs: matches ", json_encode([$text, $typos, $separators, $row], JSON_INVALID_UTF8_SUBSTITUTE), "\n";
         }
         $fastScore = scoreText($fast->scoreValues($row));
         $referenceScore = scoreText($reference->scoreValues($row));
         if ($fastScore !== $referenceScore) {
             $differences++;
-            echo "differs: score ", json_encode([$text, $row, $fastScore, $referenceScore], JSON_INVALID_UTF8_SUBSTITUTE), "\n";
+            echo "differs: score ", json_encode([$text, $typos, $separators, $row, $fastScore, $referenceScore], JSON_INVALID_UTF8_SUBSTITUTE), "\n";
         }
     }
 }
@@ -158,6 +159,8 @@ for ($iteration = 0; $iteration < $iterations && $differences < 10; $iteration++
     $rows = [[value(), value(), value()], [value(), value(), value()], [value(), value(), value()]];
     compare($text, $rows, $looseWeight);
     compare(misspelled($rows[0][0] ?? "göteborg"), $rows, $looseWeight, Typos::ALWAYS);
+    compare($text, $rows, $looseWeight, Typos::FALLBACK, Separators::IGNORE);
+    compare(misspelled($rows[0][0] ?? "göteborg"), $rows, $looseWeight, Typos::ALWAYS, Separators::IGNORE);
 }
 echo $differences === 0 ? "The fast paths give the reference's answers: $checks checks.\n" : "$differences differences.\n";
 exit($differences === 0 ? 0 : 1);

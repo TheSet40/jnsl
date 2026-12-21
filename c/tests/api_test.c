@@ -682,6 +682,31 @@ static void test_typos(void) {
   CHECK(jnsl_search_compile_with_options("skelelf", 7, columns, 2, &options) == NULL);
 }
 
+static void test_separators(void) {
+  static const jnsl_search_value wing[] = { { "X-wing", 6 }, { "X_Wing", 6 }, { "xwing", 5 } };
+  jnsl_search_options options = JNSL_SEARCH_DEFAULT_OPTIONS;
+  CHECK(options.separators == JNSL_SEARCH_SEPARATORS_LITERAL);
+  jnsl_search_query *query = jnsl_search_compile("xwing", 5, NULL, 0);
+  CHECK(!jnsl_search_matches(query, wing, 1) && !jnsl_search_matches(query, wing + 1, 1) && jnsl_search_matches(query, wing + 2, 1));
+  jnsl_search_query_free(query);
+  options.separators = JNSL_SEARCH_SEPARATORS_IGNORE;
+  query = jnsl_search_compile_with_options("xwing", 5, NULL, 0, &options);
+  CHECK(jnsl_search_matches(query, wing, 1) && jnsl_search_matches(query, wing + 1, 1) && jnsl_search_matches(query, wing + 2, 1));
+  jnsl_search_query_free(query);
+  query = jnsl_search_compile_literal_with_options("x wing", 6, NULL, 0, JNSL_SEARCH_CONTAINS, &options);
+  CHECK(jnsl_search_matches(query, wing, 1) && jnsl_search_matches(query, wing + 1, 1) && jnsl_search_matches(query, wing + 2, 1));
+  jnsl_search_query_free(query);
+  /* The query that also finds typos keeps the option. */
+  static const jnsl_search_value typo[] = { { "Xwong", 5 } };
+  query = jnsl_search_compile_with_options("xwing", 5, NULL, 0, &options);
+  const jnsl_search_query *tolerant = jnsl_search_with_typos(query);
+  CHECK(tolerant != NULL && !jnsl_search_matches(query, typo, 1) && jnsl_search_matches(tolerant, typo, 1));
+  CHECK(jnsl_search_matches(tolerant, wing, 1) && jnsl_search_matches(tolerant, wing + 1, 1));
+  jnsl_search_query_free(query);
+  options.separators = (jnsl_search_separators)2;
+  CHECK(jnsl_search_compile_with_options("xwing", 5, NULL, 0, &options) == NULL);
+}
+
 static void test_describe(void) {
   static const jnsl_search_column columns[] = { { "name", 4, NULL, 0, false, 1.0 }, { "city", 4, NULL, 0, false, 1.0 } };
   jnsl_search_query *query = jnsl_search_compile("city:x & cty:oslo|!y", 20, columns, 2);
@@ -728,6 +753,7 @@ int main(void) {
   test_long_queries();
   test_literal_types();
   test_typos();
+  test_separators();
   test_describe();
   test_parts_and_order();
   for (size_t index = 0; index < kept_count; index++) {

@@ -230,3 +230,25 @@ test("the typo match is the part with the fewest typos, then the first, then the
   }
   assert.ok(found > 100, `${found} with typos`);
 });
+
+test("syntax tips: groups and tips, each tip in a known group", () => {
+  const { syntaxGroups, syntaxTips } = search;
+  if (syntaxTips === undefined) {
+    return; // a module without them (the WebAssembly wrapper before it re-exports them)
+  }
+  const groups = new Set(syntaxGroups.map((group) => group.id));
+  assert.ok(syntaxTips.length >= 15);
+  for (const tip of syntaxTips) {
+    assert.ok(groups.has(tip.group), tip.id);
+    assert.ok(tip.example !== "" && tip.meaning !== "", tip.id);
+  }
+  assert.equal(new Set(syntaxTips.map((tip) => tip.id)).size, syntaxTips.length);
+});
+
+test("separators: ignored when asked, as written otherwise", () => {
+  const columns = [{ key: "name" }];
+  assert.equal(createMatcher("xwing", columns)(["X-wing"]), false);
+  assert.equal(createMatcher("xwing", columns, { separators: "ignore" })(["X-wing"]), true);
+  assert.equal(createMatcher("x_wing", columns, { separators: "ignore" })(["X wing"]), true);
+  assert.throws(() => createMatcher("x", columns, { separators: "nope" }), RangeError);
+});

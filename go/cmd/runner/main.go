@@ -76,6 +76,8 @@ func joined(items []string) string {
 	return strings.Join(items, ",")
 }
 
+var separatorsModes = map[string]search.Separators{"literal": search.SeparatorsLiteral, "ignore": search.SeparatorsIgnore}
+
 var typosModes = map[string]search.Typos{"fallback": search.TyposFallback, "always": search.TyposAlways, "off": search.TyposOff}
 
 func indexes(list []int) string {
@@ -212,6 +214,13 @@ func main() {
 				log.Fatalf("unknown typos: %s", fields[1])
 			}
 			options.Typos = mode
+			continue
+		case "S":
+			mode, known := separatorsModes[fields[1]]
+			if !known {
+				log.Fatalf("unknown separators: %s", fields[1])
+			}
+			options.Separators = mode
 			continue
 		case "C":
 			column := search.Column{Key: textOf(fields[1]), NamedOnly: fields[3] == "1", Weight: weight(fields[4])}

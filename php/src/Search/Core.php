@@ -90,6 +90,12 @@ final class Core
         return isset(self::$whitespaceSet[$codePoint]);
     }
 
+    /** A separator: whitespace, "_" or "-". Where separators are ignored, a value's may be skipped and a query's are optional. */
+    private static function isSeparator(int $codePoint): bool
+    {
+        return $codePoint === 0x5f || $codePoint === 0x2d || self::isWhitespace($codePoint);
+    }
+
     /** What `base` and the combining `mark` compose to, or -1. */
     private static function compose(int $base, int $mark): int
     {
@@ -244,6 +250,8 @@ final class Core
     private const KIND_NOT_AFTER = 4;
     private const KIND_START = 5;
     private const KIND_END = 6;
+    /** Like KIND_SPACES, but any run of separators: made only where separators are ignored. */
+    private const KIND_SEPARATORS = 7;
 
     /** In an alternative: one whitespace character. */
     private const ANY_WHITESPACE = -1;
@@ -302,7 +310,7 @@ final class Core
      * @param int[] $written
      * @return Element[]
      */
-    private static function literalElements(array $written, bool $strict): array
+    private static function literalElements(array $written, bool $strict, bool $separators): array
     {
         $elements = [];
         $spaced = false;
@@ -317,15 +325,20 @@ final class Core
                 $elements[] = $char;
                 continue;
             }
-            if (self::isWhitespace($codePoint)) {
+            if ($separators ? self::isSeparator($codePoint) : self::isWhitespace($codePoint)) {
                 if (!$spaced) {
-                    $elements[] = new Element(self::KIND_SPACES);
+                    $elements[] = new Element($separators ? self::KIND_SEPARATORS : self::KIND_SPACES);
                     $spaced = true;
                 }
                 continue;
             }
             if ($index > 0 && self::isUpper($codePoint) && self::isLowerOrDigit($written[$index - 1])) {
-                $elements[] = new Element(self::KIND_SPACES);
+                if (!$spaced || !$separators) {
+                    $elements[] = new Element($separators ? self::KIND_SEPARATORS : self::KIND_SPACES);
+                }
+            } elseif ($separators && !$spaced && count($elements) > 0) {
+                // Where separators are ignored, a value's may stand between any two written characters.
+                $elements[] = new Element(self::KIND_SEPARATORS);
             }
             $spaced = false;
             $char = new Element(self::KIND_CHAR);
@@ -413,11 +426,11 @@ final class Core
                     $alternative++;
                 }
                 $tried[$index] = $alternative;
-            } elseif ($kind === self::KIND_SPACES) {
-                // tried: the end to try next, from the most whitespace down to none.
+            } elseif ($kind === self::KIND_SPACES || $kind === self::KIND_SEPARATORS) {
+                // tried: the end to try next, from the most whitespace (or separators) down to none.
                 if ($entering) {
                     $most = $position;
-                    while ($most < $length && self::isWhitespace($folded[$most])) {
+                    while ($most < $length && ($kind === self::KIND_SPACES ? self::isWhitespace($folded[$most]) : self::isSeparator($folded[$most]))) {
                         $most++;
                     }
                     $tried[$index] = $most;
@@ -785,7 +798,7 @@ final class Core
     /** Whether the element may cover different lengths: optional whitespace, or alternatives of different lengths. */
     private static function varies(Element $current): bool
     {
-        if ($current->kind === self::KIND_SPACES) {
+        if ($current->kind === self::KIND_SPACES || $current->kind === self::KIND_SEPARATORS) {
             return true;
         }
         if ($current->kind === self::KIND_CHAR) {
@@ -834,6 +847,9 @@ final class Core
     /** Pattern::$fastLongest: which values, if any, the pattern's expression searches. */
     private static function setFast(Pattern $pattern): void
     {
+        if ($pattern->separators) {
+            return;
+        }
         $elements = $pattern->elements;
         $wildcards = 0;
         $exclusions = 0;
@@ -1584,8 +1600,8 @@ final class Core
      */
     private static function addWritten(Pattern $pattern, array $written): void
     {
-        $elements = self::literalElements($written, false);
-        self::addPiece($pattern, count($elements) > 0 ? $elements : self::emptyPiece(), self::literalElements($written, true), false);
+        $elements = self::literalElements($written, false, $pattern->separators);
+        self::addPiece($pattern, count($elements) > 0 ? $elements : self::emptyPiece(), self::literalElements($written, true, $pattern->separators), false);
         for ($index = 0; $index < count($written); $index++) {
             $pattern->text[] = self::fold($written[$index]);
         }
@@ -1597,9 +1613,9 @@ final class Core
      * @param int[] $text
      * @param int[]|null $columns
      */
-    private static function buildPattern(array $text, bool $startsWith, bool $endsWith, ?array $columns): Pattern
+    private static function buildPattern(array $text, bool $startsWith, bool $endsWith, ?array $columns, bool $separators): Pattern
     {
-        $pattern = new Pattern(SearchType::CONTAINS, $columns);
+        $pattern = new Pattern(SearchType::CONTAINS, $columns, $separators);
 
         // The text between the markers: parts[0], then one part after each marker.
         $parts = [[]];
@@ -1626,7 +1642,7 @@ final class Core
                 $excluded = self::trimUnits($parts[$index + 1]);
                 if (count($excluded) > 0) {
                     $notAfter = new Element(self::KIND_NOT_AFTER);
-                    $notAfter->excluded = self::literalElements($excluded, false);
+                    $notAfter->excluded = self::literalElements($excluded, false, $separators);
                     $strict = new Element(self::KIND_NOT_AFTER);
                     $strict->excluded = $notAfter->excluded;
                     self::addPiece($pattern, [$notAfter], [$strict], false);
@@ -1719,7 +1735,7 @@ final class Core
      * @param int[] $source
      * @param ParsedColumn[] $columns
      */
-    private static function parseTerm(array $source, array $columns): ?Term
+    private static function parseTerm(array $source, array $columns, bool $separators): ?Term
     {
         // A leading "-" is "^"; a trailing "@", "£" or "€" is "$".
         $startsWith = count($source) > 0 && $source[0] === 0x2d;
@@ -1822,7 +1838,7 @@ final class Core
             }
         }
 
-        $anywhere = self::buildPattern($body, $startsWith, $endsWith, null);
+        $anywhere = self::buildPattern($body, $startsWith, $endsWith, null, $separators);
         $colon = -1;
         for ($unit = 0; $unit < count($body) && $colon < 0; $unit++) {
             if ($body[$unit] === 0x3a) {
@@ -1845,7 +1861,7 @@ final class Core
         if (count($excluded) === 0) {
             return null;
         }
-        $inColumns = self::buildPattern($excluded, $startsWith, $endsWith, $named);
+        $inColumns = self::buildPattern($excluded, $startsWith, $endsWith, $named, $separators);
         if ($valueNegated) {
             return new Term([$inColumns], !$negated);
         }
@@ -1956,7 +1972,7 @@ final class Core
      *
      * @param Column[] $columns
      */
-    public static function compile(string $query, array $columns, float $looseWeight, string $typos): Query
+    public static function compile(string $query, array $columns, float $looseWeight, string $typos, bool $separators = false): Query
     {
         $text = self::decode($query);
         $units = $text->raw;
@@ -1978,7 +1994,7 @@ final class Core
                 if ($index === 0 && $source === 0 && $tildes >= 2) {
                     $everyTermMarksOnly = true;
                 }
-                $term = self::parseTerm(self::trimUnits(array_slice($trimmed, $tildes)), $parsedColumns);
+                $term = self::parseTerm(self::trimUnits(array_slice($trimmed, $tildes)), $parsedColumns, $separators);
                 if ($term !== null) {
                     $term->markOnly = $everyTermMarksOnly || $tildes > 0;
                     $term->start = $text->offsets[$start];
@@ -1999,7 +2015,7 @@ final class Core
      *
      * @param Column[] $columns
      */
-    public static function compileLiteral(string $query, string $searchType, array $columns, float $looseWeight, string $typos): Query
+    public static function compileLiteral(string $query, string $searchType, array $columns, float $looseWeight, string $typos, bool $separators = false): Query
     {
         $text = self::decode($query);
         $units = $text->raw;
@@ -2007,7 +2023,7 @@ final class Core
         $parts = [];
         for ($index = 0; $index < count($ranges); $index++) {
             $written = array_slice($units, $ranges[$index][0], $ranges[$index][1] - $ranges[$index][0]);
-            $pattern = new Pattern($searchType, null);
+            $pattern = new Pattern($searchType, null, $separators);
             $pattern->wildcards = [false];
             $pattern->text = self::foldAll($written);
             $pattern->inverted = $searchType === SearchType::NOT_EQUALS;
@@ -2017,11 +2033,11 @@ final class Core
                 $pattern->elements[] = new Element(self::KIND_START);
                 $pattern->strict[] = new Element(self::KIND_START);
             }
-            $elements = self::literalElements($written, false);
+            $elements = self::literalElements($written, false, $separators);
             for ($unit = 0; $unit < count($elements); $unit++) {
                 $pattern->elements[] = $elements[$unit];
             }
-            $strict = self::literalElements($written, true);
+            $strict = self::literalElements($written, true, $separators);
             for ($unit = 0; $unit < count($strict); $unit++) {
                 $pattern->strict[] = $strict[$unit];
             }
@@ -2096,7 +2112,14 @@ final class Core
                 $units[] = self::OPTIONAL_SPACE;
                 continue;
             }
-            while ($at < $length && self::isWhitespace($pattern->text[$at])) {
+            if ($element->kind === self::KIND_SEPARATORS) {
+                // Between written characters only a value's separators may stand; what was written as one is optional space.
+                if ($at < $length && self::isSeparator($pattern->text[$at])) {
+                    $units[] = self::OPTIONAL_SPACE;
+                }
+                continue;
+            }
+            while ($at < $length && ($pattern->separators ? self::isSeparator($pattern->text[$at]) : self::isWhitespace($pattern->text[$at]))) {
                 $at++;
             }
             if ($at === $length || ($pattern->text[$at] >= 0x30 && $pattern->text[$at] <= 0x39)) {
@@ -2562,21 +2585,21 @@ final class Core
             if ($span === null) {
                 $similarity = 0.3;
             } else {
-                $similarity = self::spanSimilarity($span[0], $span[1], $text);
+                $similarity = self::spanSimilarity($span[0], $span[1], $text, $pattern->separators);
             }
         }
         return $direct !== null ? $similarity : $similarity * $looseWeight;
     }
 
     /** How alike the value and a match in it, from unit `start` up to `end`, are. */
-    private static function spanSimilarity(int $start, int $end, Text $text): float
+    private static function spanSimilarity(int $start, int $end, Text $text, bool $separators): float
     {
         $length = count($text->raw);
         $matched = (float) (($end - $start) / $length);
         if ($start === 0) {
             return 0.9 + $matched * 0.1;
         }
-        if ($text->raw[$start - 1] === 0x20) {
+        if ($text->raw[$start - 1] === 0x20 || ($separators && self::isSeparator($text->raw[$start - 1]))) {
             return 0.8 + $matched * 0.2;
         }
         $base = 0.7 + $matched * 0.3;
@@ -2629,7 +2652,7 @@ final class Core
         // As another match at its place, less the larger a share of the text is typos.
         [$pattern, $column, [$count, $start, $end]] = $typos;
         $right = 1.0 - (float) ($count / count($pattern->text));
-        $similarity = self::spanSimilarity($start, $end, self::textAt($row, $column)) * $right * self::TYPO_WEIGHT;
+        $similarity = self::spanSimilarity($start, $end, self::textAt($row, $column), $pattern->separators) * $right * self::TYPO_WEIGHT;
         return new Score($column, $similarity * $query->columns[$column]->weight);
     }
 
@@ -2808,8 +2831,8 @@ final class Core
                 continue;
             }
             $pattern = new Pattern(SearchType::CONTAINS, null);
-            $pattern->elements = self::literalElements($written, false);
-            $pattern->strict = self::literalElements($written, true);
+            $pattern->elements = self::literalElements($written, false, false);
+            $pattern->strict = self::literalElements($written, true, false);
             $pattern->wildcards = [false];
             $pattern->text = self::foldAll($written);
             $pattern->elements[0]->piece = 0;

@@ -65,6 +65,32 @@ A search box with its own "contains / equals / …" choice searches plain text, 
 Query::compileLiteral("50%", SearchType::STARTS_WITH, $columns)->matches(["50% off", null, null]);   // true
 ```
 
+## Separators
+
+By default only whitespace is optional in a query (`post nord` finds `PostNord`; `x-wing` needs the hyphen). With
+`separators: Separators::IGNORE`, whitespace, `_` and `-` are optional between any two written characters, so `xwing`,
+`x wing` and `x-wing` all find `X_Wing` and `X-wing`; what is written exactly (`x-wing`) still ranks as a direct match.
+`compile()` and `compileLiteral()` take it after `typos`:
+
+```php
+Query::compile("xwing", $columns, separators: Separators::IGNORE)->matches(["X-wing", null, null]);   // true
+```
+
+A pattern with ignored separators is not searched by a PCRE expression (more elements to match), so it is slower on long lists.
+
+## Separators
+
+By default only whitespace is optional in a query (`post nord` finds `PostNord`; `x-wing` needs the hyphen). With
+`separators: Separators::IGNORE`, whitespace, `_` and `-` are optional between any two written characters, so `xwing`,
+`x wing` and `x-wing` all find `X_Wing` and `X-wing`; what is written exactly (`x-wing`) still ranks as a direct match.
+`compile()` and `compileLiteral()` take it after `typos`:
+
+```php
+Query::compile("xwing", $columns, separators: Separators::IGNORE)->matches(["X-wing", null, null]);   // true
+```
+
+A pattern with ignored separators is not searched by a PCRE expression (more elements to match), so it is slower on long lists.
+
 ## Typos
 
 When no row matches, `rank()` searches again for rows that are written almost as the query. `compile()` and

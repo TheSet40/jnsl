@@ -39,6 +39,7 @@ mod collation;
 mod comparison;
 mod parse;
 mod pattern;
+mod syntax;
 // Generated: kept as tools/gen-tables.mjs writes it, which tests/run-all.mjs checks.
 #[rustfmt::skip]
 mod tables;
@@ -58,8 +59,10 @@ use pattern::{
     can_begin, find, has_plain_units, has_required, match_at, plain_in_bytes, Kind, Pattern, PatternType, PlainIn,
     Scratch, Term,
 };
-use text::{decode, decode_onto, decode_text, fold_all, is_empty_text, trim_units, trimmed_range};
+use text::{decode, decode_onto, decode_text, fold_all, is_empty_text, is_separator, trim_units, trimmed_range};
 use typos::{find_typos, TypoMatch, TypoTable};
+
+pub use syntax::{SyntaxGroup, SyntaxTip, SYNTAX_GROUPS, SYNTAX_TIPS};
 
 /// What a row's value at one index is, for a query.
 #[derive(Debug, Clone, PartialEq)]
@@ -132,6 +135,16 @@ pub struct Mark {
     pub wildcard: bool,
 }
 
+/// What a query does with the separators of a value and of what was written: whitespace, "_" and "-".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Separators {
+    /// As written: only whitespace is optional ("post nord" finds PostNord, "x-wing" needs the hyphen).
+    #[default]
+    Literal,
+    /// Optional between any two written characters, so "xwing", "x wing" and "x-wing" all find "X_Wing" and "X-wing".
+    Ignore,
+}
+
 /// When a search also finds values that are written almost as the query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Typos {
@@ -201,11 +214,13 @@ pub struct Options {
     pub loose_weight: f64,
     /// When values that are written almost as the query are found too.
     pub typos: Typos,
+    /// What separators are: [`Separators::Literal`] (the default) or [`Separators::Ignore`].
+    pub separators: Separators,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { loose_weight: 0.9, typos: Typos::Fallback }
+        Options { loose_weight: 0.9, typos: Typos::Fallback, separators: Separators::Literal }
     }
 }
 
@@ -342,12 +357,12 @@ fn typos_at<V: AsRef<[u8]>>(pattern: &Pattern, row: &mut Row<V>, column: usize) 
 const TYPO_WEIGHT: f64 = 0.25;
 
 /// How alike the value of these units and a match in it, from unit `start` up to `end`, are.
-fn span_similarity(raw: &[i32], start: usize, end: usize) -> f64 {
+fn span_similarity(raw: &[i32], start: usize, end: usize, separators: bool) -> f64 {
     let length = raw.len() as f64;
     let matched = (end - start) as f64 / length;
     if start == 0 {
         0.9 + matched * 0.1
-    } else if raw[start - 1] == 0x20 {
+    } else if raw[start - 1] == 0x20 || (separators && is_separator(raw[start - 1])) {
         0.8 + matched * 0.2
     } else {
         let base = 0.7 + matched * 0.3;
@@ -387,7 +402,7 @@ fn similarity_of(pattern: &Pattern, raw: &[i32], folded: &[i32], loose_weight: f
                     span = find(&pattern.elements, folded, start + 1, pattern.remembers, scratch);
                 }
             }
-            similarity = span.map_or(0.3, |(start, end)| span_similarity(raw, start, end));
+            similarity = span.map_or(0.3, |(start, end)| span_similarity(raw, start, end, pattern.separators));
         }
         PatternType::Contains | PatternType::Equals | PatternType::NotEquals => {}
     }
@@ -408,6 +423,7 @@ impl Query {
     pub fn compile_with(query: impl AsRef<[u8]>, columns: &[Column], options: &Options) -> Query {
         let text = decode(query.as_ref());
         let units = &text.raw[..];
+        let separators = options.separators == Separators::Ignore;
         let parsed_columns = parse_columns(columns);
         let ranges = split_parts(units);
         let mut parts = Vec::new();
@@ -422,7 +438,7 @@ impl Query {
                 if index == 0 && source_index == 0 && tildes >= 2 {
                     every_term_marks_only = true;
                 }
-                if let Some(mut term) = parse_term(trim_units(&trimmed[tildes..]), &parsed_columns) {
+                if let Some(mut term) = parse_term(trim_units(&trimmed[tildes..]), &parsed_columns, separators) {
                     term.mark_only = every_term_marks_only || tildes > 0;
                     term.source = text.offsets[start]..text.offsets[end];
                     terms.push(term);
@@ -456,6 +472,7 @@ impl Query {
         columns: &[Column],
         options: &Options,
     ) -> Query {
+        let separators = options.separators == Separators::Ignore;
         let text = decode(query.as_ref());
         let units = &text.raw[..];
         let ranges = split_parts(units);
@@ -464,14 +481,14 @@ impl Query {
         let mut parts = Vec::new();
         for range in &ranges {
             let written = &units[range.clone()];
-            let mut pattern = Pattern::new(search_type.into(), None);
+            let mut pattern = Pattern::new(search_type.into(), None, separators);
             pattern.text = fold_all(written);
             pattern.inverted = search_type == SearchType::NotEquals;
             if at_start {
                 pattern.push_both(Kind::Start);
             }
-            pattern.elements.push_written(written, false);
-            pattern.strict.push_written(written, true);
+            pattern.elements.push_written(written, false, separators);
+            pattern.strict.push_written(written, true, separators);
             if at_end {
                 pattern.push_both(Kind::End);
             }
@@ -701,7 +718,8 @@ impl Query {
         let (pattern, column, found) = self.term_typos(term, row, self.columns.len())?;
         let units = row.units_at(column)?;
         let right = 1.0 - found.typos as f64 / pattern.text.len() as f64;
-        let similarity = span_similarity(&row.memory.raw[units], found.start, found.end) * right * TYPO_WEIGHT;
+        let similarity =
+            span_similarity(&row.memory.raw[units], found.start, found.end, pattern.separators) * right * TYPO_WEIGHT;
         Some(Score { column, similarity: similarity * self.columns[column].weight })
     }
 
@@ -821,9 +839,9 @@ impl Highlight {
             if written.len() < MIN_MARKED_LENGTH {
                 continue;
             }
-            let mut pattern = Pattern::new(PatternType::Contains, None);
-            pattern.elements.push_written(written, false);
-            pattern.strict.push_written(written, true);
+            let mut pattern = Pattern::new(PatternType::Contains, None, false);
+            pattern.elements.push_written(written, false, false);
+            pattern.strict.push_written(written, true, false);
             pattern.begin_piece(0, false);
             pattern.text = fold_all(written);
             pattern.finish();

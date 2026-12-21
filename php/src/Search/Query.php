@@ -65,25 +65,28 @@ final class Query
      * `typos` is when the search also finds values that are written almost as the query ("skelelf" for Skellefteå):
      * Typos::FALLBACK, when no row of a list matches (rank(), forRows()), ALWAYS or OFF.
      *
+     * `separators` is what whitespace, "_" and "-" are: Separators::LITERAL (as written) or IGNORE (optional between
+     * any two written characters, so "xwing" finds "X-wing" and "X_Wing").
+     *
      * @param array<int, Column|array{key: string, name?: string|null, namedOnly?: bool, weight?: int|float}> $columns
      */
-    public static function compile(string $query, array $columns = [], float $looseWeight = self::LOOSE_WEIGHT, string $typos = Typos::FALLBACK): Query
+    public static function compile(string $query, array $columns = [], float $looseWeight = self::LOOSE_WEIGHT, string $typos = Typos::FALLBACK, string $separators = Separators::LITERAL): Query
     {
-        return Core::compile($query, self::columnsOf($columns), $looseWeight, self::checkedTypos($typos));
+        return Core::compile($query, self::columnsOf($columns), $looseWeight, self::checkedTypos($typos), self::checkedSeparators($separators));
     }
 
     /**
      * The query as plain text: each "|" part is searched as it is written, by one search type (SearchType::CONTAINS,
-     * EQUALS, NOT_EQUALS, STARTS_WITH or ENDS_WITH) in the columns that are not `namedOnly`. `looseWeight` and `typos`: see compile().
+     * EQUALS, NOT_EQUALS, STARTS_WITH or ENDS_WITH) in the columns that are not `namedOnly`. `looseWeight`, `typos` and `separators`: see compile().
      *
      * @param array<int, Column|array{key: string, name?: string|null, namedOnly?: bool, weight?: int|float}> $columns
      */
-    public static function compileLiteral(string $query, string $searchType, array $columns = [], float $looseWeight = self::LOOSE_WEIGHT, string $typos = Typos::FALLBACK): Query
+    public static function compileLiteral(string $query, string $searchType, array $columns = [], float $looseWeight = self::LOOSE_WEIGHT, string $typos = Typos::FALLBACK, string $separators = Separators::LITERAL): Query
     {
         if (!in_array($searchType, SearchType::LITERAL, true)) {
             throw new InvalidArgumentException("Not a search type for plain text: " . $searchType);
         }
-        return Core::compileLiteral($query, $searchType, self::columnsOf($columns), $looseWeight, self::checkedTypos($typos));
+        return Core::compileLiteral($query, $searchType, self::columnsOf($columns), $looseWeight, self::checkedTypos($typos), self::checkedSeparators($separators));
     }
 
     private static function checkedTypos(string $typos): string
@@ -92,6 +95,15 @@ final class Query
             throw new InvalidArgumentException("Not a way to find typos: " . $typos);
         }
         return $typos;
+    }
+
+    /** Whether the separators are ignored. */
+    private static function checkedSeparators(string $separators): bool
+    {
+        if (!in_array($separators, Separators::ALL, true)) {
+            throw new InvalidArgumentException("Not a way to treat separators: " . $separators);
+        }
+        return $separators === Separators::IGNORE;
     }
 
     /**

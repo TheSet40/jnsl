@@ -89,6 +89,17 @@ typedef enum jnsl_search_typos {
 } jnsl_search_typos;
 
 /*
+ * What a query does with the separators of a value and of what was written: whitespace, "_" and "-". A value
+ * that is not text, or a query given as a regular expression, is not affected.
+ */
+typedef enum jnsl_search_separators {
+  /* As written: only whitespace is optional ("post nord" finds PostNord, "x-wing" needs the hyphen). */
+  JNSL_SEARCH_SEPARATORS_LITERAL,
+  /* Optional between any two written characters: "xwing", "x wing" and "x-wing" all find "X_Wing" and "X-wing". */
+  JNSL_SEARCH_SEPARATORS_IGNORE
+} jnsl_search_separators;
+
+/*
  * How a query searches and ranks. Begin with the defaults and change what you want:
  *
  *   jnsl_search_options options = JNSL_SEARCH_DEFAULT_OPTIONS;
@@ -103,13 +114,15 @@ typedef struct jnsl_search_options {
    */
   double loose_weight;
   jnsl_search_typos typos;
+  /* Last, so that a structure of zero bytes but the loose weight is literal. NULL from a value that is not one of the enum's. */
+  jnsl_search_separators separators;
 } jnsl_search_options;
 
 /* The loose weight of a query that is compiled without options. */
 #define JNSL_SEARCH_LOOSE_WEIGHT 0.9
 
 /* The options of a query that is compiled without them, as an initializer. */
-#define JNSL_SEARCH_DEFAULT_OPTIONS { JNSL_SEARCH_LOOSE_WEIGHT, JNSL_SEARCH_TYPOS_FALLBACK }
+#define JNSL_SEARCH_DEFAULT_OPTIONS { JNSL_SEARCH_LOOSE_WEIGHT, JNSL_SEARCH_TYPOS_FALLBACK, JNSL_SEARCH_SEPARATORS_LITERAL }
 
 /* A compiled query. It keeps nothing of the query text or the columns it was compiled from. */
 typedef struct jnsl_search_query jnsl_search_query;
@@ -294,6 +307,28 @@ size_t jnsl_search_split_query(const char *query, size_t length, jnsl_search_ran
  * then numbers by value, then letters whatever their case and accents, with the Swedish letters after z.
  */
 int jnsl_search_compare_text(const char *a, size_t a_length, const char *b, size_t b_length);
+
+/* A kind of syntax tip, to show the tips under. All text is NUL-terminated UTF-8, owned by the library. */
+typedef struct jnsl_search_syntax_group {
+  const char *id;
+  const char *title;
+} jnsl_search_syntax_group;
+
+/*
+ * One thing the search syntax can do: `example` is what to write, `meaning` what it finds (`backticked` parts are code),
+ * `group` the id of its jnsl_search_syntax_group. From spec/syntax.json; `id` is stable, for an application's own
+ * translations.
+ */
+typedef struct jnsl_search_syntax_tip {
+  const char *id;
+  const char *group;
+  const char *example;
+  const char *meaning;
+} jnsl_search_syntax_tip;
+
+/* The groups and the tips, in the order to show them: a pointer to the first and how many there are. */
+const jnsl_search_syntax_group *jnsl_search_syntax_groups(size_t *count);
+const jnsl_search_syntax_tip *jnsl_search_syntax_tips(size_t *count);
 
 #ifdef __cplusplus
 }

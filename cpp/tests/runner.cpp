@@ -104,6 +104,13 @@ search::SearchType searchTypeOf(const std::string &name) {
   throw std::runtime_error("Unknown search type: " + name);
 }
 
+search::Separators separatorsOf(const std::string &name) {
+  if (name != "literal" && name != "ignore") {
+    throw std::runtime_error("Unknown separators: " + name);
+  }
+  return name == "ignore" ? search::Separators::ignore : search::Separators::literal;
+}
+
 search::Typos typosOf(const std::string &name) {
   if (name == "always") {
     return search::Typos::always;
@@ -271,6 +278,8 @@ std::string answers(std::istream &cases) {
       options.looseWeight = doubleOf(fields.at(1));
     } else if (kind == "T") {
       options.typos = typosOf(fields.at(1));
+    } else if (kind == "S") {
+      options.separators = separatorsOf(fields.at(1));
     } else if (kind == "C") {
       columns.push_back({requiredText(fields.at(1)), textOf(fields.at(2)), fields.at(3) == "1", doubleOf(fields.at(4))});
     } else if (kind == "R") {

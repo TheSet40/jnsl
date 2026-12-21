@@ -47,12 +47,21 @@ enum class Typos {
   off
 };
 
+/// What a query does with the separators of a value and of what was written: whitespace, `_` and `-`.
+enum class Separators {
+  /// As written: only whitespace is optional ("post nord" finds PostNord, "x-wing" needs the hyphen).
+  literal,
+  /// Optional between any two written characters: "xwing", "x wing" and "x-wing" all find "X_Wing" and "X-wing".
+  ignore
+};
+
 /// How a query searches and ranks.
 struct Options {
   /// Multiplies the similarity of a match that is not direct: found only through an optional accent, optional
   /// spacing or another alternative of what was written. 1 ranks such matches as direct ones.
   double looseWeight = JNSL_SEARCH_LOOSE_WEIGHT;
   Typos typos = Typos::fallback;
+  Separators separators = Separators::literal;
 };
 
 /// A row's value: no value is a missing one, which only a comparison matches; an empty text is a value.
@@ -195,7 +204,7 @@ inline ::jnsl_search_typos toTypos(Typos typos) noexcept {
 }
 
 inline ::jnsl_search_options toOptions(const Options &options) noexcept {
-  return {options.looseWeight, toTypos(options.typos)};
+  return {options.looseWeight, toTypos(options.typos), options.separators == Separators::ignore ? JNSL_SEARCH_SEPARATORS_IGNORE : JNSL_SEARCH_SEPARATORS_LITERAL};
 }
 
 inline ::jnsl_search_type toType(SearchType type) noexcept {
@@ -456,6 +465,45 @@ class Query {
   // Shared with the query that withTypos() gives, which is a part of it in the core.
   std::shared_ptr<const ::jnsl_search_query> handle;
 };
+
+/// A kind of syntax tip, to show the tips under.
+struct SyntaxGroup {
+  std::string_view id;
+  std::string_view title;
+};
+
+/// One thing the search syntax can do: what to write, and what it finds (the text has `backticked` code). The ids are
+/// stable, for an application's own translations. The views are of the library's own text, valid for the program's life.
+struct SyntaxTip {
+  std::string_view id;
+  std::string_view group;
+  std::string_view example;
+  std::string_view meaning;
+};
+
+/// The syntax tips' groups, in the order to show them (from spec/syntax.json).
+inline std::vector<SyntaxGroup> syntaxGroups() {
+  std::size_t count = 0;
+  const ::jnsl_search_syntax_group *found = ::jnsl_search_syntax_groups(&count);
+  std::vector<SyntaxGroup> groups;
+  groups.reserve(count);
+  for (std::size_t index = 0; index < count; index++) {
+    groups.push_back({found[index].id, found[index].title});
+  }
+  return groups;
+}
+
+/// The syntax tips, in the order to show them.
+inline std::vector<SyntaxTip> syntaxTips() {
+  std::size_t count = 0;
+  const ::jnsl_search_syntax_tip *found = ::jnsl_search_syntax_tips(&count);
+  std::vector<SyntaxTip> tips;
+  tips.reserve(count);
+  for (std::size_t index = 0; index < count; index++) {
+    tips.push_back({found[index].id, found[index].group, found[index].example, found[index].meaning});
+  }
+  return tips;
+}
 
 /// Marks the `|` parts of two or more characters as plain text, as a search without the syntax finds them.
 inline Highlight literalHighlight(std::string_view query) {

@@ -3,7 +3,9 @@
 
 use std::fmt::Write;
 
-use jnsl::search::{compare_text, split_query, Column, Highlight, Match, Options, Query, SearchType, TermKind, Typos};
+use jnsl::search::{
+    compare_text, split_query, Column, Highlight, Match, Options, Query, SearchType, Separators, TermKind, Typos,
+};
 
 /// A token as bytes: "N" is missing, "S<hex>" bytes that should be UTF-8.
 fn value(token: &str) -> Option<Vec<u8>> {
@@ -48,6 +50,14 @@ fn typos(name: &str) -> Typos {
         "always" => Typos::Always,
         "off" => Typos::Off,
         _ => panic!("Unknown typos: {name}"),
+    }
+}
+
+fn separators(name: &str) -> Separators {
+    match name {
+        "literal" => Separators::Literal,
+        "ignore" => Separators::Ignore,
+        _ => panic!("Unknown separators: {name}"),
     }
 }
 
@@ -148,6 +158,10 @@ fn main() {
             }
             "T" => {
                 options.typos = typos(fields[1]);
+                continue;
+            }
+            "S" => {
+                options.separators = separators(fields[1]);
                 continue;
             }
             "C" => {

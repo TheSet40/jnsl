@@ -47,6 +47,11 @@ pub(crate) fn strip_accents(folded: i32) -> i32 {
     lookup_pair(&STRIP, folded).unwrap_or(folded)
 }
 
+/// A separator: whitespace, "_" or "-". Where separators are ignored, a value's may be skipped and a query's are optional.
+pub(crate) fn is_separator(code_point: i32) -> bool {
+    code_point == 0x5f || code_point == 0x2d || is_whitespace(code_point)
+}
+
 pub(crate) fn is_whitespace(code_point: i32) -> bool {
     // The table's ASCII entries, without looking them up: most units are ASCII.
     if code_point < 0x80 {

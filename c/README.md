@@ -111,6 +111,10 @@ The header documents each of them, and the syntax.
 - **Typos.** When no row matches, `jnsl_search_rank` searches again for rows written almost as the query (`skelelf` for
   Skellefteå). `options.typos` is `JNSL_SEARCH_TYPOS_FALLBACK`, `_ALWAYS` (also for one row) or `_OFF`. For marks and
   scores that agree with such a list, use the query of `jnsl_search_for_rows`; free only the one you compiled, last.
+- **Separators.** `options.separators` is `JNSL_SEARCH_SEPARATORS_LITERAL` (the default: only whitespace is optional,
+  `x-wing` needs its hyphen) or `JNSL_SEARCH_SEPARATORS_IGNORE`: whitespace, `_` and `-` are optional between any two
+  written characters and may be skipped in a value, so `xwing`, `x wing` and `x-wing` all find `X_Wing`. A query made
+  by `jnsl_search_with_typos` keeps the option. A value outside the enum makes the compile functions return `NULL`.
 - **When memory runs out**, a function that returns a pointer returns `NULL`, one that returns a count 0 and one
   that returns a truth value false; nothing leaks.
 - **A query may be of any length.** Nothing recurses, and a call uses a fixed amount of stack (16 KB of room for

@@ -343,6 +343,17 @@ int main() {
     std::cerr << failures << " of " << checks << " checks failed.\n";
     return 1;
   }
+  // Separators and syntax tips.
+  {
+    const std::vector<search::Column> name{{"name"}};
+    CHECK(!search::Query("xwing", name).matches({"X-wing"}));
+    CHECK(search::Query("xwing", name, search::Options{0.9, search::Typos::fallback, search::Separators::ignore}).matches({"X-wing"}));
+    CHECK(search::Query("x_wing", name, search::Options{0.9, search::Typos::fallback, search::Separators::ignore}).matches({"X wing"}));
+    const std::vector<search::SyntaxTip> tips = search::syntaxTips();
+    const std::vector<search::SyntaxGroup> groups = search::syntaxGroups();
+    CHECK(tips.size() >= 15 && !groups.empty());
+    CHECK(tips.front().id == "loose" && tips.front().group == groups.front().id && !tips.front().example.empty());
+  }
   std::cout << checks << " checks passed.\n";
   return 0;
 }

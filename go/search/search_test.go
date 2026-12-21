@@ -854,3 +854,60 @@ func ExampleCompileWith() {
 	// Goteborg: 1.00 by default, 1.00 with loose weight 1
 	// Göteborg: 0.90 by default, 1.00 with loose weight 1
 }
+
+func TestSeparators(t *testing.T) {
+	columns := []search.Column{{Key: "name"}}
+	rows := [][]*string{row("X-wing Squadron"), row("X_Wing_Squadron"), row("TIE Fighter")}
+	ignore := search.Options{Separators: search.SeparatorsIgnore}
+	// The default is literal: a hyphen is a character.
+	if got := matching(search.Compile("xwing", columns), rows); len(got) != 0 {
+		t.Errorf("literal xwing: %v, want none", got)
+	}
+	if got := matching(search.CompileWith("xwing", columns, search.Options{Separators: search.SeparatorsLiteral}), rows); len(got) != 0 {
+		t.Errorf("explicit literal xwing: %v, want none", got)
+	}
+	if got := matching(search.CompileWith("xwing", columns, ignore), rows); !reflect.DeepEqual(got, []int{0, 1}) {
+		t.Errorf("ignore xwing: %v, want [0 1]", got)
+	}
+	for _, query := range []string{"x wing", "x-wing", "x_wing", "tiefighter"} {
+		if got := matching(search.CompileWith(query, columns, ignore), rows); len(got) == 0 {
+			t.Errorf("ignore %q found nothing", query)
+		}
+	}
+	if got := matching(search.CompileLiteralWith("xwing", search.Contains, columns, ignore), rows); !reflect.DeepEqual(got, []int{0, 1}) {
+		t.Errorf("CompileLiteralWith ignore xwing: %v, want [0 1]", got)
+	}
+	// A direct match (as written) outranks a loose one.
+	query := search.CompileWith("x-wing", columns, ignore)
+	direct, _ := query.Score(rows[0])
+	loose, _ := search.CompileWith("xwing", columns, ignore).Score(rows[0])
+	if !(direct.Similarity > loose.Similarity) {
+		t.Errorf("direct %v should outrank loose %v", direct.Similarity, loose.Similarity)
+	}
+	// Typos still fall back, over the separators.
+	ranked := search.CompileWith("star destroer", []search.Column{{Key: "name"}}, ignore).Rank([][]*string{row("Star_Destroyer")})
+	if len(ranked) != 1 {
+		t.Errorf("typo fallback with separators ignored found %d rows, want 1", len(ranked))
+	}
+	defer func() {
+		if recover() == nil {
+			t.Error("Separators that is none should panic")
+		}
+	}()
+	search.CompileWith("a", columns, search.Options{Separators: 2})
+}
+
+func TestSyntaxTipsAreInKnownGroups(t *testing.T) {
+	if len(search.SyntaxTips) < 15 {
+		t.Fatalf("only %d tips", len(search.SyntaxTips))
+	}
+	for _, tip := range search.SyntaxTips {
+		found := false
+		for _, group := range search.SyntaxGroups {
+			found = found || group.ID == tip.Group
+		}
+		if !found || tip.Example == "" || tip.Meaning == "" {
+			t.Errorf("tip %s is not well formed", tip.ID)
+		}
+	}
+}

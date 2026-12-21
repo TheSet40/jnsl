@@ -34,6 +34,7 @@ const step = (label, action) => {
 };
 
 step("tables are current", () => run(process.execPath, ["tools/gen-tables.mjs", "--check"]).trim());
+step("syntax tips are current", () => run(process.execPath, ["tools/gen-syntax.mjs", "--check"]).trim());
 step("compiled cases are current", () => run(process.execPath, ["tools/build-cases.mjs", "--check"]).trim());
 
 const answers = mkdtempSync(join(tmpdir(), "jnsl-"));

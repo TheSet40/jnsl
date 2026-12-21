@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use jnsl::search::{
     compare_text, split_query, Column, Highlight, Hit, Mark, Match, Options, Query, Ranked, Score, SearchType,
-    TermKind, Typos,
+    Separators, TermKind, Typos,
 };
 
 fn columns() -> Vec<Column> {
@@ -148,7 +148,10 @@ fn a_direct_match_ranks_before_a_looser_one() {
     let spaced = Query::compile("gote borg", &columns);
     assert_eq!(similarity(&spaced, "Goteborg"), (0.9 + (8.0 / 8.0) * 0.1) * 0.9, "or through optional spacing");
 
-    assert_eq!(Options::default(), Options { loose_weight: 0.9, typos: Typos::Fallback });
+    assert_eq!(
+        Options::default(),
+        Options { loose_weight: 0.9, typos: Typos::Fallback, separators: Separators::Literal }
+    );
     let by_default = Query::compile_with("goteborg", &columns, &Options::default());
     assert_eq!(similarity(&by_default, "Göteborg"), similarity(&query, "Göteborg"));
 
@@ -373,6 +376,27 @@ fn typos() {
 }
 
 #[test]
+fn separators() {
+    let columns = [Column::new("name")];
+    let rows = [[Some("X-wing")], [Some("X_Wing")], [Some("Lund")]];
+    let ignore = Options { separators: Separators::Ignore, ..Options::default() };
+    assert_eq!(Options::default().separators, Separators::Literal);
+    let literal = Query::compile("xwing", &columns);
+    assert!(!literal.matches(&rows[0]) && !literal.matches(&rows[1]), "literal: the hyphen and underscore count");
+    for query in ["xwing", "x wing", "x-wing", "x_wing"] {
+        let query = Query::compile_with(query, &columns, &ignore);
+        assert!(query.matches(&rows[0]) && query.matches(&rows[1]) && !query.matches(&rows[2]), "{query:?}");
+    }
+    let literal = Query::compile_literal_with("xwing", SearchType::Contains, &columns, &ignore);
+    assert!(literal.matches(&rows[0]) && literal.matches(&rows[1]));
+    // Typos still fall back; a value's separator the query did not write is one of them (spec section 14).
+    let rows = [[Some("Star_Wars")], [Some("Lund")]];
+    let typo = Query::compile_with("starwarz", &columns, &ignore);
+    assert!(!typo.matches(&rows[0]));
+    assert_eq!(typo.rank(&rows).iter().map(|ranked| ranked.row).collect::<Vec<_>>(), [0]);
+}
+
+#[test]
 fn what_a_query_searches() {
     let query = "å & cty:oslo | !name:x";
     let terms = Query::compile(query, &[Column::new("name"), Column::new("city")]).describe();
@@ -406,4 +430,14 @@ fn compiled_searches_are_shared_between_threads() {
             });
         }
     });
+}
+
+#[test]
+fn syntax_tips_are_in_known_groups() {
+    use jnsl::search::{SYNTAX_GROUPS, SYNTAX_TIPS};
+    assert!(SYNTAX_TIPS.len() >= 15);
+    for tip in SYNTAX_TIPS.iter() {
+        assert!(SYNTAX_GROUPS.iter().any(|group| group.id == tip.group), "{}", tip.id);
+        assert!(!tip.example.is_empty() && !tip.meaning.is_empty());
+    }
 }

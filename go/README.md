@@ -47,7 +47,7 @@ for _, mark := range query.Highlight(&key).Marks(name) {
 | | |
 |---|---|
 | `Compile(query, columns) *Query` | a query in the search syntax |
-| `CompileWith(query, columns, options) *Query`, `CompileLiteralWith(…, options)` | the same with `Options{LooseWeight, Typos}` |
+| `CompileWith(query, columns, options) *Query`, `CompileLiteralWith(…, options)` | the same with `Options{LooseWeight, Typos, Separators}` |
 | `CompileLiteral(query, searchType, columns) *Query` | a query as plain text: `Contains`, `Equals`, `NotEquals`, `StartsWith`, `EndsWith` |
 | `(*Query).Matches(values []*string) bool` | whether a row matches; `MatchesStrings` for a row without missing values |
 | `(*Query).Score(values []*string) (Score, bool)` | the row's matched column and similarity; false when it does not match |
@@ -74,6 +74,11 @@ The syntax is in the package documentation (`go doc ./search`) and in section 1 
 - **Typos** (`skelelf` for Skellefteå) are found when no row of a list matches: `Rank` searches again by itself, a loop of
   your own uses the query of `ForRows`. `Options{Typos: search.TyposAlways}` finds them in every search, also of one row,
   and `TyposOff` never.
+- **Separators**: by default only whitespace is optional ("post nord" finds PostNord) and `-` or `_` are characters like any
+  other. `Options{Separators: search.SeparatorsIgnore}` makes whitespace, `_` and `-` optional between any two written
+  characters, so `xwing`, `x wing` and `x-wing` all find `X_Wing` and `X-wing`. A direct match keeps the characters as
+  written, so `x-wing` ranks above `xwing` (unless `LooseWeight` is 1). A leading `-` is still `^`. `Options` panics
+  for a `Separators` that is not one of the two.
 - **Searching rows does not allocate per row**: a value that lacks the text a term requires is rejected by a scan of
   its bytes, and the memory for decoding the others is reused from row to row.
 - **A row is read with its columns**: one with fewer values than columns has missing values for the rest, and values

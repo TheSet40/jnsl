@@ -1,7 +1,7 @@
 //! Typos: a value that has almost what was written.
 
 use super::pattern::{Kind, Pattern, PatternType};
-use super::text::{fold, is_whitespace, strip_accents};
+use super::text::{fold, is_separator, is_whitespace, strip_accents};
 
 /// In `TypoText::units`: whitespace the value may have here, or not.
 const OPTIONAL_SPACE: i32 = -1;
@@ -45,18 +45,32 @@ impl TypoText {
         }
         // The text's characters, with the optional spaces of the elements between them.
         let mut units = Vec::with_capacity(pattern.elements.list.len());
-        let mut characters = pattern.text.iter().copied().filter(|&unit| !is_whitespace(unit));
+        let skipped = |unit: i32| if pattern.separators { is_separator(unit) } else { is_whitespace(unit) };
+        let text = &pattern.text;
+        // Where the next written character is.
+        let mut at = 0;
         let mut written = 0;
         for element in &pattern.elements.list {
             if matches!(element.kind, Kind::Spaces) {
                 units.push(OPTIONAL_SPACE);
                 continue;
             }
-            match characters.next() {
-                Some(unit) if !(0x30..=0x39).contains(&unit) => units.push(plain_unit(unit)),
-                _ => return TypoText::default(),
+            if matches!(element.kind, Kind::Separators) {
+                // Between written characters only a value's separators may stand; what was written as one is optional space.
+                if at < text.len() && is_separator(text[at]) {
+                    units.push(OPTIONAL_SPACE);
+                }
+                continue;
             }
+            while at < text.len() && skipped(text[at]) {
+                at += 1;
+            }
+            if at == text.len() || (0x30..=0x39).contains(&text[at]) {
+                return TypoText::default();
+            }
+            units.push(plain_unit(text[at]));
             written += 1;
+            at += 1;
         }
         let most = match written {
             TWO_TYPOS_FROM.. => 2,

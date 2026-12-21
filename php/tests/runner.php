@@ -9,6 +9,7 @@ use Jnsl\Search\Column;
 use Jnsl\Search\Highlight;
 use Jnsl\Search\Query;
 use Jnsl\Search\Search;
+use Jnsl\Search\Separators;
 use Jnsl\Search\Typos;
 
 spl_autoload_register(function (string $class): void {
@@ -63,6 +64,7 @@ $columns = [];
 $rows = [];
 $looseWeight = Query::LOOSE_WEIGHT;
 $typos = Typos::FALLBACK;
+$separators = Separators::LITERAL;
 $output = [];
 foreach (file($argv[1], FILE_IGNORE_NEW_LINES) as $line) {
     $fields = explode(" ", trim($line));
@@ -75,10 +77,15 @@ foreach (file($argv[1], FILE_IGNORE_NEW_LINES) as $line) {
         $rows = [];
         $looseWeight = Query::LOOSE_WEIGHT;
         $typos = Typos::FALLBACK;
+        $separators = Separators::LITERAL;
         continue;
     }
     if ($kind === "T") {
         $typos = $fields[1];
+        continue;
+    }
+    if ($kind === "S") {
+        $separators = $fields[1];
         continue;
     }
     if ($kind === "W") {
@@ -102,7 +109,7 @@ foreach (file($argv[1], FILE_IGNORE_NEW_LINES) as $line) {
     $check = $literal ? $kind[1] : $kind;
     if (str_contains("MXKDE", $check)) {
         $queryText = value($fields[$literal ? 3 : 2]);
-        $query = $literal ? Query::compileLiteral($queryText, $fields[2], $columns, $looseWeight, $typos) : Query::compile($queryText, $columns, $looseWeight, $typos);
+        $query = $literal ? Query::compileLiteral($queryText, $fields[2], $columns, $looseWeight, $typos, $separators) : Query::compile($queryText, $columns, $looseWeight, $typos, $separators);
         $found = [];
         if ($check === "K") {
             foreach ($query->rank($rows) as $index => $scored) {
@@ -143,7 +150,7 @@ foreach (file($argv[1], FILE_IGNORE_NEW_LINES) as $line) {
         }
         $output[] = $kind . " " . joined($found);
     } elseif ($kind === "H") {
-        $output[] = "H " . segments(value($fields[4]), Query::compile(value($fields[2]), $columns, $looseWeight, $typos)->highlight(value($fields[3])));
+        $output[] = "H " . segments(value($fields[4]), Query::compile(value($fields[2]), $columns, $looseWeight, $typos, $separators)->highlight(value($fields[3])));
     } elseif ($kind === "I") {
         $output[] = "I " . segments(value($fields[3]), Highlight::literal(value($fields[2])));
     } elseif ($kind === "P") {

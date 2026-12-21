@@ -68,10 +68,13 @@
 /**
  * @typedef {object} Options How a query searches and ranks.
  * @property {Typos} [typos] When typos are found: `fallback` (when not given), `always` or `off`.
+ * @property {Separators} [separators] What separators (whitespace, `_`, `-`) are: `literal` (when not given) or `ignore`.
  * @property {number} [looseWeight] Multiplies the similarity of a match that is not direct: found only through an
  * optional accent, optional spacing or another alternative of what was written. 0.9 when not given; 1 ranks such
  * matches as direct ones.
  */
+
+/** @typedef {"literal" | "ignore"} Separators What a query does with the separators of a value and of what was written. */
 
 /** @typedef {"fallback" | "always" | "off"} Typos When a search also finds values that are written almost as the query. */
 
@@ -249,7 +252,11 @@ function writeQueryAndColumns(query, columns, options) {
   if (!Object.prototype.hasOwnProperty.call(Typos, typos)) {
     throw new RangeError(`Not a way to find typos: ${String(typos)}`);
   }
-  let capacity = textCapacity(query) + 4 + 8 + 4;
+  const separators = options?.separators ?? Separators.literal;
+  if (!Object.prototype.hasOwnProperty.call(Separators, separators)) {
+    throw new RangeError(`Not a way to treat separators: ${String(separators)}`);
+  }
+  let capacity = textCapacity(query) + 4 + 8 + 4 + 4;
   for (const column of columns) {
     capacity += textCapacity(column.key) + textCapacity(column.name) + 4 + 8;
   }
@@ -264,6 +271,7 @@ function writeQueryAndColumns(query, columns, options) {
   }
   writeFloat64(options?.looseWeight ?? LOOSE_WEIGHT);
   writeUint32(TYPOS_NUMBERS.indexOf(typos));
+  writeUint32(separators === Separators.ignore ? 1 : 0);
 }
 
 /**
@@ -513,6 +521,16 @@ export const Typos = Object.freeze({
 });
 
 /** In the order of the module's numbers for them. */
+/** What a query does with the separators of a value and of what was written: whitespace, `_` and `-`. */
+export const Separators = Object.freeze({
+  /** As written: only whitespace is optional. */
+  literal: "literal",
+  /** Optional between any two written characters: "xwing" finds "X-wing" and "X_Wing". */
+  ignore: "ignore",
+});
+
+export { syntaxGroups, syntaxTips } from "./syntax.mjs";
+
 const TYPOS_NUMBERS = [Typos.fallback, Typos.always, Typos.off];
 
 /**

@@ -10,6 +10,7 @@ use Jnsl\Search\Mark;
 use Jnsl\Search\Query;
 use Jnsl\Search\Search;
 use Jnsl\Search\SearchType;
+use Jnsl\Search\Separators;
 use Jnsl\Search\Typos;
 
 spl_autoload_register(function (string $class): void {
@@ -226,6 +227,17 @@ check(Query::compile("skelelf", typos: Typos::ALWAYS)->matches(["Skellefteå"]),
 check(throws(fn () => Query::compile("a", typos: "sometimes")), "and nothing else");
 $term = Query::compile("å & cty:oslo", [["key" => "city"]])->describe()[1];
 check([$term->start, $term->end, $term->unknownColumn, $term->columns, $term->namedColumns] === [5, 13, true, [0], []], "describe places a term in the bytes of the query");
+
+// Separators: literal by default; ignore makes whitespace, "_" and "-" optional between written characters.
+check(!Query::compile("xwing")->matches(["X-wing"]) && Query::compile("x-wing")->matches(["X-wing"]), "separators are literal by default");
+check(Query::compile("xwing", separators: Separators::IGNORE)->matches(["x-wing"]), "ignore finds x-wing for xwing");
+check(Query::compile("x wing", separators: Separators::IGNORE)->matches(["X_Wing"]) && Query::compile("x_wing", separators: Separators::IGNORE)->matches(["xwing"]), "in both directions");
+check(Query::compileLiteral("xwing", SearchType::CONTAINS, separators: Separators::IGNORE)->matches(["x-wing"]), "also as plain text");
+$named = [["key" => "name"]];
+check(Query::compile("xwing", $named, separators: Separators::IGNORE)->scoreValues(["x-wing"])->similarity < Query::compile("x-wing", $named, separators: Separators::IGNORE)->scoreValues(["x-wing"])->similarity, "a written separator is a direct match");
+$ignoring = Query::compile("stardestroer", [["key" => "name"]], separators: Separators::IGNORE);
+check(array_keys($ignoring->rank([["Lund"], ["Star_Destroyer"]])) === [1], "the typos fallback keeps it");
+check(throws(fn () => Query::compile("a", separators: "sometimes")), "and no other way to treat separators");
 
 // The query's parts and alphabetical order.
 check(Search::splitQuery(" a | b || ö ") === ["a", "b", "ö"] && Search::splitQuery(" | ") === [] && Search::splitQuery("") === [], "the parts, trimmed, without empty ones");

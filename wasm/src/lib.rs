@@ -11,7 +11,7 @@
 
 use std::{ptr, slice};
 
-use jnsl::search::{compare_text, split_query, Column, Highlight, Match, Options, Query, SearchType, TermKind, Typos};
+use jnsl::search::{compare_text, split_query, Column, Highlight, Match, Options, Query, Separators, SearchType, TermKind, Typos};
 
 const MISSING: u32 = u32::MAX;
 
@@ -58,7 +58,7 @@ impl<'a> Reader<'a> {
     }
 
     /// A query, a count and then that many columns (key, header, whether it is named only, weight), the loose weight
-    /// and when to find typos (0 as a fallback, 1 always, 2 never).
+    /// when to find typos (0 as a fallback, 1 always, 2 never) and what separators are (0 as written, 1 ignored).
     fn query_and_columns(&mut self) -> (&'a [u8], Vec<Column>, Options) {
         let query = self.text().unwrap_or_default();
         let columns = (0..self.u32())
@@ -77,7 +77,12 @@ impl<'a> Reader<'a> {
             2 => Typos::Off,
             _ => panic!("not a way to find typos"),
         };
-        (query, columns, Options { loose_weight, typos })
+        let separators = match self.u32() {
+            0 => Separators::Literal,
+            1 => Separators::Ignore,
+            _ => panic!("not a way to treat separators"),
+        };
+        (query, columns, Options { loose_weight, typos, separators })
     }
 }
 

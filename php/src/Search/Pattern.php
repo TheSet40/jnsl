@@ -71,6 +71,8 @@ final class Pattern
     public function __construct(
         public string $searchType,
         public ?array $columns,
+        /** Separators are ignored (Separators::IGNORE): the elements have KIND_SEPARATORS between written characters, and no expression searches. */
+        public bool $separators = false,
     ) {
     }
 }

@@ -139,6 +139,16 @@ static jnsl_search_type search_type_of(const char *name) {
   return JNSL_SEARCH_CONTAINS;
 }
 
+static jnsl_search_separators separators_of(const char *name) {
+  if (strcmp(name, "ignore") == 0) {
+    return JNSL_SEARCH_SEPARATORS_IGNORE;
+  }
+  if (strcmp(name, "literal") != 0) {
+    fail("Unknown separators", name);
+  }
+  return JNSL_SEARCH_SEPARATORS_LITERAL;
+}
+
 static jnsl_search_typos typos_of(const char *name) {
   if (strcmp(name, "always") == 0) {
     return JNSL_SEARCH_TYPOS_ALWAYS;
@@ -486,8 +496,11 @@ int main(int argc, char **argv) {
       row_count = 0;
       options.loose_weight = JNSL_SEARCH_LOOSE_WEIGHT;
       options.typos = JNSL_SEARCH_TYPOS_FALLBACK;
+      options.separators = JNSL_SEARCH_SEPARATORS_LITERAL;
     } else if (strcmp(fields[0], "T") == 0 && field_count >= 2) {
       options.typos = typos_of(fields[1]);
+    } else if (strcmp(fields[0], "S") == 0 && field_count >= 2) {
+      options.separators = separators_of(fields[1]);
     } else if (strcmp(fields[0], "W") == 0 && field_count >= 2 && strlen(fields[1]) == 16) {
       options.loose_weight = double_of(fields[1]);
     } else if (strcmp(fields[0], "C") == 0 && field_count >= 5) {

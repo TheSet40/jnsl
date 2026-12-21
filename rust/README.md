@@ -8,7 +8,7 @@ as every other language of the library ([spec/search.md](../spec/search.md)). No
 ```rust
 use std::cmp::Ordering;
 
-use jnsl::search::{compare_text, split_query, Column, Highlight, Hit, Match, Options, Query, Ranked, SearchType};
+use jnsl::search::{compare_text, split_query, Column, Highlight, Hit, Match, Options, Query, Ranked, SearchType, Separators};
 
 // The columns describe a row's values, in order.
 let columns = [
@@ -50,6 +50,12 @@ assert!(!misspelled.matches(&rows[1]));
 assert_eq!(misspelled.rank(&rows).len(), 1);
 let used = misspelled.for_rows(&rows);
 assert!(used.finds_typos() && used.matches(&rows[1]));
+
+// `separators`: `Separators::Literal` (the default) takes "-" and "_" as written; `Separators::Ignore` makes whitespace,
+// "_" and "-" optional between any two written characters, so "xwing", "x wing" and "x-wing" all find "X-wing" and "X_Wing".
+let ignoring = Options { separators: Separators::Ignore, ..Options::default() };
+assert!(Query::compile_with("xwing", &[Column::new("name")], &ignoring).matches(&[Some("X-wing")]));
+assert!(!Query::compile("xwing", &[Column::new("name")]).matches(&[Some("X-wing")]));
 
 // What matched in a row, and what a query searches: here a column that does not exist, so it is searched as text.
 assert_eq!(used.explain(&rows[1]), [Hit { term: 0, column: 0, kind: Match::Typo(1) }]);

@@ -9,8 +9,10 @@ answers: JavaScript/TypeScript, PHP, C, C++, Rust, Go and WebAssembly.
 ```
 spec/search.md          what the search answers: the one definition every version follows
 spec/tables.json        the data every version uses (case folding, accents, whitespace, collation …)
+spec/syntax.json        the syntax tips applications show (id, example, meaning), each with a demonstration that is checked
 tools/
   gen-tables.mjs        spec/tables.json -> each language's table file (and, with --unicode, tables.json itself)
+  gen-syntax.mjs        spec/syntax.json -> each language's tips and the README's table; checks every demonstration
   build-cases.mjs       tests/cases/*.json -> tests/compiled/ (and, with --record, fills in "?" expectations)
   gen-fuzz.mjs          tests/cases/90-fuzz.json, 91-fuzz-wildcards.json and 92-fuzz-typos.json: random queries, to be recorded
   gen-bench.mjs         the benchmark's workloads
@@ -168,6 +170,7 @@ compromise with a real cost, ⚪ hygiene.
 | 🟡 | **`unknownColumn` cannot tell a misspelled column from text with a colon** (`12:30`, `http://…`). | `describe`, spec section 13 | Show it as a hint. |
 | 🟡 | **A blank query ranks nothing, but filters to everything.** `score`, `rank` and `rankItems` give no rows for an empty search box, while `matches` and `searchItems` keep every row. Kept from 1.x. | `score`, spec section 8 | A ranked list view goes empty when the search is cleared, unless it shows its rows unranked for a blank query (the READMEs say so). |
 | 🟡 | **Accented letters in a query are optional.** `malmö` also finds `malm`, and a lone `ö` matches every value (ranked lowest). Kept from 1.x so existing searches find what they found. | `accents` in `spec/tables.json` | Surprising for a query that is only accented letters. |
+| 🟡 | **Separators ignored are more elements, and typos do not forgive them.** `separators: ignore` puts an optional-separators element between every two written characters, so JavaScript and PHP match such a pattern with the elements, not a `RegExp`/PCRE, and a value's `_` or `-` is a typo unless the query wrote a separator there (`xwng` does not find `X-wing`). `^`/`$` still skip whitespace only. | `KIND_SEPARATORS`, `literalElements`, `setTypos`, spec section 14 | Slower than a literal search of the same query; typo search of names with separators is weaker. |
 | 🟡 | **Alphabetical order is a small collation, not the Unicode one.** a–z, then å ä ö, other letters by code point; `ß` is not `ss` (1.x sorted it as `ss` through `Intl.Collator`, so `t >= ß…` can differ from 1.x); symbols outside ASCII by code point. | spec section 7 | Text comparisons (`name < c`) and `compareText` differ from a browser's `Intl.Collator` outside Swedish and English text. |
 | 🟡 | **Only combining marks U+0300–U+036F compose**, and only where a single composed code point exists. | `compose` table | Other decomposed text (Hangul jamo, marks of other scripts) is matched as it is stored. |
 | 🟡 | **`\|` cannot be escaped**, so a literal `\|` cannot be searched. | spec section 3 | Kept because callers split queries at `\|` before the search sees them. |

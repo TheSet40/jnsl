@@ -34,6 +34,8 @@
 //
 // A list where no row matches is searched again for what is written almost as the query ("skelelf" finds Skellefteå):
 // Rank does that itself, ForRows gives the query for a loop of your own. Options.Typos makes it always or never so.
+// Options.Separators set to SeparatorsIgnore also makes whitespace, "_" and "-" optional between any two written
+// characters ("xwing" finds X-wing and X_Wing); the default takes them as written.
 // Describe tells what a query searches, Explain which columns of a row it matched.
 //
 // Strings are byte strings, read as UTF-8: every byte that is not part of a well-formed sequence counts as U+FFFD.
