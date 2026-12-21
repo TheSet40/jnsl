@@ -2131,7 +2131,8 @@ final class Core
         }
         $pattern->typoUnits = $units;
         $pattern->mostTypos = $written >= self::TWO_TYPOS_FROM ? 2 : ($written >= self::ONE_TYPO_FROM ? 1 : 0);
-        $pattern->typoPieces = $pattern->mostTypos > 0 ? self::typoPieces($units, $pattern->mostTypos) : null;
+        // Where separators are ignored a value may have them between any two characters, so no piece is found as a string.
+        $pattern->typoPieces = $pattern->mostTypos > 0 && !$pattern->separators ? self::typoPieces($units, $pattern->mostTypos) : null;
     }
 
     /**
@@ -2288,6 +2289,8 @@ final class Core
         $units = $pattern->typoUnits;
         $width = $length + 1;
         $tooMany = ($most + 1) * $width;
+        // Where separators are ignored, a value's cost nothing between the characters matched, and a written one is any run of them.
+        $skipsSeparators = $pattern->separators;
         $has = array_flip($value);
         // Every written character that the value does not have anywhere is a typo of its own: this rules most values out.
         $missing = 0;
@@ -2309,7 +2312,7 @@ final class Core
                 $found = $value[$position - 1];
                 $best = $last[$position];
                 if ($isSpace) {
-                    if ($previous < $best && self::isWhitespace($found)) {
+                    if ($previous < $best && ($skipsSeparators ? self::isSeparator($found) : self::isWhitespace($found))) {
                         $best = $previous;
                     }
                 } else {
@@ -2328,6 +2331,9 @@ final class Core
                     }
                     if ($found === $before && $position > 1 && $value[$position - 2] === $unit && $beforeLast[$position - 2] + $width < $best) {
                         $best = $beforeLast[$position - 2] + $width;
+                    }
+                    if ($skipsSeparators && $previous < $best && self::isSeparator($found)) {
+                        $best = $previous;
                     }
                 }
                 $current[] = $previous = $best;

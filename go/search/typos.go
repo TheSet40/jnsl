@@ -124,6 +124,8 @@ func findTypos(pattern *termPattern, text *decodedText, table *typoTable) (typoM
 	}
 	lastFits := true
 	before := rune(optionalSpace)
+	// Where separators are ignored, a value's cost nothing between the characters matched, and a written one is any run of them.
+	skipsSeparators := pattern.separators
 	for _, unit := range pattern.typoUnits {
 		previous := last[0]
 		if unit != optionalSpace {
@@ -135,7 +137,7 @@ func findTypos(pattern *termPattern, text *decodedText, table *typoTable) (typoM
 			found := value[position-1]
 			best := last[position]
 			if unit == optionalSpace {
-				if previous < best && isWhitespace(found) {
+				if previous < best && (skipsSeparators && isSeparator(found) || !skipsSeparators && isWhitespace(found)) {
 					best = previous
 				}
 			} else {
@@ -149,6 +151,9 @@ func findTypos(pattern *termPattern, text *decodedText, table *typoTable) (typoM
 				}
 				if position > 1 && found == before && value[position-2] == unit {
 					best = min(best, beforeLast[position-2]+width)
+				}
+				if skipsSeparators && previous < best && isSeparator(found) {
+					best = previous
 				}
 			}
 			current[position] = best

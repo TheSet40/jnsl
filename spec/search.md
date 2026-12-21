@@ -312,8 +312,7 @@ A query is compiled with one of three ways to find typos: `fallback` (the defaul
 written characters are its text's units that are not whitespace; with 4–7 of them it may have **1** typo, from 8 **2**,
 with fewer none. Each is compared in its plain form, `fold(strip(fold(c)))`, with the value's units in theirs. Where the
 pattern has *optional whitespace*, also an implied one, the value may have any whitespace. With separators ignored (section
-14), an *optional separators* element stands for that only where a separator was written (a value's `_` or `-` there is a
-typo, as in section 14), and the written characters and the swapped pairs are those of the text without separators.
+14), the written characters and the swapped pairs are those of the text without separators, and a value's separators cost nothing (below).
 
 **A typo** is one of: a written character that the value lacks; a unit of the value that is not written (whitespace too);
 a written character in place of which the value has another unit that is not whitespace; two written characters next to

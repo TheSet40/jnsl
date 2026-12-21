@@ -2718,6 +2718,8 @@ static bool find_typos(memory *owner, const pattern *searching, const text *valu
     last[position] = position;
   }
   const size_t too_many = (most + 1) * width;
+  /* Where separators are ignored, a value's cost nothing between the characters matched. */
+  const bool skips_separators = searching->separators;
   bool last_fits = true;
   int32_t before = OPTIONAL_SPACE;
   for (size_t index = 0; index < searching->typo_unit_count; index++) {
@@ -2729,7 +2731,7 @@ static bool find_typos(memory *owner, const pattern *searching, const text *valu
       const int32_t unit_there = plain[position - 1];
       size_t best = last[position];
       if (unit == OPTIONAL_SPACE) {
-        if (current[position - 1] < best && is_whitespace(unit_there)) {
+        if (current[position - 1] < best && (skips_separators ? is_separator(unit_there) : is_whitespace(unit_there))) {
           best = current[position - 1];
         }
       } else {
@@ -2742,6 +2744,9 @@ static bool find_typos(memory *owner, const pattern *searching, const text *valu
         }
         if (position > 1 && unit_there == before && plain[position - 2] == unit) {
           best = least(best, before_last[position - 2] + width);
+        }
+        if (skips_separators && current[position - 1] < best && is_separator(unit_there)) {
+          best = current[position - 1];
         }
       }
       current[position] = least(best, too_many);

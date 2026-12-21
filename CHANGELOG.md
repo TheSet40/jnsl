@@ -3,7 +3,7 @@
 Versions follow [Semantic Versioning](https://semver.org/). A release that only makes the search faster is a patch;
 3.1.0, 3.4.0, 3.5.0 and 3.6.0 were numbered as features by mistake, and keep their published numbers.
 
-## Unreleased (4.1.0)
+## 4.1.0 (2026-12-21)
 
 Separators can be ignored, and the syntax is available as data. Nothing changes for a query compiled as before.
 
@@ -12,7 +12,8 @@ Separators can be ignored, and the syntax is available as data. Nothing changes 
 - **`separators: ignore`** (every language; `Options.separators`, C `jnsl_search_options.separators`): whitespace, `_` and
   `-` are optional between any two written characters, so `xwing`, `x wing` and `x-wing` all find `X-wing` and `X_Wing`
   (spec section 14). A match of the separators written differently ranks as a loose one. JavaScript and PHP do not use
-  their `RegExp`/PCRE fast paths for such a pattern. Typos still count a value's separator as a typo unless the query wrote one there.
+  their `RegExp`/PCRE fast paths for such a pattern. Typo search skips a value's separators for free (`xwng` finds `X-wing`, `star destroer` finds `Star_Destroyer`), a little slower
+  than before only in the search that runs when nothing matched.
 - **Syntax tips** (`spec/syntax.json`, `tools/gen-syntax.mjs`): `syntaxTips` and `syntaxGroups` in JavaScript and
   WebAssembly, `Syntax::TIPS` in PHP, `jnsl_search_syntax_tips` in C, `syntaxTips()` in C++, `SYNTAX_TIPS` in Rust and
   `SyntaxTips` in Go: for each thing the syntax can do, a stable id, an example and what it finds. The README's table is

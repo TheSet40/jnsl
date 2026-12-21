@@ -16,6 +16,8 @@ pub(crate) struct TypoText {
     units: Vec<i32>,
     /// The most typos a match may have; 0 for a pattern that is only matched as written.
     pub(crate) most: usize,
+    /// Separators are ignored: a value's cost nothing between the characters matched.
+    separators: bool,
 }
 
 /// A unit as typos are counted: without case and accent.
@@ -77,7 +79,7 @@ impl TypoText {
             ONE_TYPO_FROM.. => 1,
             _ => 0,
         };
-        TypoText { units, most }
+        TypoText { units, most, separators: pattern.separators }
     }
 }
 
@@ -124,6 +126,7 @@ pub(crate) fn find_typos(text: &TypoText, folded: &[i32], table: &mut TypoTable)
         row.clear();
         row.resize(width, too_many);
     }
+    let skips_separators = text.separators;
     let mut last_fits = true;
     let mut before = OPTIONAL_SPACE;
     for &unit in &text.units {
@@ -134,7 +137,7 @@ pub(crate) fn find_typos(text: &TypoText, folded: &[i32], table: &mut TypoTable)
             let found = value[position - 1];
             let mut best = last[position];
             if unit == OPTIONAL_SPACE {
-                if previous < best && is_whitespace(found) {
+                if previous < best && (if skips_separators { is_separator(found) } else { is_whitespace(found) }) {
                     best = previous;
                 }
             } else {
@@ -148,6 +151,9 @@ pub(crate) fn find_typos(text: &TypoText, folded: &[i32], table: &mut TypoTable)
                 }
                 if position > 1 && found == before && value[position - 2] == unit {
                     best = best.min(before_last[position - 2] + width);
+                }
+                if skips_separators && previous < best && is_separator(found) {
+                    best = previous;
                 }
             }
             current[position] = best;

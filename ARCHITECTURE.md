@@ -146,7 +146,7 @@ languages; 2.1 ranks direct matches first and is several times faster (`docs/per
 mark without filtering (`~`); 3.1 matches most patterns with a `RegExp` in JavaScript, and 3.2 makes
 JavaScript as fast as the regular-expression search it replaced; 3.3 ranks a whole list in one call; 3.4 matches
 exclusions with a `RegExp` in JavaScript; 3.6 matches most patterns with a PCRE expression in PHP.
-4.0 searches a list where nothing matches again with typos, and adds `describe` and `explain`.
+4.0 searches a list where nothing matches again with typos, and adds `describe` and `explain`. 4.1 adds `separators: ignore` and the syntax tips as data.
 
 ## 7. Caveats
 
@@ -170,7 +170,7 @@ compromise with a real cost, ⚪ hygiene.
 | 🟡 | **`unknownColumn` cannot tell a misspelled column from text with a colon** (`12:30`, `http://…`). | `describe`, spec section 13 | Show it as a hint. |
 | 🟡 | **A blank query ranks nothing, but filters to everything.** `score`, `rank` and `rankItems` give no rows for an empty search box, while `matches` and `searchItems` keep every row. Kept from 1.x. | `score`, spec section 8 | A ranked list view goes empty when the search is cleared, unless it shows its rows unranked for a blank query (the READMEs say so). |
 | 🟡 | **Accented letters in a query are optional.** `malmö` also finds `malm`, and a lone `ö` matches every value (ranked lowest). Kept from 1.x so existing searches find what they found. | `accents` in `spec/tables.json` | Surprising for a query that is only accented letters. |
-| 🟡 | **Separators ignored are more elements, and typos do not forgive them.** `separators: ignore` puts an optional-separators element between every two written characters, so JavaScript and PHP match such a pattern with the elements, not a `RegExp`/PCRE, and a value's `_` or `-` is a typo unless the query wrote a separator there (`xwng` does not find `X-wing`). `^`/`$` still skip whitespace only. | `KIND_SEPARATORS`, `literalElements`, `setTypos`, spec section 14 | Slower than a literal search of the same query; typo search of names with separators is weaker. |
+| 🟡 | **Separators ignored are more elements.** `separators: ignore` puts an optional-separators element between every two written characters, so JavaScript and PHP match such a pattern with the elements, not a `RegExp`/PCRE (and PHP runs the whole typo table, not its pieces), and `^`/`$` still skip whitespace only. | `KIND_SEPARATORS`, `literalElements`, `typoMatch`, spec section 14 | Slower than a literal search of the same query; a typo match may end after separators it skipped. |
 | 🟡 | **Alphabetical order is a small collation, not the Unicode one.** a–z, then å ä ö, other letters by code point; `ß` is not `ss` (1.x sorted it as `ss` through `Intl.Collator`, so `t >= ß…` can differ from 1.x); symbols outside ASCII by code point. | spec section 7 | Text comparisons (`name < c`) and `compareText` differ from a browser's `Intl.Collator` outside Swedish and English text. |
 | 🟡 | **Only combining marks U+0300–U+036F compose**, and only where a single composed code point exists. | `compose` table | Other decomposed text (Hangul jamo, marks of other scripts) is matched as it is stored. |
 | 🟡 | **`\|` cannot be escaped**, so a literal `\|` cannot be searched. | spec section 3 | Kept because callers split queries at `\|` before the search sees them. |
