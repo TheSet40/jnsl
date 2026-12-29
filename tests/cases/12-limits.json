@@ -120,9 +120,9 @@
       ["yq qöööööööööööööööööööööööööööööööööööööööz"]
     ],
     "checks": [
-      {"name":"forty optional ö before text that is not there","query":"qööööööööööööööööööööööööööööööööööööööööyq","matches":[1,2,3]},
-      {"name":"the same as a column term","query":"text:qööööööööööööööööööööööööööööööööööööööööyq","matches":[1,2,3]},
-      {"name":"ranked","query":"qööööööööööööööööööööööööööööööööööööööööyq","scores":[[1,0,0.8882608695652174],[2,0,0.8882608695652174],[3,0,0.8882608695652174]]},
+      {"name":"forty optional ö before text that is not there","query":"qööööööööööööööööööööööööööööööööööööööööyq","matches":[1]},
+      {"name":"the same as a column term","query":"text:qööööööööööööööööööööööööööööööööööööööööyq","matches":[1]},
+      {"name":"ranked","query":"qööööööööööööööööööööööööööööööööööööööööyq","scores":[[1,0,0.8882608695652174]]},
       {"name":"forty optional ö after *!","query":"yq*!qööööööööööööööööööööööööööööööööööööööööyq","matches":[0,1,2,3,4]},
       {"name":"twenty ö with spaces between","query":"qö ö ö ö ö ö ö ö ö ö ö ö ö ö ö ö ö ö ö ö yq","matches":[2]},
       {"name":"forty optional ä","query":"qääääääääääääääääääääääääääääääääääääääääyq","matches":[]},

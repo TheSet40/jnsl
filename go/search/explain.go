@@ -26,7 +26,7 @@ type TermDescription struct {
 	Kind  TermKind
 	// Columns is the indexes of every column it searches.
 	Columns []int
-	// NamedColumns is those of them the term names ("prio:8"); empty when it names none.
+	// NamedColumns is those of them the term names ("size:8"); empty when it names none.
 	NamedColumns []int
 	// UnknownColumn tells that it is written with a name before ":" or a comparison that no column has (or several
 	// begin with), so it is searched as text.
@@ -36,7 +36,7 @@ type TermDescription struct {
 }
 
 // Describe returns the query's terms as the search understood them, in order: the columns each searches, what it does
-// with the rows, whether it names a column there is not. One that asks for nothing (yet), as "prio:", is left out.
+// with the rows, whether it names a column there is not. One that asks for nothing (yet), as "size:", is left out.
 func (query *Query) Describe() []TermDescription {
 	described := []TermDescription{}
 	for part, terms := range query.parts {

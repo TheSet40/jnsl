@@ -33,12 +33,12 @@ In Node (22.3 or later), which reads the module from its file:
 ```js
 import { createMatcher, rankItems, matchHighlight, findMarks } from "./wasm/js/index.mjs";
 
-const columns = [{ key: "name", name: "Namn" }, { key: "prio", name: "Prioritet" }];
-const matches = createMatcher("dhl & prio:8", columns);       // a predicate over a row's values, in the columns' order
-rows.filter((row) => matches([row.name, row.prio]));
-rankItems(items, "dhl", columns);                             // best first, with the matched column and a similarity
-rankItems(items, "dhl", columns, { looseWeight: 1 });         // a match through an optional accent ranks in full
-findMarks(text, matchHighlight("dhl*oslo", columns, "name")); // what to mark in a column's text: string indexes
+const columns = [{ key: "name", name: "Name" }, { key: "size", name: "Dimension" }];
+const matches = createMatcher("tea & size:8", columns);       // a predicate over a row's values, in the columns' order
+rows.filter((row) => matches([row.name, row.size]));
+rankItems(items, "tea", columns);                             // best first, with the matched column and a similarity
+rankItems(items, "tea", columns, { looseWeight: 1 });         // a match through an optional accent ranks in full
+findMarks(text, matchHighlight("tea*mint", columns, "name")); // what to mark in a column's text: string indexes
 ```
 
 In a browser the same import fetches the module, from `new URL("../pkg/jnsl_search.wasm", import.meta.url)`: bundlers
@@ -49,7 +49,7 @@ current browser; in a bundler a build target of ES2022).
 ```html
 <script type="module">
   import { createMatcher } from "./wasm/js/index.mjs";
-  console.log(createMatcher("goteborg")(["Göteborg"]));
+  console.log(createMatcher("jalapeno")(["Jalapeño"]));
 </script>
 ```
 
@@ -62,7 +62,7 @@ was given) and `searchList` (its `query`). `createMatcher`, `searchItems`, `sear
 no care: the last three free what they compile before they return, and a matcher's query goes with the matcher.
 
 ```js
-const query = compile("dhl", columns);
+const query = compile("tea", columns);
 try {
   rows.filter((row) => matches(query, row));
 } finally {
@@ -78,7 +78,7 @@ JavaScript version). The memory grows to fit the largest text it has been given 
 
 What a search in the module costs most is getting a row there: every value is encoded as UTF-8 and copied into the
 module's memory. So the wrapper asks the module once per query which values it can tell from missing ones (a value
-must contain one of a few ASCII texts, such as `dhl` for `dhl*oslo`), tests that on the strings themselves, and hands
+must contain one of a few ASCII texts, such as `tea` for `tea*mint`), tests that on the strings themselves, and hands
 over only the values that pass; a row without any is answered without a call. The answers are the same.
 `node tests/bench.mjs wasm js` compares it with the JavaScript version.
 

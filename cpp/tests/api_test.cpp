@@ -279,7 +279,7 @@ void testPartsAndOrder() {
   CHECK(search::compareText("b", "a") == 1);
   CHECK(search::compareText("A", "a") == 0);
   CHECK(search::compareText("item 2", "item 10") == -1);
-  CHECK(search::compareText("z", "\xc3\xa5") == -1);
+  CHECK(search::compareText("z", "\xc3\xa5") == 1);
   CHECK(search::compareText(std::string_view(), "") == 0);
 }
 

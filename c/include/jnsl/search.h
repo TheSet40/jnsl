@@ -3,15 +3,15 @@
  *
  *   a|b                  either
  *   a & b, a && b        both, each in any column; & binds tighter than |
- *   dhl*oslo, dhl%oslo   any text between, as little as possible; doubled (**), as much as possible
- *   dhl*!oslo            dhl without oslo anywhere after it; *!oslo or !oslo: rows where no searched column has oslo
- *   ^dhl, dhl$, ^dhl$    the value starts with, ends with, is exactly (a leading - is ^; a trailing @, pound or euro sign is $)
- *   prio:8               8 in the column whose key or header is "prio" (else the only column beginning with it),
- *                        and the text "prio:8" anywhere; \prio:8 only in the column; prio:!8 rows without it there
+ *   tea*mint, tea%mint   any text between, as little as possible; doubled (**), as much as possible
+ *   tea*!mint            tea without mint anywhere after it; *!mint or !mint: rows where no searched column has mint
+ *   ^tea, tea$, ^tea$    the value starts with, ends with, is exactly
+ *   size:8               8 in the column whose key or header is "size" (else the only column beginning with it),
+ *                        and the text "size:8" anywhere; \size:8 only in the column; size:!8 rows without it there
  *   t < 2026-12-05       compares the column t (<, <=, >, >=, =<, =>): a date at the precision written, a version
  *                        part by part, a number by value, else alphabetically; an empty value is before everything
- *   ~oslo                marks oslo without filtering (prio:8 & ~oslo: the prio 8 rows, oslo marked; the rows
- *                        with oslo rank first); ~~ at the start of the query: every term only marks
+ *   ~mint                marks mint without filtering (size:8 & ~mint: the size 8 rows, mint marked; the rows
+ *                        with mint rank first); ~~ at the start of the query: every term only marks
  *   \^ \$ \* \% \& \! \~ the characters themselves
  *
  * spec/search.md defines every answer; every other language of the library gives the same ones.
@@ -78,7 +78,7 @@ typedef struct jnsl_search_mark {
   bool wildcard;
 } jnsl_search_mark;
 
-/* When a search also finds values that are written almost as the query ("skelelf" for Skelleftea). */
+/* When a search also finds values that are written almost as the query ("avocdao" for Avocado). */
 typedef enum jnsl_search_typos {
   /* When no row of a list matches (jnsl_search_rank, jnsl_search_for_rows). A search of one row finds no typos. */
   JNSL_SEARCH_TYPOS_FALLBACK,
@@ -93,7 +93,7 @@ typedef enum jnsl_search_typos {
  * that is not text, or a query given as a regular expression, is not affected.
  */
 typedef enum jnsl_search_separators {
-  /* As written: only whitespace is optional ("post nord" finds PostNord, "x-wing" needs the hyphen). */
+  /* As written: only whitespace is optional ("ice cream" finds IceCream, "x-wing" needs the hyphen). */
   JNSL_SEARCH_SEPARATORS_LITERAL,
   /* Optional between any two written characters: "xwing", "x wing" and "x-wing" all find "X_Wing" and "X-wing". */
   JNSL_SEARCH_SEPARATORS_IGNORE
@@ -234,14 +234,14 @@ typedef struct jnsl_search_term {
 } jnsl_search_term;
 
 /*
- * The query's terms, in order, without those that ask for nothing (yet), as "prio:": the first `capacity` of them
+ * The query's terms, in order, without those that ask for nothing (yet), as "size:": the first `capacity` of them
  * are written to `terms`. Returns how many there are, as jnsl_search_marks does.
  */
 size_t jnsl_search_describe(const jnsl_search_query *query, jnsl_search_term *terms, size_t capacity);
 
 /*
  * The indexes of the columns that the term at this index of jnsl_search_describe's searches; with `named`, only
- * those it names ("prio:8"): the first `capacity` of them are written to `columns`. Returns how many there are.
+ * those it names ("size:8"): the first `capacity` of them are written to `columns`. Returns how many there are.
  */
 size_t jnsl_search_term_columns(const jnsl_search_query *query, size_t term, bool named, size_t *columns, size_t capacity);
 
@@ -304,7 +304,7 @@ size_t jnsl_search_split_query(const char *query, size_t length, jnsl_search_ran
 
 /*
  * -1, 0 or 1 for a before, equal to or after b in the search's alphabetical order: whitespace and punctuation,
- * then numbers by value, then letters whatever their case and accents, with the Swedish letters after z.
+ * then numbers by value, then letters whatever their case and accents.
  */
 int jnsl_search_compare_text(const char *a, size_t a_length, const char *b, size_t b_length);
 

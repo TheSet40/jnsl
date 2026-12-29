@@ -3,20 +3,20 @@
  *
  * - `a|b` either, `a&b` or `a&&b` both (each in any column); `&` binds tighter.
  * - `*` and `%` stand for any text, as little as possible; doubled (`**`), as much as possible. Every other character is literal.
- * - `^` / `$` anywhere in a term: the value starts / ends with it. A leading `-` is also `^`, a trailing @ £ € also `$`.
- * - `prio:8` searches the column named "prio" (key or header; without one, the only column beginning with it), and still
- *   the text "prio:8" everywhere. `\prio:8` searches the column alone. A column term reaches `namedOnly` columns too.
- * - `*!` excludes what follows it: `bring*!export` is `bring` without `export` anywhere after it. A term that starts
- *   with it is about the whole row: `*!test` (or `prio:*!8`) finds the rows where no searched column matches.
- *   There a lone `!` is enough: `!test`, `prio:!8`.
+ * - `^` / `$` anywhere in a term: the value starts / ends with it.
+ * - `size:8` searches the column named "size" (key or header; without one, the only column beginning with it), and still
+ *   the text "size:8" everywhere. `\size:8` searches the column alone. A column term reaches `namedOnly` columns too.
+ * - `*!` excludes what follows it: `cocoa*!sugar` is `cocoa` without `sugar` anywhere after it. A term that starts
+ *   with it is about the whole row: `*!test` (or `size:*!8`) finds the rows where no searched column matches.
+ *   There a lone `!` is enough: `!test`, `size:!8`.
  * - `t < 2026-12-05` (or `t: < 2026-12-05`; also `<=`, `>`, `>=`, and `=<` / `=>`) compares the column named "t": a date at
  *   its precision, a version part by part, a number by value, else alphabetically. An empty value is before everything.
- * - `~` before a term marks it without filtering: `prio:8 & ~oslo` keeps the prio 8 rows and marks oslo in them, `~oslo`
+ * - `~` before a term marks it without filtering: `size:8 & ~mint` keeps the size 8 rows and marks mint in them, `~mint`
  *   keeps every row. A query that begins with `~~` marks with every term. A term that only marks and finds nothing
  *   ranks 0, so sorting by similarity puts the rows it found first.
  * - `\^ \$ \* \% \& \! \~` are the characters themselves.
  *
- * A list where nothing matches is searched again for what is written almost as the query ("skelelf" finds Skellefteå);
+ * A list where nothing matches is searched again for what is written almost as the query ("avocdao" finds Avocado);
  * `options.typos` makes that always or never so.
  *
  * spec/search.md has the details; every other language of this library gives the same answers.
@@ -189,7 +189,7 @@ export function findMarks(text: string, highlight: SearchHighlight): SearchMark[
   return core.marks(highlight, text);
 }
 
-/** -1, 0 or 1 for a before, equal to or after b in the search's alphabetical order: numbers by value, å ä ö after z. */
+/** -1, 0 or 1 for a before, equal to or after b in the search's alphabetical order: numbers by value, letters by their base letter. */
 export function compareText(a: string, b: string): number {
   return core.compareText(a, b);
 }

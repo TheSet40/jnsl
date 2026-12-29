@@ -4,22 +4,22 @@ A library of things used across projects. So far: the **list search**, a small q
 ranked results and marked matches, that gives the same answers in JavaScript, PHP, C, C++, Rust, Go and WebAssembly.
 
 ```
-dhl & oslo            both, each in any column
-dhl | ups             either
-dhl*oslo              any text between
-!oslo                 rows without it
-prio:8                8 in the column "prio" (or the only column whose name begins so)
-prio:8 & ~oslo        prio 8 rows, with oslo marked (~ marks without filtering)
+tea & mint            both, each in any column
+tea | jam             either
+tea*mint              any text between
+!mint                 rows without it
+size:8                8 in the column "size" (or the only column whose name begins so)
+size:8 & ~mint        size 8 rows, with mint marked (~ marks without filtering)
 created < 2026-12-05  compare a column: dates, versions, numbers, text
-^dhl$                 exactly
+^tea$                 exactly
 ```
 
-Accents, case and spacing are optional: `goteborg` finds Göteborg, `post nord` finds PostNord. A value that has the
-text exactly as written (whatever its case) ranks above one found only through them: `goteborg` ranks Goteborg above
-Göteborg, and `göteborg` the other way around. Compile with a loose weight of 1 to rank them the same.
+Accents, case and spacing are optional: `jalapeno` finds Jalapeño, `ice cream` finds IceCream. A value that has the
+text exactly as written (whatever its case) ranks above one found only through them: `jalapeno` ranks Jalapeno above
+Jalapeño, and `jalapeño` the other way around. Compile with a loose weight of 1 to rank them the same.
 
-When nothing in a list matches, the list is searched again for what is written *almost* as the query: `skelelf` finds
-Skellefteå (see [Typos](#typos)).
+When nothing in a list matches, the list is searched again for what is written *almost* as the query: `avocdao` finds
+Avocado (see [Typos](#typos)).
 
 ## The syntax
 
@@ -27,23 +27,23 @@ Skellefteå (see [Typos](#typos)).
 
 | Syntax | Meaning |
 |---|---|
-| `goteborg` | Case, accents and spacing are optional: finds `Göteborg`, and `post nord` finds `PostNord`. |
-| `skelelf` | When nothing matches as written, a word with a typo is found: `skelelf` finds `Skellefteå` (from 4 letters, one typo; from 8, two). |
-| `dhl \| ups` | Either one. |
-| `dhl & oslo` | Both, each in any column (`&&` too). `&` binds tighter than `\|`. |
-| `dhl*oslo` | Any text between (`%` too), as little as possible. |
-| `dhl**oslo` | Any text between, as much as possible: the same rows, marked up to the last match. |
-| `dhl*!oslo` | `dhl` without `oslo` anywhere after it. |
-| `!oslo` | Rows where no searched column has `oslo` (`*!oslo` too). |
-| `^dhl` | The value starts with it. A leading `-` is `^` too. |
-| `dhl$` | The value ends with it. A trailing `@`, `£` or `€` is `$` too. |
-| `^dhl$` | The value is exactly it. |
-| `prio:8` | `8` in the column named `prio` (or the only column that begins so), and the text `prio:8` anywhere. |
-| `\prio:8` | Only in the column. |
-| `prio:!8` | Rows where that column has no `8`. |
+| `jalapeno` | Case, accents and spacing are optional: finds `Jalapeño`, and `ice cream` finds `IceCream`. |
+| `avocdao` | When nothing matches as written, a word with a typo is found: `avocdao` finds `Avocado` (from 4 letters, one typo; from 8, two). |
+| `tea \| jam` | Either one. |
+| `tea & mint` | Both, each in any column (`&&` too). `&` binds tighter than `\|`. |
+| `tea*mint` | Any text between (`%` too), as little as possible. |
+| `tea**mint` | Any text between, as much as possible: the same rows, marked up to the last match. |
+| `tea*!mint` | `tea` without `mint` anywhere after it. |
+| `!mint` | Rows where no searched column has `mint` (`*!mint` too). |
+| `^tea` | The value starts with it. |
+| `tea$` | The value ends with it. |
+| `^tea$` | The value is exactly it. |
+| `size:8` | `8` in the column named `size` (or the only column that begins so), and the text `size:8` anywhere. |
+| `\size:8` | Only in the column. |
+| `size:!8` | Rows where that column has no `8`. |
 | `created < 2026-12-05` | Compares a column with `<`, `<=`, `>` or `>=`: dates at the precision written, versions part by part, numbers by value, else alphabetically. |
-| `prio:8 & ~oslo` | `~` marks without filtering: the `prio` 8 rows stay, and those with `oslo` rank first. `~~` at the start of the query makes every term so. |
-| `H\&M` | A backslash makes `^ $ * % & ! ~` the characters themselves. There is no way to write a literal `\|`. |
+| `size:8 & ~mint` | `~` marks without filtering: the `size` 8 rows stay, and those with `mint` rank first. `~~` at the start of the query makes every term so. |
+| `R\&D` | A backslash makes `^ $ * % & ! ~` the characters themselves. There is no way to write a literal `\|`. |
 
 <!-- syntax:end -->
 
@@ -61,7 +61,7 @@ that happens is up to the code that compiles the query, in every language:
 | `off` | never |
 
 A term asks for exactly what is written when it has a digit (`12354` never finds 12345), a wildcard, a comparison, `^` or
-`$`, or when it excludes (`!oslo`). So `^skelelf` or `skelelf$` is how a user turns typos off.
+`$`, or when it excludes (`!mint`). So `^avocdao` or `avocdao$` is how a user turns typos off.
 
 The fallback needs a list, so what searches one does it by itself (`rank`, and JavaScript's item functions), while
 `matches` and `score`, which see one row, do not. For a loop of your own, `forRows(query, rows)` gives the query to use, and
@@ -84,7 +84,7 @@ are; the `meaning` has `backticked` code. Every example is checked by `node tool
 ## Showing what was searched
 
 - `describe(query)` tells, for every term, which columns it searches, whether it filters, excludes or only marks, and
-  whether it names a column that does not exist (`cty:oslo`, which is searched as plain text).
+  whether it names a column that does not exist (`tste:mint`, which is searched as plain text).
 - `explain(query, row)` tells which columns of a row each term matched, hidden ones included, and how: directly, through an
   accent or spacing, or with how many typos. `score` gives only the first column that matched, which need not be the best.
 
@@ -99,7 +99,7 @@ Every version has the same shape: compile a query for a list's columns once, the
 | C | `c/` (`jnsl/search.h`) | [c/README.md](c/README.md) |
 | C++ | `cpp/` (`jnsl/search.hpp`, over the C core) | [cpp/README.md](cpp/README.md) |
 | Rust | `rust/` (crate `jnsl`, module `search`) | [rust/README.md](rust/README.md) |
-| Go | `go/` (`github.com/TheSet40/jnsl/go/v4/search`) | [go/README.md](go/README.md) |
+| Go | `go/` (`github.com/TheSet40/jnsl/go/v5/search`) | [go/README.md](go/README.md) |
 | WebAssembly | `wasm/` (the Rust core with the JavaScript API) | [wasm/README.md](wasm/README.md) |
 
 In JavaScript:
@@ -107,15 +107,15 @@ In JavaScript:
 ```ts
 import { createMatcher, rankItems, matchHighlight, findMarks } from "jnsl/search";
 
-const columns = [{ key: "name", name: "Namn" }, { key: "created", name: "Skapad" }];
+const columns = [{ key: "name", name: "Name" }, { key: "created", name: "Created" }];
 
-const matches = createMatcher("dhl & created < 2026-12-05", columns);
+const matches = createMatcher("tea & created < 2026-12-05", columns);
 rows.filter((row) => matches([row.name, row.created]));          // values in the columns' order
 
-rankItems(items, "dhl", columns);                                 // best first, with the matched column and a similarity
-rankItems(items, "dhl", columns, { looseWeight: 1 });             // rank accent and spacing matches as direct ones
+rankItems(items, "tea", columns);                                 // best first, with the matched column and a similarity
+rankItems(items, "tea", columns, { looseWeight: 1 });             // rank accent and spacing matches as direct ones
 
-findMarks(text, matchHighlight("dhl*oslo", columns, "name"));     // [{ start, end, wildcard }] to mark in a column's text
+findMarks(text, matchHighlight("tea*mint", columns, "name"));     // [{ start, end, wildcard }] to mark in a column's text
 ```
 
 ## One answer everywhere

@@ -3,7 +3,7 @@
  * no regular expressions, locale functions or other features that differ between languages, only arrays of code
  * points and the tables of spec/tables.json.
  */
-import { ACCENTS, COLLATION, COMPOSE, EMPTY_TEXT, FOLD, LETTERS, PUNCTUATION, STRIP, WHITESPACE } from "./tables.ts";
+import { ACCENTS, COMPOSE, FOLD, LETTERS, PUNCTUATION, STRIP, WHITESPACE } from "./tables.ts";
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Text: a string as units (code points, a letter and its combining marks composed), each with its place in the string.
@@ -157,10 +157,10 @@ function trimUnits(units: number[]): number[] {
   return units.slice(start, end);
 }
 
-/** Nothing, only whitespace, or the dash lists show for a missing value. */
+/** Nothing, or only whitespace. */
 function isEmptyText(text: Text): boolean {
   const [start, end] = trimmedRange(text.raw, 0, text.raw.length);
-  return start === end || (end - start === 1 && text.raw[start] === EMPTY_TEXT);
+  return start === end;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -176,12 +176,12 @@ const KIND_END = 6;
 /** Like KIND_SPACES, but any run of separators: made only where separators are ignored. */
 const KIND_SEPARATORS = 7;
 
-/** In an alternative: one whitespace character. */
+/** For unitSource: whitespace, instead of a unit. */
 const ANY_WHITESPACE = -1;
 
 interface Element {
   kind: number;
-  /** KIND_CHAR: the alternatives, tried in order; each is folded code points or ANY_WHITESPACE, and may be empty. */
+  /** KIND_CHAR: the alternatives, tried in order; each is folded code points, and may be empty. */
   alternatives: number[][];
   /** KIND_NOT_AFTER: what must not match anywhere from here on. */
   excluded: Element[];
@@ -245,7 +245,7 @@ interface Pattern {
   required: string;
   /**
    * The texts, longest first, that every value the elements match has in its plain form (plainLetterOf): each run of
-   * written characters whose alternatives are all one unit of the same plain letter ("oslo", whose o also finds ö).
+   * written characters whose alternatives are all one unit of the same plain letter ("mint", whose o also finds ö).
    */
   plain: string[];
   /** Where each text of `plain` is in the elements: its first element and the one after its last, in pairs. */
@@ -283,7 +283,7 @@ interface Term {
   negated: boolean;
   /** Written with a leading "~" (or in a query that begins with "~~"): marked and ranked, but never removes a row. */
   markOnly: boolean;
-  /** Written with a name ("cty:oslo", "cty < 5") that is not one of the columns, so searched as text. */
+  /** Written with a name ("tste:mint", "tste < 5") that is not one of the columns, so searched as text. */
   unknownColumn: boolean;
   /** Where the term is in the query, in the string's own positions. */
   start: number;
@@ -323,7 +323,7 @@ function isUpper(codePoint: number): boolean {
 }
 
 /**
- * Written text as elements: camel case counts as words ("orderVikt" is "order Vikt"), any whitespace is optional
+ * Written text as elements: camel case counts as words ("orderDate" is "order Date"), any whitespace is optional
  * whitespace, and every character finds its accent alternatives.
  */
 function literalElements(written: number[], strict: boolean, separators: boolean): Element[] {
@@ -416,7 +416,7 @@ function run(elements: Element[], text: Text, start: number, positions: number[]
         let at = position;
         let matched = true;
         for (let item = 0; item < items.length; item++) {
-          if (at >= length || (items[item] === ANY_WHITESPACE ? !isWhitespace(text.folded[at]) : text.folded[at] !== items[item])) {
+          if (at >= length || text.folded[at] !== items[item]) {
             matched = false;
             break;
           }
@@ -527,7 +527,7 @@ function firstUnits(elements: Element[]): number[] | null {
   const units: number[] = [];
   const alternatives = elements[0].alternatives;
   for (let index = 0; index < alternatives.length; index++) {
-    if (alternatives[index].length === 0 || alternatives[index][0] === ANY_WHITESPACE) {
+    if (alternatives[index].length === 0) {
       return null;
     }
     units.push(alternatives[index][0]);
@@ -643,31 +643,16 @@ function findsUnit(written: Element, unit: number): boolean {
   return false;
 }
 
-let plainLetters: Map<number, number> | null = null;
-
 /**
- * The ASCII letter whose written character also finds this folded unit as one of its alternatives, all of them
- * single units (å, ä and æ are "a"); the unit itself when it is ASCII; else -1. Read when compiling a query only.
+ * The ASCII letter this folded unit is a form of (å, ã and æ are "a"), whose written character so finds the unit; the
+ * unit itself when it is ASCII; else -1.
  */
 function plainLetterOf(unit: number): number {
   if (unit < 0x80) {
     return unit;
   }
-  if (plainLetters === null) {
-    plainLetters = new Map();
-    alternativesOf(0);
-    for (const [key, alternatives] of accents!) {
-      if (key >= 0x80 || alternatives.some((alternative) => alternative.length !== 1 || alternative[0] < 0)) {
-        continue;
-      }
-      for (let index = 0; index < alternatives.length; index++) {
-        if (alternatives[index][0] >= 0x80 && !plainLetters.has(alternatives[index][0])) {
-          plainLetters.set(alternatives[index][0], key);
-        }
-      }
-    }
-  }
-  return plainLetters.get(unit) ?? -1;
+  const base = fold(stripAccents(unit));
+  return base >= 0x61 && base <= 0x7a ? base : -1;
 }
 
 /** Elements that may cover different lengths from which a search remembers failures, even without a wildcard. */
@@ -675,7 +660,7 @@ const MOST_VARYING = 6;
 
 /**
  * Whether a search for these elements should remember where it failed: with a wildcard, or with enough elements that
- * may cover different lengths (optional spacing, `ö` as nothing, `o` or `oe`), whose ways through a value that almost
+ * may cover different lengths (optional spacing, `ö` as `ö`, `o` or `oe`), whose ways through a value that almost
  * matches multiply. Fewer such elements cannot take long, and remembering costs more than it saves.
  */
 function remembersFailures(elements: Element[]): boolean {
@@ -830,6 +815,11 @@ function fastSource(elements: Element[], from: number, to: number): string {
   for (let index = from; index < to; index++) {
     const current = elements[index];
     if (current.kind === KIND_CHAR) {
+      if (current.alternatives.length > 1 && current.alternatives.every((alternative) => alternative.length === 1)) {
+        // Units that exclude each other: one class, which V8 matches faster than as many alternatives.
+        source += "[" + current.alternatives.map(([unit]) => unitSource(unit).replace(/[[\]]/g, "")).join("") + "]";
+        continue;
+      }
       const alternatives: string[] = [];
       for (let alternative = 0; alternative < current.alternatives.length; alternative++) {
         let items = "";
@@ -1606,14 +1596,9 @@ function stripAccents(folded: number): number {
   return base < 0 ? folded : base;
 }
 
-/** A unit's weight among letters, or -1 when it is no letter. å ä ö follow z; other accents do not count. */
+/** A unit's weight among letters, or -1 when it is no letter: that of its base letter, accents do not count. */
 function letterWeight(codePoint: number): number {
   const folded = fold(codePoint);
-  for (let index = 0; index < COLLATION.length; index += 2) {
-    if (COLLATION[index] === folded) {
-      return COLLATION[index + 1];
-    }
-  }
   const base = fold(stripAccents(folded));
   if (base >= 0x61 && base <= 0x7a) {
     return base - 0x60;
@@ -1656,7 +1641,7 @@ function otherWeight(codePoint: number): number {
 
 /**
  * -1, 0 or 1 for a before, equal to or after b: whitespace, punctuation and symbols first, then numbers by value,
- * then letters a–z å ä ö whatever their case and accents, then other letters; text that begins another comes first.
+ * then letters a–z whatever their case and accents, then other letters; text that begins another comes first.
  */
 export function compareUnits(a: number[], b: number[]): number {
   let indexA = 0;
@@ -1957,15 +1942,10 @@ function newTerm(patterns: Pattern[], negated: boolean, unknownColumn: boolean):
   return { patterns, negated, markOnly: false, unknownColumn, start: 0, end: 0 };
 }
 
-/** null for a term that asks for nothing (yet), e.g. "^" or "prio:". */
+/** null for a term that asks for nothing (yet), e.g. "^" or "size:". */
 function parseTerm(source: number[], columns: ParsedColumn[], separators: boolean): Term | null {
-  // A leading "-" is "^"; a trailing "@", "£" or "€" is "$".
-  let startsWith = source.length > 0 && source[0] === 0x2d;
-  const lastUnit = source.length > 0 ? source[source.length - 1] : 0;
-  let endsWith = lastUnit === 0x40 || lastUnit === 0xa3 || lastUnit === 0x20ac;
-  const from = startsWith ? 1 : 0;
-  const to = Math.max(from, endsWith ? source.length - 1 : source.length);
-  const written = source.slice(from, to);
+  let startsWith = false;
+  let endsWith = false;
 
   // The markers. A "!" that begins the term, or the value after its first colon, is short for "*!":
   // nothing but whitespace and "^" may stand between it and the term's start or that colon.
@@ -1973,9 +1953,9 @@ function parseTerm(source: number[], columns: ParsedColumn[], separators: boolea
   let bangMayExclude = true;
   let colonSeen = false;
   let index = 0;
-  while (index < written.length) {
-    const codePoint = written[index];
-    const next = index + 1 < written.length ? written[index + 1] : -1;
+  while (index < source.length) {
+    const codePoint = source[index];
+    const next = index + 1 < source.length ? source[index + 1] : -1;
     if (codePoint === 0x5c && (next === 0x5e || next === 0x24 || next === 0x2a || next === 0x25 || next === 0x26 || next === 0x21 || next === 0x7e)) {
       text.push(next);
       bangMayExclude = false;
@@ -1995,10 +1975,10 @@ function parseTerm(source: number[], columns: ParsedColumn[], separators: boolea
     }
     if (codePoint === 0x2a || codePoint === 0x25) {
       let end = index;
-      while (end < written.length && (written[end] === 0x2a || written[end] === 0x25)) {
+      while (end < source.length && (source[end] === 0x2a || source[end] === 0x25)) {
         end++;
       }
-      if (end < written.length && written[end] === 0x21) {
+      if (end < source.length && source[end] === 0x21) {
         text.push(MARK_NOT_AFTER);
         end++;
       } else {
@@ -2165,7 +2145,7 @@ export type Typos = (typeof Typos)[keyof typeof Typos];
 
 /** What a query does with the separators of a value and of what was written: whitespace, "_" and "-". */
 export const Separators = {
-  /** As written: only whitespace is optional ("post nord" finds PostNord, "x-wing" needs the hyphen). */
+  /** As written: only whitespace is optional ("ice cream" finds IceCream, "x-wing" needs the hyphen). */
   literal: "literal",
   /** Optional between any two written characters, so "xwing", "x wing" and "x-wing" all find "X_Wing" and "X-wing". */
   ignore: "ignore",
@@ -2933,7 +2913,7 @@ export interface TermDescription {
   kind: TermKind;
   /** The indexes of every column it searches. */
   columns: number[];
-  /** Those of them the term names ("prio:8"); empty when it names none. */
+  /** Those of them the term names ("size:8"); empty when it names none. */
   namedColumns: number[];
   /** It is written with a name before ":" or a comparison that no column has (or several begin with), so it is searched as text. */
   unknownColumn: boolean;
@@ -2941,7 +2921,7 @@ export interface TermDescription {
   typos: number;
 }
 
-/** The query's terms, in order; one that asks for nothing (yet), as "prio:", is left out. */
+/** The query's terms, in order; one that asks for nothing (yet), as "size:", is left out. */
 export function describe(query: Query): TermDescription[] {
   const described: TermDescription[] = [];
   for (let part = 0; part < query.parts.length; part++) {

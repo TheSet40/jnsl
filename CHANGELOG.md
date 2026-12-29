@@ -3,6 +3,34 @@
 Versions follow [Semantic Versioning](https://semver.org/). A release that only makes the search faster is a patch;
 3.1.0, 3.4.0, 3.5.0 and 3.6.0 were numbered as features by mistake, and keep their published numbers.
 
+## 5.0.0 (2026-12-29)
+
+The search no longer has the habits of the applications it came from: no language, currency or trade is preferred.
+Queries can answer differently, so read the changes before upgrading.
+
+### Changed
+
+- **`^` and `$` are the only anchors.** A leading `-` and a trailing `@`, `£` or `€` were anchors too; they are now the
+  characters themselves, so `-5` finds -5 and `100€` finds 100€. Write `^tea` for `-tea` and `tea$` for `tea@`.
+- **Every accented Latin letter is found by its base letter**, not only those of a few languages: `skoda` finds Škoda, `lodz`
+  finds Łódź. The base comes from Unicode, and for letters it does not decompose (ø, ł, đ, ß, æ …) from ICAO Doc 9303.
+- **An accented letter in a query is no longer optional.** `ö` finds ö, o and oe, not whitespace or nothing: `malmö` does
+  not find `malm`, and a lone `ö` does not find every value.
+- **Alphabetical order is by base letter** (`compareText`, `name < c`): å and ä sort with a, ö and ø with o, ü with u. Before, å, ä and
+  ö came after z. Sort with your language's own collation (`Intl.Collator`) where its order matters.
+- **Only nothing or whitespace is an empty value** in a comparison. `—` was too: give a missing value as null instead.
+- **PHP `SearchTerms::split()` keeps every part**; it silently kept the first 20. `SearchTerms::MAX_TERMS` is gone: give the limit as
+  the second argument.
+- **Rust `Query::required_at`** also gives texts whose letters find accented ones. A value with more than ASCII may have such a
+  letter as another character: see its documentation if you call it.
+- Go's module path is `github.com/TheSet40/jnsl/go/v5`.
+- The syntax tips have the same ids with other examples and, for `starts` and `ends`, other meanings.
+
+### Speed
+
+A letter has more forms, so filtering by words takes 5–40 % longer in PHP, C, C++, Rust and Go (Go the most), and marking about
+30 % longer in JavaScript and PHP. JavaScript filters about as fast as before, and WebAssembly up to 30 % faster (`docs/performance.md`).
+
 ## 4.1.0 (2026-12-21)
 
 Separators can be ignored, and the syntax is available as data. Nothing changes for a query compiled as before.
@@ -126,7 +154,7 @@ Faster in JavaScript and a smaller JavaScript bundle, with the same answers (`do
 ### Changed
 
 - **JavaScript matches most patterns with a `RegExp`** translated from them, where V8's backtracking stays bounded
-  and a value's units are its UTF-16 code units. On long values, as in Logex's lists, ranking is about 10× faster than
+  and a value's units are its UTF-16 code units. On long values, as in lists with a joined text column, ranking is about 10× faster than
   in 3.0.0 and faster than 1.3's regular expressions; filtering is about 13× faster. Other patterns and values go
   through the reference matcher as before.
 - **The JavaScript tables are stored compactly** (differences in base 36) and decoded when the module loads:

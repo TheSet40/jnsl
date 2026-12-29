@@ -1,0 +1,77 @@
+[
+  {
+    "name": "punctuation at the ends of a term is text: only ^ and $ are anchors",
+    "columns": [{"key":"value"}],
+    "rows": [["-5"], ["5 kg"], ["15"], ["100€"], ["100"], ["2100"], ["me@example.com"], ["me"], ["£20"], ["a-"]],
+    "checks": [
+      {"name":"a negative number","query":"-5","matches":[0]},
+      {"query":"^-5$","matches":[0]},
+      {"name":"an amount","query":"100€","matches":[3]},
+      {"query":"£20","matches":[8]},
+      {"name":"the beginning of an address","query":"me@","matches":[6]},
+      {"query":"-","matches":[0,9]},
+      {"query":"@","matches":[6]},
+      {"query":"€","matches":[3]},
+      {"name":"excluded","query":"!-5","matches":[1,2,3,4,5,6,7,8,9]},
+      {"name":"in a column","query":"\\value:-5","matches":[0]}
+    ]
+  },
+  {
+    "name": "accents are optional in every language",
+    "columns": [{"key":"value"}],
+    "rows": [["Łódź"], ["Škoda"], ["São Paulo"], ["Crème brûlée"], ["Việt Nam"], ["Reykjavík"], ["Þingvellir"], ["İstanbul"], ["Diyarbakır"], ["Αθήνα"], ["Чайка"], ["Ærø"], ["Đà Nẵng"], ["Müller"], ["Straße"], ["Ħamrun"], ["cœur"], ["Ål"]],
+    "checks": [
+      {"query":"lodz","matches":[0]},
+      {"query":"skoda","matches":[1]},
+      {"query":"sao paulo","matches":[2]},
+      {"query":"creme brulee","matches":[3]},
+      {"query":"viet nam","matches":[4]},
+      {"query":"reykjavik","matches":[5]},
+      {"query":"tingvellir","matches":[6]},
+      {"query":"istanbul","matches":[7]},
+      {"query":"diyarbakir","matches":[8]},
+      {"query":"αθηνα","matches":[9]},
+      {"query":"чаика","matches":[10]},
+      {"query":"aro","matches":[11]},
+      {"query":"da nang","matches":[12]},
+      {"query":"muller","matches":[13]},
+      {"query":"hamrun","matches":[15]},
+      {"query":"al","matches":[17]}
+    ]
+  },
+  {
+    "name": "an accented letter finds itself, its base letter and its transliteration, and no less than a letter",
+    "columns": [{"key":"value"}],
+    "rows": [["Müller"], ["Muller"], ["Mueller"], ["Mller"], ["M ller"], ["Mùller"], ["ø"], ["o"], ["oe"], ["x"], [" "], ["ss"], ["=x"], ["≠x"], ["Thor"]],
+    "checks": [
+      {"query":"müller","matches":[0,1,2]},
+      {"query":"muller","matches":[0,1,5]},
+      {"query":"^ø$","matches":[6,7,8]},
+      {"query":"ß","matches":[11]},
+      {"query":"þor","matches":[14]},
+      {"name":"a symbol is not a letter with an accent","query":"=x","matches":[12]}
+    ]
+  },
+  {
+    "name": "alphabetical order is by base letter, whatever the language",
+    "checks": [
+      {"compare":["å","b"],"order":-1},
+      {"compare":["ö","z"],"order":-1},
+      {"compare":["ø","p"],"order":-1},
+      {"compare":["ł","m"],"order":-1},
+      {"compare":["ä","a"],"order":0},
+      {"compare":["š","t"],"order":-1},
+      {"compare":["z","α"],"order":-1}
+    ]
+  },
+  {
+    "name": "only nothing or whitespace is an empty value",
+    "columns": [{"key":"n"}],
+    "rows": [["—"], ["-"], ["n/a"], [""], [" "], [null], ["3"]],
+    "checks": [
+      {"query":"n < 5","matches":[3,4,5,6]},
+      {"query":"n > 5","matches":[]},
+      {"query":"\\n:—","matches":[0]}
+    ]
+  }
+]

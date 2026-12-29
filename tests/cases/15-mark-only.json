@@ -30,7 +30,7 @@
       {"name":"\\~ is the character","query":"\\~tilde","matches":[4]},
       {"name":"\\~ is the character inside a term","query":"a\\~b","matches":[6]},
       {"name":"the character after the marker","query":"~\\~tilde","matches":[0,1,2,3,4,5,6,7]},
-      {"name":"a ~ after a leading - is the character","query":"-~tilde","matches":[4]},
+      {"name":"a ~ that is not first is the character","query":"-~tilde","matches":[]},
 
       {"name":"the rows found rank first; the others 0","query":"~oslo","scores":[[0,2,1],[1,0,0],[2,0,0],[3,2,1],[4,0,0],[5,0,0],[6,0,0],[7,0,0]]},
       {"name":"a part ranks by its weakest term, one that found nothing ranks 0","query":"prio:8 & ~oslo","scores":[[0,1,1],[2,0,0]]},
@@ -40,7 +40,7 @@
 
       {"name":"marked like any term","query":"prio:8 & ~oslo","column":"city","text":"Oslo","marks":[["Oslo","written"]]},
       {"name":"every term marks","query":"~~dhl & oslo","column":null,"text":"DHL Oslo","marks":[["DHL","written"],[" ","plain"],["Oslo","written"]]},
-      {"name":"with a leading -","query":"~-ups","column":"name","text":"UPS","marks":[["UPS","written"]]},
+      {"name":"a - is part of the text","query":"~-ups","column":"name","text":"UPS","marks":[["UPS","plain"]]},
       {"name":"an excluded term marks nothing","query":"~!oslo","column":"city","text":"Oslo","marks":"none"}
     ]
   },

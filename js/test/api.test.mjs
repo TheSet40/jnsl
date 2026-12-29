@@ -123,7 +123,7 @@ test("splitQuery gives the parts as written", () => {
 
 test("compareText sorts", () => {
   const sorted = ["z", "Ö", "a10", "a9", "å", "Ä", "A", "b", "_", "10", "9", " "].sort(compareText);
-  assert.deepEqual(sorted, [" ", "_", "9", "10", "A", "a9", "a10", "b", "z", "å", "Ä", "Ö"]);
+  assert.deepEqual(sorted, [" ", "_", "9", "10", "å", "Ä", "A", "a9", "a10", "b", "Ö", "z"]);
   assert.equal(compareText("a", "A"), 0);
 });
 

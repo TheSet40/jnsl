@@ -4,13 +4,10 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::comparison::Comparison;
-use super::tables::ACCENTS;
-use super::text::{fold, is_separator, is_whitespace};
+use super::tables::{ACCENTS, ACCENT_PLACES};
+use super::text::{fold, is_separator, is_whitespace, lookup_pair, strip_accents};
 use super::typos::TypoText;
 use super::SearchType;
-
-/// In an alternative: one whitespace character.
-const ANY_WHITESPACE: i32 = -1;
 
 #[derive(Debug, Clone)]
 pub(crate) enum Kind {
@@ -39,7 +36,7 @@ pub(crate) struct Element {
 pub(crate) struct Elements {
     pub(crate) list: Vec<Element>,
     /// The alternatives of every `Kind::Char`, one after another, each as its length and then its items: folded
-    /// code points or `ANY_WHITESPACE`. An alternative may be empty. They are in one list, as the accents table has
+    /// code points. An alternative may be empty. They are in one list, as the accents table has
     /// them, so that a pattern is built and searched without a list per character.
     alternatives: Vec<i32>,
     /// What a match can begin with (see `first_units`).
@@ -75,6 +72,12 @@ impl First {
     }
 }
 
+/// Whether a unit can only be the first of a character's alternatives (`encoded`): both are ASCII, and the accents
+/// table gives an ASCII character no other ASCII alternative. Most units of most values are settled by this.
+fn only_first_can_find(encoded: &[i32], unit: i32) -> bool {
+    unit < 0x80 && matches!(encoded, &[1, 0..0x80, ..])
+}
+
 /// The alternatives in `encoded` (each its length and then its items), one at a time.
 fn each_alternative(mut encoded: &[i32]) -> impl Iterator<Item = &[i32]> {
     std::iter::from_fn(move || {
@@ -102,7 +105,7 @@ impl Elements {
         self.push_char(&[0]);
     }
 
-    /// Written text as elements: camel case counts as words ("orderVikt" is "order Vikt"), any whitespace is
+    /// Written text as elements: camel case counts as words ("orderDate" is "order Date"), any whitespace is
     /// optional whitespace, and every character finds its accent alternatives. `strict`: every character as it is
     /// written, only its case is free.
     pub(crate) fn push_written(&mut self, written: &[i32], strict: bool, separators: bool) {
@@ -266,7 +269,7 @@ pub(crate) struct Term {
     pub(crate) negated: bool,
     /// Written with a leading "~" (or in a query that begins with "~~"): marked and ranked, but never removes a row.
     pub(crate) mark_only: bool,
-    /// Written with a name ("cty:oslo", "cty < 5") that is not one of the columns, so searched as text.
+    /// Written with a name ("tste:mint", "tste < 5") that is not one of the columns, so searched as text.
     pub(crate) unknown_column: bool,
     /// Where the term is in the query, in bytes.
     pub(crate) source: Range<usize>,
@@ -282,20 +285,13 @@ impl Term {
 
 /// The alternatives the accents table gives a written character, as the table has them: each its length and items.
 fn alternatives_of(folded: i32) -> Option<&'static [i32]> {
-    let mut index = 0;
-    while index < ACCENTS.len() {
-        let key = ACCENTS[index];
-        let start = index + 2;
-        let mut end = start;
-        for _ in 0..ACCENTS[index + 1] {
-            end += 1 + ACCENTS[end] as usize;
-        }
-        if key == folded {
-            return Some(&ACCENTS[start..end]);
-        }
-        index = end;
+    let place = lookup_pair(&ACCENT_PLACES, folded)? as usize;
+    let start = place + 1;
+    let mut end = start;
+    for _ in 0..ACCENTS[place] {
+        end += 1 + ACCENTS[end] as usize;
     }
-    None
+    Some(&ACCENTS[start..end])
 }
 
 fn is_lower_or_digit(code_point: i32) -> bool {
@@ -381,19 +377,19 @@ fn run(
                 &Kind::Char(first, last) => {
                     // tried: where the next alternative is.
                     let mut alternative = if entering { first } else { tried[index] };
+                    if position < length && only_first_can_find(&elements.alternatives[first..last], folded[position]) {
+                        if alternative == first && elements.alternatives[first + 1] == folded[position] {
+                            end = Some(position + 1);
+                        }
+                        alternative = last;
+                    }
                     while alternative < last && end.is_none() {
                         let items = alternative + 1..alternative + 1 + elements.alternatives[alternative] as usize;
                         alternative = items.end;
                         let mut at = position;
                         let mut matched = true;
                         for &item in &elements.alternatives[items] {
-                            let fits = at < length
-                                && (if item == ANY_WHITESPACE {
-                                    is_whitespace(folded[at])
-                                } else {
-                                    folded[at] == item
-                                });
-                            if !fits {
+                            if at >= length || folded[at] != item {
                                 matched = false;
                                 break;
                             }
@@ -494,7 +490,7 @@ fn matches_from(elements: &Elements, folded: &[i32], position: usize) -> bool {
 const MOST_VARYING: usize = 6;
 
 /// Whether a search for these elements should remember where it failed: with a wildcard, or with enough elements that
-/// may cover different lengths (optional spacing, `ö` as nothing, `o` or `oe`), whose ways through a value that almost
+/// may cover different lengths (optional spacing, `ö` as `ö`, `o` or `oe`), whose ways through a value that almost
 /// matches multiply. Fewer such elements cannot take long, and remembering costs more than it saves.
 fn remembers_failures(elements: &Elements) -> bool {
     let mut varying = 0;
@@ -541,7 +537,6 @@ fn first_units(elements: &Elements) -> Option<First> {
                 for alternative in elements.alternatives_of(element).into_iter().flat_map(each_alternative) {
                     match alternative.first() {
                         None => optional = true,
-                        Some(&ANY_WHITESPACE) => first.whitespace = true,
                         Some(&unit) => first.add(unit),
                     }
                 }
@@ -669,30 +664,14 @@ fn keep_longer(longest: &mut Vec<u8>, run: &mut Vec<u8>) {
     run.clear();
 }
 
-/// The ASCII letter whose written character also finds this folded unit as one of its alternatives, all of them
-/// single units (å, ä and æ are "a"); the unit itself when it is ASCII. Read when compiling a query only.
+/// The ASCII letter this folded unit is a form of (å, ã and æ are "a"), whose written character so finds the unit; the
+/// unit itself when it is ASCII.
 fn plain_letter_of(unit: i32) -> Option<u8> {
     if (0..0x80).contains(&unit) {
         return Some(unit as u8);
     }
-    let mut index = 0;
-    while index < ACCENTS.len() {
-        let key = ACCENTS[index];
-        let start = index + 2;
-        let mut end = start;
-        for _ in 0..ACCENTS[index + 1] {
-            end += 1 + ACCENTS[end] as usize;
-        }
-        let alternatives = &ACCENTS[start..end];
-        if (0..0x80).contains(&key)
-            && each_alternative(alternatives).all(|items| matches!(items, &[0..=i32::MAX]))
-            && each_alternative(alternatives).any(|items| items == [unit])
-        {
-            return Some(key as u8);
-        }
-        index = end;
-    }
-    None
+    let base = fold(strip_accents(unit));
+    (0x61..=0x7a).contains(&base).then_some(base as u8)
 }
 
 /// The plain letter every alternative of the element is.
@@ -742,12 +721,42 @@ pub(crate) enum PlainIn {
     InUnits,
 }
 
+/// Whether the value may have a plain run, some of its letters with accents: somewhere, each letter is itself or some
+/// character beyond ASCII, with any combining marks after it. Told from the bytes, so that few values are decoded in vain.
+fn may_have_accented(value: &[u8], letters: &[u8]) -> bool {
+    (0..value.len()).any(|start| {
+        let mut at = start;
+        letters.iter().all(|&letter| {
+            match value.get(at) {
+                Some(unit) if unit.is_ascii() => {
+                    if unit.to_ascii_lowercase() != letter {
+                        return false;
+                    }
+                    at += 1;
+                }
+                Some(_) if letter.is_ascii_lowercase() => {
+                    at += 1;
+                    while value.get(at).is_some_and(|unit| unit & 0xc0 == 0x80) {
+                        at += 1;
+                    }
+                }
+                _ => return false,
+            }
+            while matches!(value.get(at), Some(0xcc | 0xcd)) {
+                at += 2;
+            }
+            true
+        })
+    })
+}
+
 /// Whether the value has the plain runs: a run with letters that also find accented units is only in an ASCII value
 /// as written; in another, it may be written with those units.
 pub(crate) fn plain_in_bytes(pattern: &Pattern, value: &[u8]) -> PlainIn {
     for run in &pattern.plain {
         if !has_required(value, &run.letters) {
-            return if value.is_ascii() { PlainIn::Missing } else { PlainIn::InUnits };
+            let missing = value.is_ascii() || !may_have_accented(value, &run.letters);
+            return if missing { PlainIn::Missing } else { PlainIn::InUnits };
         }
     }
     PlainIn::Found
@@ -759,9 +768,13 @@ pub(crate) fn has_plain_units(pattern: &Pattern, folded: &[i32]) -> bool {
     pattern.plain.iter().all(|run| {
         folded.windows(run.elements.len()).any(|units| {
             units.iter().zip(&elements.list[run.elements.clone()]).all(|(&unit, element)| {
-                elements
-                    .alternatives_of(element)
-                    .is_some_and(|encoded| each_alternative(encoded).any(|items| items == [unit]))
+                elements.alternatives_of(element).is_some_and(|encoded| {
+                    if only_first_can_find(encoded, unit) {
+                        encoded[1] == unit
+                    } else {
+                        each_alternative(encoded).any(|items| items == [unit])
+                    }
+                })
             })
         })
     })

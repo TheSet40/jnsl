@@ -5,8 +5,8 @@ same shape as 2.1. It changes the answer for queries that start a term with `~`,
 
 ## Why
 
-A list view (control-logex's `MasterDetailView`) should let the **user** decide, in the query, whether a search
-filters the list or only marks where the text is. Filtering stays the default. control-logex already filters
+A list view (in application A) should let the **user** decide, in the query, whether a search
+filters the list or only marks where the text is. Filtering stays the default. Application A already filters
 (`createMatcher`), sorts and marks (`matchHighlight`) in separate steps, so the views need no code change when
 `matches` keeps the rows a mark-only term would have removed.
 
@@ -59,5 +59,5 @@ filters the list or only marks where the text is. Filtering stays the default. c
 
 ## Not in this change
 
-- control-logex: adopting jnsl 3 replaces its `helpers/SearchUtils`. Sorting the found rows first there would be a
+- application A: adopting jnsl 3 replaces its own search. Sorting the found rows first there would be a
   change to its `sortItems` (sort by `score` when the query has mark-only terms); not planned, since it is unlikely.

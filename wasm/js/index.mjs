@@ -4,20 +4,20 @@
  *
  * - `a|b` either, `a&b` or `a&&b` both (each in any column); `&` binds tighter.
  * - `*` and `%` stand for any text, as little as possible; doubled (`**`), as much as possible. Every other character is literal.
- * - `^` / `$` anywhere in a term: the value starts / ends with it. A leading `-` is also `^`, a trailing @ £ € also `$`.
- * - `prio:8` searches the column named "prio" (key or header; without one, the only column beginning with it), and still
- *   the text "prio:8" everywhere. `\prio:8` searches the column alone. A column term reaches `namedOnly` columns too.
- * - `*!` excludes what follows it: `bring*!export` is `bring` without `export` anywhere after it. A term that starts
- *   with it is about the whole row: `*!test` (or `prio:*!8`) finds the rows where no searched column matches.
- *   There a lone `!` is enough: `!test`, `prio:!8`.
+ * - `^` / `$` anywhere in a term: the value starts / ends with it.
+ * - `size:8` searches the column named "size" (key or header; without one, the only column beginning with it), and still
+ *   the text "size:8" everywhere. `\size:8` searches the column alone. A column term reaches `namedOnly` columns too.
+ * - `*!` excludes what follows it: `cocoa*!sugar` is `cocoa` without `sugar` anywhere after it. A term that starts
+ *   with it is about the whole row: `*!test` (or `size:*!8`) finds the rows where no searched column matches.
+ *   There a lone `!` is enough: `!test`, `size:!8`.
  * - `t < 2026-12-05` (or `t: < 2026-12-05`; also `<=`, `>`, `>=`, and `=<` / `=>`) compares the column named "t": a date at
  *   its precision, a version part by part, a number by value, else alphabetically. An empty value is before everything.
- * - `~` before a term marks it without filtering: `prio:8 & ~oslo` keeps the prio 8 rows and marks oslo in them, `~oslo`
+ * - `~` before a term marks it without filtering: `size:8 & ~mint` keeps the size 8 rows and marks mint in them, `~mint`
  *   keeps every row. A query that begins with `~~` marks with every term. A term that only marks and finds nothing
  *   ranks 0, so sorting by similarity puts the rows it found first.
  * - `\^ \$ \* \% \& \! \~` are the characters themselves.
  *
- * A list where nothing matches is searched again for what is written almost as the query ("skelelf" finds Skellefteå);
+ * A list where nothing matches is searched again for what is written almost as the query ("avocdao" finds Avocado);
  * `options.typos` makes that always or never so.
  *
  * spec/search.md has the details.
@@ -85,7 +85,7 @@
  * @property {number} end
  * @property {"filter" | "exclude" | "mark"} kind Whether rows need it, must not have it, or are only marked and ranked by it.
  * @property {number[]} columns The indexes of every column it searches.
- * @property {number[]} namedColumns Those of them the term names ("prio:8"); empty when it names none.
+ * @property {number[]} namedColumns Those of them the term names ("size:8"); empty when it names none.
  * @property {boolean} unknownColumn It is written with a name before ":" or a comparison that no column has (or several
  * begin with), so it is searched as text.
  * @property {number} typos How many typos a match may have with this query; 0 for none.
@@ -328,8 +328,8 @@ function writeEmptyRow() {
 
 /**
  * Which values a query looks at, from what the module returned (query_required): per column, and last for the
- * values beyond the columns, an expression for the texts of which a value must have one (ASCII, in either case; a
- * character beyond ASCII is never taken for one of them), null when every value is looked at, undefined when none
+ * values beyond the columns, an expression for the texts of which a value must have one (ASCII, in either case; each
+ * letter itself or a character beyond ASCII, which may be the letter with an accent, and any combining marks), null when every value is looked at, undefined when none
  * is. Frees what the module returned.
  * @param {number} pointer
  * @param {number} count
@@ -353,8 +353,10 @@ function takeRequired(pointer, count) {
       const size = memoryView.getUint32(at, true);
       // ASCII: a byte is a character. The beginning of a long text is enough: a value without it lacks the text.
       const text = String.fromCharCode(...memoryBytes.subarray(at + 4, at + 4 + Math.min(size, MOST_REQUIRED)));
-      // Each character is written so that it stands for itself in an expression.
-      list.push(text.replace(/[^a-z0-9]/g, (character) => `\\x${character.charCodeAt(0).toString(16).padStart(2, "0")}`));
+      list.push([...text].map((character) => /[a-z]/.test(character)
+        ? `(?:${character}|[^\\x00-\\x7f\\u0300-\\u036f])[\\u0300-\\u036f]*`
+        // Written so that it stands for itself in an expression.
+        : `\\x${character.charCodeAt(0).toString(16).padStart(2, "0")}`).join(""));
       at += 4 + size;
     }
     looksAt.push(list.length === 0 ? undefined : new RegExp(list.join("|"), "i"));
@@ -606,7 +608,7 @@ const TERM_KINDS = /** @type {const} */ (["filter", "exclude", "mark"]);
 const MATCH_KINDS = /** @type {const} */ (["direct", "loose", "typo"]);
 
 /**
- * The query's terms, in order; one that asks for nothing (yet), as "prio:", is left out.
+ * The query's terms, in order; one that asks for nothing (yet), as "size:", is left out.
  * @param {Query} query
  * @returns {TermDescription[]}
  */
@@ -797,7 +799,7 @@ export function splitQuery(query) {
 }
 
 /**
- * -1, 0 or 1 for a before, equal to or after b in the search's alphabetical order: numbers by value, å ä ö after z.
+ * -1, 0 or 1 for a before, equal to or after b in the search's alphabetical order: numbers by value, letters by their base letter.
  * @param {string} a
  * @param {string} b
  * @returns {number}

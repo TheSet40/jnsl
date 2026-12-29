@@ -18,15 +18,15 @@ The [C++ wrapper](../cpp/README.md) is built on this.
 int main(void) {
   /* The columns describe a row's values, in order: key, header (or NULL), named-only, weight. */
   const jnsl_search_column columns[] = {
-    { "name", 4, "Namn", 4, false, 1.0 },
-    { "prio", 4, "Prioritet", 9, false, 0.5 },
+    { "name", 4, "Name", 4, false, 1.0 },
+    { "size", 4, "Dimension", 9, false, 0.5 },
     { "note", 4, NULL, 0, true, 1.0 }, /* searched only by a term that names it: note:x */
   };
   /* A row: each value as text with its length, or NULL for a missing value. */
-  const jnsl_search_value row[] = { { "DHL Express Oslo", 16 }, { "8", 1 }, { NULL, 0 } };
+  const jnsl_search_value row[] = { { "Tea Organic Mint", 16 }, { "8", 1 }, { NULL, 0 } };
 
   /* Compile once per search, then ask about every row. */
-  const char *typed = "dhl*oslo & prio:8";
+  const char *typed = "tea*mint & size:8";
   jnsl_search_query *query = jnsl_search_compile(typed, strlen(typed), columns, 3);
   if (query == NULL) {
     return 1; /* out of memory */
@@ -58,9 +58,9 @@ int main(void) {
 ```
 matches: yes
 column 1, similarity 0.5
-written: "DHL"
-wildcard: " Express "
-written: "Oslo"
+written: "Tea"
+wildcard: " Organic "
+written: "Mint"
 ```
 
 | | |
@@ -79,7 +79,7 @@ written: "Oslo"
 | `jnsl_search_literal_highlight(query, length)` | what a plain text search marks; `NULL` when nothing |
 | `jnsl_search_marks(highlight, text, length, marks, capacity)` | the marked pieces: `start`, `end` (byte offsets), `wildcard` |
 | `jnsl_search_split_query(query, length, parts, capacity)` | the query's `\|` parts, as byte ranges |
-| `jnsl_search_compare_text(a, a_length, b, b_length)` | the search's alphabetical order: numbers by value, å ä ö after z |
+| `jnsl_search_compare_text(a, a_length, b, b_length)` | the search's alphabetical order: numbers by value, letters by their base letter |
 | `jnsl_search_query_free(query)`, `jnsl_search_highlight_free(highlight)` | free what the functions above made; `NULL` is allowed |
 
 The header documents each of them, and the syntax.
@@ -98,7 +98,7 @@ The header documents each of them, and the syntax.
 - **Nothing is shared or global.** A compiled query and a highlight are never changed by the functions that read
   them, so any number of threads may use the same one at once.
 - **Ranking.** A match of exactly what was written, whatever its case (a direct match), ranks in full; one found
-  only through an optional accent or optional spacing (`goteborg` for Göteborg, `post nord` for PostNord) is
+  only through an optional accent or optional spacing (`jalapeno` for Jalapeño, `ice cream` for IceCream) is
   multiplied by the query's loose weight, 0.9 unless given:
 
   ```c
@@ -108,8 +108,8 @@ The header documents each of them, and the syntax.
   ```
 
   Begin with `JNSL_SEARCH_DEFAULT_OPTIONS`: options that are all zero bytes have the loose weight 0.
-- **Typos.** When no row matches, `jnsl_search_rank` searches again for rows written almost as the query (`skelelf` for
-  Skellefteå). `options.typos` is `JNSL_SEARCH_TYPOS_FALLBACK`, `_ALWAYS` (also for one row) or `_OFF`. For marks and
+- **Typos.** When no row matches, `jnsl_search_rank` searches again for rows written almost as the query (`avocdao` for
+  Avocado). `options.typos` is `JNSL_SEARCH_TYPOS_FALLBACK`, `_ALWAYS` (also for one row) or `_OFF`. For marks and
   scores that agree with such a list, use the query of `jnsl_search_for_rows`; free only the one you compiled, last.
 - **Separators.** `options.separators` is `JNSL_SEARCH_SEPARATORS_LITERAL` (the default: only whitespace is optional,
   `x-wing` needs its hyphen) or `JNSL_SEARCH_SEPARATORS_IGNORE`: whitespace, `_` and `-` are optional between any two
@@ -121,7 +121,7 @@ The header documents each of them, and the syntax.
   what it decodes, `JNSL_SEARCH_CALL_ROOM` when `search.c` is compiled; what does not fit is allocated), so a long
   query or value cannot overflow the stack.
 - **Most calls allocate nothing.** A value is decoded only when a term needs it, and not at all when it lacks the
-  plain ASCII text every match of the term has (`dhl` in `dhl*oslo`), which is checked on its bytes; a pattern
+  plain ASCII text every match of the term has (`tea` in `tea*mint`), which is checked on its bytes; a pattern
   with a wildcard remembers where it failed in a value, so nested wildcards do not try the same places again.
   None of this changes an answer.
 - **Similarities are bit-identical** only when the compiler does not fuse a multiplication and an addition into one

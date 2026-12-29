@@ -17,7 +17,7 @@ final class Search
         return Core::splitQuery($query);
     }
 
-    /** -1, 0 or 1 for a before, equal to or after b in the search's alphabetical order: numbers by value, å ä ö after z. */
+    /** -1, 0 or 1 for a before, equal to or after b in the search's alphabetical order: numbers by value, letters by their base letter. */
     public static function compareText(string $a, string $b): int
     {
         return Core::compareText($a, $b);

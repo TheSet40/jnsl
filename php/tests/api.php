@@ -112,7 +112,7 @@ check($search("dhl & oslo") === [1] && $search("dhl && oslo") === [1], "a & b is
 check($search("dhl*press") === [1] && $search("dhl%%press") === [1], "* and % are any text between");
 check($search("dhl*!express") === [2], "*! excludes what follows");
 check($search("!oslo") === [0, 2] && $search("*!oslo") === [0, 2], "a term that starts with ! is about the whole row");
-check($search("^dhl") === [1, 2] && $search("-dhl") === [1, 2] && $search("oslo$") === [1] && $search("^oslo$") === [1], "^ and $ anchor the value");
+check($search("^dhl") === [1, 2] && $search("-dhl") === [] && $search("oslo$") === [1] && $search("^oslo$") === [1], "^ and $ anchor the value");
 check($search("prio:8") === [0, 2] && $search("\\prio:8") === [0, 2] && $search("prio:18") === [2], "a column term reaches a namedOnly column");
 check($search("18") === [] && $search("^8$") === [], "a namedOnly column is not searched unless named");
 check($search("prio:!8") === [1, 3], "prio:!8 is the rows where the column has no 8");
@@ -242,7 +242,7 @@ check(throws(fn () => Query::compile("a", separators: "sometimes")), "and no oth
 // The query's parts and alphabetical order.
 check(Search::splitQuery(" a | b || ö ") === ["a", "b", "ö"] && Search::splitQuery(" | ") === [] && Search::splitQuery("") === [], "the parts, trimmed, without empty ones");
 check(Search::splitQuery("\u{a0}x\xFF | a&b\u{2003}") === ["x\xFF", "a&b"], "the parts keep their bytes; any whitespace is trimmed");
-check(Search::compareText("a", "B") === -1 && Search::compareText("z", "å") === -1 && Search::compareText("ä", "ö") === -1 && Search::compareText("é", "E") === 0, "letters whatever their case and accents, å ä ö after z");
+check(Search::compareText("a", "B") === -1 && Search::compareText("z", "å") === 1 && Search::compareText("ä", "ö") === -1 && Search::compareText("é", "E") === 0, "letters by their base letter, whatever their case and accents");
 check(Search::compareText("item 2", "item 10") === -1 && Search::compareText("b", "a") === 1 && Search::compareText("", "") === 0, "numbers by value");
 
 echo "$checks checks passed.\n";

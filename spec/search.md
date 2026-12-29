@@ -10,24 +10,26 @@ The search finds rows by their values. A **row** is a list of values (text, or m
 
 ## 1. The syntax, for users
 
-Accents, case and spacing are optional: `goteborg` finds Göteborg, `post nord` finds PostNord. Every character is
+Accents, case and spacing are optional: `jalapeno` finds Jalapeño, `ice cream` finds IceCream. An accented letter
+finds itself, its base letter and its usual spelling in a–z (`ö` finds ö, o and oe), a base letter every accented form of
+it. Every character is
 literal except:
 
 | Syntax | Meaning |
 |---|---|
 | `a\|b` | either |
 | `a & b`, `a && b` | both, each in any column; `&` binds tighter than `\|` |
-| `dhl*oslo`, `dhl%oslo` | any text between, as little as possible |
-| `dhl**oslo`, `dhl%%oslo` | any text between, as much as possible: the same rows, marked to the last match |
-| `dhl*!oslo` | `dhl` without `oslo` anywhere after it |
-| `*!oslo`, `!oslo` | rows where no searched column has `oslo` |
-| `^dhl`, `dhl$`, `^dhl$` | the value starts with, ends with, is exactly; anywhere in the term. A leading `-` is `^`, a trailing `@`, `£` or `€` is `$` |
-| `prio:8` | `8` in the column whose key or header is `prio` (else the only column beginning with it), and the text `prio:8` |
-| `\prio:8` | only in the column |
-| `prio:!8`, `prio:*!8` | rows where that column has no `8` |
+| `tea*mint`, `tea%mint` | any text between, as little as possible |
+| `tea**mint`, `tea%%mint` | any text between, as much as possible: the same rows, marked to the last match |
+| `tea*!mint` | `tea` without `mint` anywhere after it |
+| `*!mint`, `!mint` | rows where no searched column has `mint` |
+| `^tea`, `tea$`, `^tea$` | the value starts with, ends with, is exactly; anywhere in the term. |
+| `size:8` | `8` in the column whose key or header is `size` (else the only column beginning with it), and the text `size:8` |
+| `\size:8` | only in the column |
+| `size:!8`, `size:*!8` | rows where that column has no `8` |
 | `t < 2026-12-05`, `t: <= 5`, `t>1.8` | compares the column `t`: `<`, `<=`, `>`, `>=` (`=<` and `=>` too) |
-| `~oslo`, `prio:8 & ~oslo` | marks `oslo` without filtering: every row the other terms keep stays, and the rows with `oslo` rank first |
-| `~~dhl & oslo` | at the start of the query: every term marks without filtering |
+| `~mint`, `size:8 & ~mint` | marks `mint` without filtering: every row the other terms keep stays, and the rows with `mint` rank first |
+| `~~tea & mint` | at the start of the query: every term marks without filtering |
 | `\^ \$ \* \% \& \! \~` | the characters themselves |
 
 There is no way to write a literal `|`.
@@ -35,7 +37,7 @@ There is no way to write a literal `|`.
 A query may be compiled so that **separators are ignored** (section 14): whitespace, `_` and `-` are then optional between
 any two written characters, so `xwing`, `x wing` and `x-wing` all find `X-wing` and `X_Wing`.
 
-When no row of a list matches, the list is searched again with **typos** (section 12): `skelelf` finds Skellefteå.
+When no row of a list matches, the list is searched again with **typos** (section 12): `avocdao` finds Avocado.
 
 ## 2. Text
 
@@ -54,7 +56,13 @@ The tables are in [`tables.json`](tables.json); each language has a generated co
 
 - **Whitespace** is the set `whitespace` (what JavaScript's `\s` matches). **Trimming** removes whitespace units at both ends.
 - **fold(c)** (case): ASCII `A`–`Z` to `a`–`z`; otherwise table `fold`, else `c`.
-- **strip(c)** (accents): table `strip`, else `c`.
+- **strip(c)** (accents): table `strip`, else `c`. It gives the base letter: that of the letter's Unicode decomposition,
+  or, for a letter without one (ø, ł, đ, ß, æ …), the first letter of its transliteration in ICAO Doc 9303, the standard
+  for names in passports.
+- **What a letter finds** (table `accents`) comes from the same two sources, so that no language is preferred: a base
+  letter finds itself, then every letter it is the base of, by code point; any other letter finds itself, then its base,
+  then its transliteration where that has several letters (`ä` ae, `å` aa, `æ` ae, `ö` oe, `ø` oe, `œ` oe, `ü` ue, `ß` ss,
+  `þ` th, `ĳ` ij). A base letter does not find a transliteration: `strasse` does not find Straße, and `strase` does.
 
 ## 3. A query's structure
 
@@ -81,14 +89,13 @@ A missing value matches only a comparison (section 6), as an empty value.
 
 Given the source `s` (units):
 
-1. `startsWith` = `s` begins with `-`. `endsWith` = `s` ends with `@`, `£` (U+00A3) or `€` (U+20AC). Remove that first
-   and that last unit (if only one unit is left for both, the rest is empty).
-2. Scan the rest from the left into a list of characters and **markers**. At each position, the first rule that applies:
+1. `startsWith` and `endsWith` are false.
+2. Scan the source from the left into a list of characters and **markers**. At each position, the first rule that applies:
    1. `\` followed by one of `^ $ * % & ! ~`: the second character, as a plain character.
    2. `^`: sets `startsWith`; nothing is added. `$`: sets `endsWith`; nothing is added.
    3. A run of `*` and `%` (any mix): if a `!` follows it, consume that too and add **NOT_AFTER**; else add **GREEDY**
       if the run is longer than one, else **LAZY**.
-   4. `!`, when every unit of the rest before it is whitespace or `^`, or when the rest before it is: units without a
+   4. `!`, when every unit of the source before it is whitespace or `^`, or when the source before it is: units without a
       colon, then a colon, then only whitespace or `^`: add **NOT_AFTER**. (What comes before is judged on the
       text as written, before any of these rules.)
    5. Any other character: itself.
@@ -125,13 +132,12 @@ list has any marker; else `equals` if `startsWith` and `endsWith`; else `startsW
 **Written text** becomes elements:
 
 1. Between an ASCII lowercase letter or digit and an ASCII uppercase letter that follows it, a space is implied
-   (`orderVikt` is `order Vikt`).
+   (`orderDate` is `order Date`).
 2. Every run of whitespace (and every implied space) is one element *optional whitespace*: any number of whitespace
    units, as many as possible first.
 3. Every other unit `c` is one element with **alternatives**, tried in order: those of table `accents` for `fold(c)`,
-   else just `fold(c)`. An alternative is a sequence of items; an item is a folded code point, matching a value unit
-   `v` when `fold(v)` equals it, or *one whitespace unit*; the empty alternative always succeeds, covering no unit
-   (so an accented letter in the query is optional).
+   else just `fold(c)`. An alternative is a sequence of one or more folded code points, each matching a value unit `v`
+   when `fold(v)` equals it.
 4. **Separators ignored** (section 14) changes steps 2 and 3 for the loose form only: a run of whitespace, `_` or `-`
    units in the written text is one element *optional separators* (any number of separator units, whitespace, `_` or `-`,
    as many as possible first), and one such element also stands between every two written characters that have no
@@ -159,7 +165,7 @@ An implementation may find these answers faster in any way that never changes on
 and the versions follow it: an element that could not be matched from a position is not tried from that position
 again within one search of a value (a pattern with a wildcard remembers these); a start position whose unit cannot
 begin the pattern is skipped; and a value that lacks the longest run of ASCII characters without alternatives that
-the pattern has (`dhl` in `dhl*oslo`), in either case, is not searched at all.
+the pattern has (`tea` in `tea*mint`), in either case, is not searched at all.
 
 **Direct matches.** A pattern also has its **strict** form: the same pieces, but written text becomes one element
 per unit that matches only `fold` of that unit (no accent alternatives, no implied spaces, whitespace as written).
@@ -178,7 +184,7 @@ operator; when the order is undefined it does not hold. A missing value is an em
 
 order(value, operand), the first rule that applies:
 
-1. **Empty value** (nothing, only whitespace, or the single unit U+2014 `—` after trimming): before the operand (−1).
+1. **Empty value** (nothing, or only whitespace): before the operand (−1).
 2. If the operand is `v` or `V` followed by digits with at least one `.digits` group, drop that letter.
 3. **Date.** The operand is entirely a date: `YYYY-MM`, optionally `-DD`, optionally `T` or a space and `HH`,
    optionally `:MM`, optionally `:SS` (ASCII digits, each part only if the one before is there). The value's date is
@@ -204,8 +210,8 @@ which sort in this order:
 
 - **other** (0): whitespace weighs 0; ASCII punctuation weighs 1 + its index in table `punctuation`; anything else 1000 + `fold(unit)`.
 - **number** (1): a maximal run of ASCII digits, compared by value (any length; leading zeros do not count).
-- **letter** (2): with `f = fold(unit)`: the weight of table `collation` for `f` if it has one (å ä ö after z); else with
-  `s = fold(strip(f))`: `s − 0x60` if `s` is `a`–`z`; else `1000 + s` if `s` is in table `letters`; else the unit is *other*.
+- **letter** (2): with `s = fold(strip(fold(unit)))`: `s − 0x60` if `s` is `a`–`z` (so a letter sorts as its base
+  letter, whatever its accents); else `1000 + s` if `s` is in table `letters`; else the unit is *other*.
 
 Different classes: the lower class is first. Same class: the lower weight (or number) is first; equal ones continue
 with the next units (after a number, past both runs). If one list ends first, it is first. Otherwise they are equal.
@@ -341,7 +347,7 @@ default loose weight and equal column weights this is below every other match.
 - the columns some pattern of it searches, and those of its first pattern's column list, if it has one (the columns it names);
 - whether it has an **unknown column**: it was parsed with a name that names no column, either of a comparison (step 4 of
   section 4) or before the first colon (step 6), where the name has no marker and is not empty when normalized. It
-  is searched as text, as `12:30` is meant to be and `cty:oslo` is not;
+  is searched as text, as `12:30` is meant to be and `tste:mint` is not;
 - how many typos it may have: the most any of its patterns may have when the query finds typos and it is not negated; else 0.
 
 **explain(query, row)** lists, for each term that is not negated and each column in order, whether the term matches the
@@ -360,10 +366,9 @@ wildcard, an exclusion, `^`/`$` and marks work as before, on those elements:
 
 - **Direct matches.** The strict form keeps every character as written, so `x-wing` is a direct match of `X-wing` and
   `xwing` is a loose one (it ranks by the loose weight; with 1, as a direct one).
-- **Leading `-`.** A `-` at the start of a term is `^` (section 4), whatever the option; a `-` after that is a separator.
 - **Comparisons** (section 6) and alphabetical order are not changed: the value is compared as it is.
 - **Marks** (section 9) cover from the first written character found to the last, separators between them included, and
-  not the separators around the match.
+  not the separators around the match, unless the query has a separator written at that end.
 - **Typos** (section 12): the written characters are the text's units that are not separators, and a value's separators
   cost nothing: `xwng` finds `X-wing` with one typo (the missing `i`), `star destroer` finds `Star_Destroyer` with one.
   A typo match may end after separators it skipped, as it may end after any unit that costs nothing.

@@ -2,21 +2,21 @@
 //!
 //! - `a|b` either, `a&b` or `a&&b` both (each in any column); `&` binds tighter.
 //! - `*` and `%` stand for any text, as little as possible; doubled (`**`), as much as possible. Every other character is literal.
-//! - `^` / `$` anywhere in a term: the value starts / ends with it. A leading `-` is also `^`, a trailing @ £ € also `$`.
-//! - `prio:8` searches the column named "prio" (key or header; without one, the only column beginning with it), and still
-//!   the text "prio:8" everywhere. `\prio:8` searches the column alone. A column term reaches `named_only` columns too.
-//! - `*!` excludes what follows it: `bring*!export` is `bring` without `export` anywhere after it. A term that starts
-//!   with it is about the whole row: `*!test` (or `prio:*!8`) finds the rows where no searched column matches.
-//!   There a lone `!` is enough: `!test`, `prio:!8`.
+//! - `^` / `$` anywhere in a term: the value starts / ends with it.
+//! - `size:8` searches the column named "size" (key or header; without one, the only column beginning with it), and still
+//!   the text "size:8" everywhere. `\size:8` searches the column alone. A column term reaches `named_only` columns too.
+//! - `*!` excludes what follows it: `cocoa*!sugar` is `cocoa` without `sugar` anywhere after it. A term that starts
+//!   with it is about the whole row: `*!test` (or `size:*!8`) finds the rows where no searched column matches.
+//!   There a lone `!` is enough: `!test`, `size:!8`.
 //! - `t < 2026-12-05` (or `t: < 2026-12-05`; also `<=`, `>`, `>=`, and `=<` / `=>`) compares the column named "t": a date at
 //!   its precision, a version part by part, a number by value, else alphabetically. An empty value is before everything.
-//! - `~` before a term marks it without filtering: `prio:8 & ~oslo` keeps the prio 8 rows and marks oslo in them, `~oslo`
+//! - `~` before a term marks it without filtering: `size:8 & ~mint` keeps the size 8 rows and marks mint in them, `~mint`
 //!   keeps every row. A query that begins with `~~` marks with every term. A term that only marks and finds nothing
 //!   ranks 0, so sorting by similarity puts the rows it found first.
 //! - `\^ \$ \* \% \& \! \~` are the characters themselves.
 //!
-//! A list where nothing matches is searched again for what is written almost as the query ("skelelf" finds
-//! Skellefteå): [`Query::rank`], [`Query::for_rows`]. [`Options::typos`] makes that always or never so.
+//! A list where nothing matches is searched again for what is written almost as the query ("avocdao" finds
+//! Avocado): [`Query::rank`], [`Query::for_rows`]. [`Options::typos`] makes that always or never so.
 //!
 //! `spec/search.md` has the details; every other language of this library gives the same answers.
 //!
@@ -26,12 +26,12 @@
 //! ```
 //! use jnsl::search::{Column, Query};
 //!
-//! let columns = [Column::new("name").name("Namn"), Column::new("prio").name("Prioritet")];
-//! let query = Query::compile("dhl & prio:8", &columns);
-//! assert!(query.matches(&[Some("DHL Express"), Some("8")]));
-//! assert!(!query.matches(&[Some("DHL Express"), None]));
+//! let columns = [Column::new("name").name("Name"), Column::new("size").name("Dimension")];
+//! let query = Query::compile("tea & size:8", &columns);
+//! assert!(query.matches(&[Some("Tea Organic"), Some("8")]));
+//! assert!(!query.matches(&[Some("Tea Organic"), None]));
 //!
-//! let marks = query.highlight(Some("name")).unwrap().marks("DHL Express");
+//! let marks = query.highlight(Some("name")).unwrap().marks("Tea Organic");
 //! assert_eq!((marks[0].start, marks[0].end), (0, 3));
 //! ```
 
@@ -138,7 +138,7 @@ pub struct Mark {
 /// What a query does with the separators of a value and of what was written: whitespace, "_" and "-".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Separators {
-    /// As written: only whitespace is optional ("post nord" finds PostNord, "x-wing" needs the hyphen).
+    /// As written: only whitespace is optional ("ice cream" finds IceCream, "x-wing" needs the hyphen).
     #[default]
     Literal,
     /// Optional between any two written characters, so "xwing", "x wing" and "x-wing" all find "X_Wing" and "X-wing".
@@ -177,7 +177,7 @@ pub struct TermDescription {
     pub kind: TermKind,
     /// The indexes of every column it searches.
     pub columns: Vec<usize>,
-    /// Those of them the term names ("prio:8"); empty when it names none.
+    /// Those of them the term names ("size:8"); empty when it names none.
     pub named_columns: Vec<usize>,
     /// It is written with a name before ":" or a comparison that no column has (or several begin with), so it is
     /// searched as text.
@@ -541,7 +541,7 @@ impl Query {
     }
 
     /// The query's terms as the search understood them, in order: the columns each searches, what it does with the
-    /// rows, whether it names a column there is not. One that asks for nothing (yet), as "prio:", is left out.
+    /// rows, whether it names a column there is not. One that asks for nothing (yet), as "size:", is left out.
     pub fn describe(&self) -> Vec<TermDescription> {
         let columns = 0..self.columns.len();
         let terms = self.parts.iter().enumerate().flat_map(|(part, terms)| terms.iter().map(move |term| (part, term)));
@@ -622,12 +622,13 @@ impl Query {
         None
     }
 
-    /// The texts of which a value at this index must contain one, in either case, for the query to tell it from a
-    /// missing value: ASCII, in lower case. `None` when the query looks at every value there. An index beyond the
-    /// columns stands for every value beyond them.
+    /// The texts of which an ASCII value at this index must contain one, in either case, for the query to tell it from
+    /// a missing value: ASCII, in lower case. `None` when the query looks at every value there. A value with more than
+    /// ASCII may have a letter of a text as any character beyond ASCII with any combining marks (U+0300–U+036F) after it;
+    /// without that it is as good as missing too. An index beyond the columns stands for every value beyond them.
     ///
-    /// For a caller to whom handing a value over is costly (the WebAssembly wrapper copies it): a value without any
-    /// of these texts can be given as missing, and a row of only such values need not be searched at all; the
+    /// For a caller to whom handing a value over is costly (the WebAssembly wrapper copies it): a value without
+    /// any of these texts can be given as missing, and a row of only such values need not be searched at all; the
     /// answers are the same.
     pub fn required_at(&self, column: usize) -> Option<Vec<&[u8]>> {
         let mut required: Vec<&[u8]> = Vec::new();
@@ -635,12 +636,15 @@ impl Query {
             if !self.searches_column(pattern, column) {
                 continue;
             }
-            let any = pattern.required.is_empty() || (self.finds_typos && pattern.typo_text.most > 0);
+            // The longest text: with letters that also find accented ones, or without.
+            let plain = pattern.plain.first().map_or(&[][..], |run| &run.letters[..]);
+            let text = if plain.len() > pattern.required.len() { plain } else { &pattern.required[..] };
+            let any = text.is_empty() || (self.finds_typos && pattern.typo_text.most > 0);
             if pattern.comparison.is_some() || any {
                 return None;
             }
-            if !required.contains(&&pattern.required[..]) {
-                required.push(&pattern.required);
+            if !required.contains(&text) {
+                required.push(text);
             }
         }
         Some(required)
@@ -940,7 +944,7 @@ pub fn split_query(query: impl AsRef<[u8]>) -> Vec<Range<usize>> {
 }
 
 /// Whether a is before, equal to or after b in the search's alphabetical order: whitespace, punctuation and symbols
-/// first, then numbers by value, then letters a–z å ä ö whatever their case and accents, then other letters.
+/// first, then numbers by value, then letters a–z whatever their case and accents, then other letters.
 pub fn compare_text(a: impl AsRef<[u8]>, b: impl AsRef<[u8]>) -> Ordering {
     compare_units(&decode_text(a.as_ref()).raw, &decode_text(b.as_ref()).raw)
 }

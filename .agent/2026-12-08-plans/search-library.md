@@ -2,8 +2,8 @@
 
 🔴 Complex: broken into the sub-plans (phases) below, each validated before the next. Phases 3a–3e are independent once phase 2 is done.
 
-The search of logex-backend's control-logex (`control-logex/src/helpers/SearchUtils.ts`) and Logex's WebClient
-(`WebClient/src/helpers/SearchUtils.ts`) becomes the library `jnsl` (github.com/TheSet40/jnsl), with a JavaScript/TypeScript,
+The search of two applications (A and B)
+becomes the library `jnsl` (github.com/TheSet40/jnsl), with a JavaScript/TypeScript,
 PHP, C, C++, Rust, Go and WebAssembly version that one JSON test suite holds to the same answers.
 
 Decisions (2026-12-08):
@@ -13,21 +13,21 @@ Decisions (2026-12-08):
 - Releases before v2 hold the search as it really was (TypeScript, plus PHP `SearchTerms` from v0.5.0) and a JSON suite for that version;
   the seven-language library arrives with v2.0.0.
 
-## History (sources)
+## History
 
-| Release | Date | Source | What it added |
-|---|---|---|---|
-| v0.1.0 | 2025-12-23 | opterweb `searchColumns()` (inc/main.inc.php, inc/pages/appDeliveryRules.inc.php; no git, dated the day before WebClient's first search) | case-insensitive substring over a row's cells |
-| v0.2.0 | 2025-12-24 | Logex 02557aae (+ 47f59131, e96af6c6, 13bcab26, 80fed91a, 083e380c, 8deff3cd, c82dbc92 as patch commits) | search types, automatic regex mode for `^ $ % *`, ranked results |
-| v0.3.0 | 2026-06-17 | Logex 9a09a55d (+ ca9c3897) | `a\|b`, accent folding, similarity |
-| v0.4.0 | 2026-10-16 | Logex f60525ed, logex-backend 2328b75 | column weights |
-| v0.5.0 | 2026-11-03 | logex-backend 2b4b6df, f99a3f1 | PHP `SearchTerms` (`a\|b` for SQL LIKE) |
-| v0.6.0 | 2026-11-12 | logex-backend 6f8dd45 | match highlighting |
-| v1.0.0 | 2026-11-25 | logex-backend 352a14f | literal text, `*`/`%` anywhere, `&`, column terms, `^ $` anywhere |
-| v1.1.0 | 2026-11-25 | 6122c22 | `**` greedy wildcard |
-| v1.2.0 | 2026-11-26 | e112795 | `*!` exclusion, whole-row exclusion, unique column beginnings |
-| v1.3.0 | 2026-11-27 | 7a9a3e8 | lone `!` |
-| v2.0.0 | 2026-12-08 | uncommitted work in both repos | comparisons, versions, empty values first; the library in seven languages |
+| Release | Date | What it added |
+|---|---|---|
+| v0.1.0 | 2025-12-23 | case-insensitive substring over a row's cells |
+| v0.2.0 | 2025-12-24 | search types, automatic regex mode for `^ $ % *`, ranked results |
+| v0.3.0 | 2026-06-17 | `a\|b`, accent folding, similarity |
+| v0.4.0 | 2026-10-16 | column weights |
+| v0.5.0 | 2026-11-03 | PHP `SearchTerms` (`a\|b` for SQL LIKE) |
+| v0.6.0 | 2026-11-12 | match highlighting |
+| v1.0.0 | 2026-11-25 | literal text, `*`/`%` anywhere, `&`, column terms, `^ $` anywhere |
+| v1.1.0 | 2026-11-25 | `**` greedy wildcard |
+| v1.2.0 | 2026-11-26 | `*!` exclusion, whole-row exclusion, unique column beginnings |
+| v1.3.0 | 2026-11-27 | lone `!` |
+| v2.0.0 | 2026-12-08 | comparisons, versions, empty values first; the library in seven languages |
 
 Commits keep their original author and date.
 
@@ -47,7 +47,7 @@ the alphabetical comparison relies on the browser's Swedish collator. To give id
   UTF-8 bytes elsewhere); the suite compares marks as segments of text, so it does not depend on the unit.
 - The core works on a row of values (`string | null`) and its columns (`key`, `name`, `namedOnly`, `weight`): compile a query once, then
   `matches(values)`, `score(values)` (column and similarity), `marks(text, column)` (segments: plain, written, wildcard).
-  JavaScript keeps control-logex's names on top (`createMatcher`, `searchItems`, `searchItemsWithScoring`, `matchHighlight`, `findMarks`,
+  JavaScript keeps application A's names on top (`createMatcher`, `searchItems`, `searchItemsWithScoring`, `matchHighlight`, `findMarks`,
   `literalHighlight`, `splitQuery`) so the apps can switch later without changes.
 - C++ is an idiomatic wrapper over the C core (RAII, `std::string_view`, `std::optional`); WebAssembly is the Rust core for
   `wasm32-unknown-unknown` with a JavaScript wrapper exposing the JavaScript API. JavaScript, PHP, C, Rust and Go are independent
@@ -63,14 +63,14 @@ the alphabetical comparison relies on the browser's Swedish collator. To give id
 
 ## Phase 2: v2 reference (JavaScript/TypeScript)
 
-- [x] 2. `AGENTS.md` and `CLAUDE.md` from logex-backend, `ARCHITECTURE.md` (with the caveats register), README, this plan.
+- [x] 2. `AGENTS.md` and `CLAUDE.md`, `ARCHITECTURE.md` (with the caveats register), README, this plan.
   - Validation: read through.
 - [x] 3. `spec/search.md`, `tools/gen-tables.mjs`, `spec/tables/*.json`.
   - Validation: the generator is deterministic (two runs, same bytes).
-- [x] 4. `tests/cases/*.json`: every check of control-logex's `searchSyntax.mjs` and WebClient's `SearchUtils.test.ts`, plus marks as
+- [x] 4. `tests/cases/*.json`: every check of application A's tests and application B's, plus marks as
   segments, similarity values, comparisons, versions, empty values, astral and Nordic text.
-  - Validation: the cases pass against today's control-logex `SearchUtils.ts` except the documented changes above.
-- [x] 5. `js/`: the regex-free TypeScript core and the control-logex API, ESM build with `.d.ts`, the JSON runner.
+  - Validation: the cases pass against application A's search of that day except the documented changes above.
+- [x] 5. `js/`: the regex-free TypeScript core and the application A API, ESM build with `.d.ts`, the JSON runner.
   - Validation: `npm test` in `js/`.
 
 ## Phase 3: the other versions (independent)
@@ -96,14 +96,14 @@ the alphabetical comparison relies on the browser's Swedish collator. To give id
 - The npm and composer packages are the repository root (`package.json`, `composer.json`): neither tool installs a
   package from a subdirectory of a git repository. Go's module is `go/` with the path `…/go/v2` and the tag `go/v2.0.0`.
 - Node 26 runs TypeScript only by erasing types, so `SearchType` is a const object in every release's library form.
-- The reference was checked against the applications before porting: all 117 checks of control-logex's
-  `searchSyntax.mjs` pass on it; 12 000 random queries give the same rows and marks as control-logex's regex
-  implementation, and 8 000 the same rows as WebClient's literal search types. Ranking differs where intended
+- The reference was checked against the applications before porting: all 117 checks of application A's
+  `searchSyntax.mjs` pass on it; 12 000 random queries give the same rows and marks as application A's regex
+  implementation, and 8 000 the same rows as application B's literal search types. Ranking differs where intended
   (see the CHANGELOG).
 - Added beyond the applications' behaviour: a match that covers nothing ranks lowest; `v1.8` as an operand is the
   version 1.8; ASCII punctuation sorts in the Unicode collation's order and letters are told from symbols by a table.
 - The suite's expectations for the 2 400 random checks and most topic checks are recorded from the reference and
-  were read through; the 76 taken from control-logex's test keep their hand-written expectations.
+  were read through; the 76 taken from application A's test keep their hand-written expectations.
 - Found while porting and fixed in every version before 2.0.0: the matcher recursed once per query character (a
   query of some thousand characters aborted the native versions), so `run` keeps per element what it tries next
   instead; a row is read with its columns (fewer values than columns are missing values) and an excluded term ranks

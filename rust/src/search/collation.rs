@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 
 use super::comparison::{compare_digits, is_digit};
-use super::tables::{COLLATION, LETTERS, PUNCTUATION};
+use super::tables::{LETTERS, PUNCTUATION};
 use super::text::{fold, is_whitespace, strip_accents};
 
 /// What a unit, or a run of digits, is; in the order the classes sort.
@@ -14,14 +14,9 @@ enum Class {
     Letter,
 }
 
-/// A unit's weight among letters; `None` when it is no letter. å ä ö follow z; other accents do not count.
+/// A unit's weight among letters; `None` when it is no letter: that of its base letter, accents do not count.
 fn letter_weight(code_point: i32) -> Option<i32> {
     let folded = fold(code_point);
-    for index in (0..COLLATION.len()).step_by(2) {
-        if COLLATION[index] == folded {
-            return Some(COLLATION[index + 1]);
-        }
-    }
     let base = fold(strip_accents(folded));
     if (0x61..=0x7a).contains(&base) {
         return Some(base - 0x60);
@@ -68,7 +63,7 @@ fn digits_end(units: &[i32], mut at: usize) -> usize {
 }
 
 /// Whether a is before, equal to or after b: whitespace, punctuation and symbols first, then numbers by value,
-/// then letters a–z å ä ö whatever their case and accents, then other letters; text that begins another comes first.
+/// then letters a–z whatever their case and accents, then other letters; text that begins another comes first.
 pub(crate) fn compare_units(a: &[i32], b: &[i32]) -> Ordering {
     let mut index_a = 0;
     let mut index_b = 0;

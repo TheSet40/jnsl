@@ -5,20 +5,18 @@ namespace Jnsl\Search;
 /**
  * "a|b" multi search for SQL, as the JavaScript search: a row matches when it matches any part.
  *
- * Only the "|" split is shared with the client; accent folding and the client's regex mode (^ - $ % *) are not
- * applied here, so `%` and `_` keep their LIKE meaning as before.
+ * Only the "|" split is the same: accents and the rest of the syntax are not applied, so `%` and `_` keep their LIKE
+ * meaning.
  */
 final class SearchTerms
 {
-    /** Each LIKE part costs a scan of its columns, so a search is cut to this many parts. */
-    public const MAX_TERMS = 20;
-
     /**
-     * The search's "|" parts: trimmed, without empty or repeated ones, at most MAX_TERMS.
+     * The search's "|" parts: trimmed, without empty or repeated ones. Each costs a scan of its columns in SQL, so
+     * a search that comes from a user should have a limit: only the first `limit` parts are kept.
      *
      * @return string[]
      */
-    public static function split(?string $search): array
+    public static function split(?string $search, ?int $limit = null): array
     {
         $terms = [];
         foreach (explode("|", (string) $search) as $part) {
@@ -28,7 +26,7 @@ final class SearchTerms
             }
         }
 
-        return array_slice($terms, 0, self::MAX_TERMS);
+        return array_slice($terms, 0, $limit);
     }
 
     /**

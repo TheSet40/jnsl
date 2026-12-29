@@ -192,14 +192,10 @@ fn can_name(name: &[i32]) -> bool {
     name.iter().all(|&unit| unit >= 0) && !normalize_name(name).is_empty()
 }
 
-/// `None` for a term that asks for nothing (yet), e.g. "^" or "prio:".
+/// `None` for a term that asks for nothing (yet), e.g. "^" or "size:".
 pub(crate) fn parse_term(source: &[i32], columns: &[ParsedColumn], separators: bool) -> Option<Term> {
-    // A leading "-" is "^"; a trailing "@", "£" or "€" is "$".
-    let mut starts_with = source.first() == Some(&0x2d);
-    let mut ends_with = matches!(source.last(), Some(0x40 | 0xa3 | 0x20ac));
-    let from = usize::from(starts_with);
-    let to = from.max(if ends_with { source.len() - 1 } else { source.len() });
-    let written = &source[from..to];
+    let mut starts_with = false;
+    let mut ends_with = false;
 
     // The markers. A "!" that begins the term, or the value after its first colon, is short for "*!":
     // nothing but whitespace and "^" may stand between it and the term's start or that colon.
@@ -207,9 +203,9 @@ pub(crate) fn parse_term(source: &[i32], columns: &[ParsedColumn], separators: b
     let mut bang_may_exclude = true;
     let mut colon_seen = false;
     let mut index = 0;
-    while index < written.len() {
-        let code_point = written[index];
-        let next = written.get(index + 1).copied();
+    while index < source.len() {
+        let code_point = source[index];
+        let next = source.get(index + 1).copied();
         if code_point == 0x5c {
             if let Some(escaped @ (0x5e | 0x24 | 0x2a | 0x25 | 0x26 | 0x21 | 0x7e)) = next {
                 text.push(escaped);
@@ -231,10 +227,10 @@ pub(crate) fn parse_term(source: &[i32], columns: &[ParsedColumn], separators: b
         }
         if code_point == 0x2a || code_point == 0x25 {
             let mut end = index;
-            while end < written.len() && (written[end] == 0x2a || written[end] == 0x25) {
+            while end < source.len() && (source[end] == 0x2a || source[end] == 0x25) {
                 end += 1;
             }
-            if written.get(end) == Some(&0x21) {
+            if source.get(end) == Some(&0x21) {
                 text.push(MARK_NOT_AFTER);
                 end += 1;
             } else {

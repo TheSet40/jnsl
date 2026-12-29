@@ -108,11 +108,11 @@
       {"query":"NAMN:ANNA","matches":[0]},
       {"query":"nämn:anna","matches":[0]},
       {"query":"\\nämn:anna","matches":[0]},
-      {"query":"name:ánna","matches":[]},
-      {"query":"-name:anna","matches":[0]},
-      {"query":"name:anna@","matches":[0]},
-      {"query":"-\\name:an","matches":[0]},
-      {"query":"\\name:na@","matches":[0]}
+      {"query":"name:ánna","matches":[0]},
+      {"query":"-name:anna","matches":[]},
+      {"query":"name:anna@","matches":[]},
+      {"query":"-\\name:an","matches":[]},
+      {"query":"\\name:na@","matches":[]}
     ]
   },
   {

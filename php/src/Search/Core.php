@@ -42,14 +42,8 @@ final class Core
     /** @var array<int, int[][]> A character as the only alternative of itself, by its folded code point. */
     private static array $strictAlternatives = [];
 
-    /** @var array<int, string>|null See plainLetters(). */
-    private static ?array $plainLetters = null;
-
-    /** @var array<string, string>|null See plainMap(). */
-    private static ?array $plainMap = null;
-
-    /** @var array<int, int>|null */
-    private static ?array $collationMap = null;
+    /** @var array<string, array{0: string, 1: string}> hasAccented's expressions for each text asked for. */
+    private static array $accentedExpressions = [];
 
     /** @var array<int, int>|null A punctuation character's index in Tables::PUNCTUATION. */
     private static ?array $punctuationMap = null;
@@ -233,11 +227,11 @@ final class Core
         return array_slice($units, $start, $end - $start);
     }
 
-    /** Nothing, only whitespace, or the dash lists show for a missing value. */
+    /** Nothing, or only whitespace. */
     private static function isEmptyText(Text $text): bool
     {
         [$start, $end] = self::trimmedRange($text->raw, 0, count($text->raw));
-        return $start === $end || ($end - $start === 1 && $text->raw[$start] === Tables::EMPTY_TEXT);
+        return $start === $end;
     }
 
     // -----------------------------------------------------------------------------------------------------------------
@@ -253,7 +247,7 @@ final class Core
     /** Like KIND_SPACES, but any run of separators: made only where separators are ignored. */
     private const KIND_SEPARATORS = 7;
 
-    /** In an alternative: one whitespace character. */
+    /** For unitSource: whitespace, instead of a unit. */
     private const ANY_WHITESPACE = -1;
 
     /**
@@ -304,7 +298,7 @@ final class Core
     }
 
     /**
-     * Written text as elements: camel case counts as words ("orderVikt" is "order Vikt"), any whitespace is optional
+     * Written text as elements: camel case counts as words ("orderDate" is "order Date"), any whitespace is optional
      * whitespace, and every character finds its accent alternatives. `strict`: every character only as it is written.
      *
      * @param int[] $written
@@ -414,7 +408,7 @@ final class Core
                     $at = $position;
                     $matched = true;
                     foreach ($alternatives[$alternative] as $item) {
-                        if ($at >= $length || ($item === self::ANY_WHITESPACE ? !self::isWhitespace($folded[$at]) : $folded[$at] !== $item)) {
+                        if ($at >= $length || $folded[$at] !== $item) {
                             $matched = false;
                             break;
                         }
@@ -539,7 +533,7 @@ final class Core
         $units = [];
         $alternatives = $elements[0]->alternatives;
         for ($index = 0; $index < count($alternatives); $index++) {
-            if (count($alternatives[$index]) === 0 || $alternatives[$index][0] === self::ANY_WHITESPACE) {
+            if (count($alternatives[$index]) === 0) {
                 return null;
             }
             $units[$alternatives[$index][0]] = true;
@@ -604,7 +598,8 @@ final class Core
      *
      * An ASCII character is only ever its own unit or that of its other case, so the units that a run of characters
      * without alternatives matches are in the value as these bytes, next to each other. A run with letters that also
-     * find accented units (å, ä and æ for a) is in the value's plain form: there those units are written as the letter.
+     * find accented units (å, ã and æ for a) is in an ASCII value the same way; in another, each letter is itself or one of
+     * those units (hasAccented).
      */
     private static function hasRequired(Pattern $pattern, string $value, string $lower): bool
     {
@@ -616,102 +611,41 @@ final class Core
                 return false;
             }
         }
-        // The plain form costs more to make, and only differs where the value has more than ASCII.
-        $plain = $lower;
         foreach ($pattern->requiredPlain as $text) {
-            if (!str_contains($plain, $text)) {
-                if ($plain !== $lower || ltrim($value, "\x00..\x7f") === "") {
-                    return false;
-                }
-                $plain = strtr($value, self::plainMap());
-                if (!str_contains($plain, $text)) {
-                    return false;
-                }
+            if (!str_contains($lower, $text) && (ltrim($value, "\x00..\x7f") === "" || !self::hasAccented($text, $value, $lower))) {
+                return false;
             }
         }
         return true;
     }
 
     /**
-     * The units that the element of an ASCII character also finds, each as that character: å, ä and æ as "a".
-     *
-     * @return array<int, string>
+     * Whether a value with more than ASCII has the text (Pattern::$requiredPlain), whatever the accents of its letters.
+     * Where combining marks may compose, or the value is not UTF-8, any character beyond ASCII counts as any letter:
+     * that lets some values through that are searched in vain.
      */
-    private static function plainLetters(): array
+    private static function hasAccented(string $text, string $value, string $lower): bool
     {
-        if (self::$plainLetters === null) {
-            self::$plainLetters = [];
-            foreach (self::accentsTable() as $key => $alternatives) {
-                $units = [];
-                foreach ($alternatives as $alternative) {
-                    if (count($alternative) === 1 && $alternative[0] >= 0) {
-                        $units[] = $alternative[0];
-                    }
-                }
-                if ($key >= 0x80 || count($units) !== count($alternatives)) {
-                    continue;
-                }
-                foreach ($units as $unit) {
-                    if ($unit >= 0x80) {
-                        self::$plainLetters[$unit] ??= chr($key);
-                    }
-                }
-            }
-        }
-        return self::$plainLetters;
+        self::$accentedExpressions[$text] ??= [
+            "/" . implode("", array_map(fn (string $character): string => self::classSource(self::alternativesOf(ord($character))), str_split($text))) . "/u",
+            // Its quantifiers are possessive: what they take can be no letter.
+            "/" . implode("", array_map(
+                fn (string $character): string => $character >= "a" && $character <= "z"
+                    ? "(?:" . $character . "|[\\xc2-\\xf4][\\x80-\\xbf]++)(?:[\\xcc\\xcd][\\x80-\\xbf])*+"
+                    : sprintf("\\x%02x", ord($character)),
+                str_split($text),
+            )) . "/",
+        ];
+        [$exact, $rough] = self::$accentedExpressions[$text];
+        $found = strpbrk($value, "\xcc\xcd") === false ? preg_match($exact, $value) : false;
+        return $found === false ? preg_match($rough, $lower) !== 0 : $found === 1;
     }
 
-    /**
-     * What a value's plain form (hasRequired) replaces: an upper case ASCII letter by its lower case, and every way the bytes of a value can give
-     * a unit of plainLetters (the unit, a code point that folds to it, or a base and the marks that compose to one
-     * of these) by its letter. A sequence too many only lets a value through that is then searched in vain.
-     *
-     * @return array<string, string>
-     */
-    private static function plainMap(): array
+    /** The ASCII letter this folded unit is a form of (å, ã and æ are "a"); the character itself when it is ASCII; else null. */
+    private static function plainLetterOf(int $unit): ?string
     {
-        if (self::$plainMap === null) {
-            $map = [];
-            for ($index = 0; $index < strlen(self::ASCII_UPPER); $index++) {
-                $map[self::ASCII_UPPER[$index]] = self::ASCII_LOWER[$index];
-            }
-            $decompositions = [];
-            for ($index = 0; $index < count(Tables::COMPOSE); $index += 3) {
-                $decompositions[Tables::COMPOSE[$index + 2]][] = [Tables::COMPOSE[$index], Tables::COMPOSE[$index + 1]];
-            }
-            $letters = self::plainLetters();
-            foreach ($letters as $unit => $letter) {
-                foreach (self::writtenForms($unit, $decompositions) as $form) {
-                    $map[$form] = $letter;
-                }
-            }
-            for ($index = 0; $index < count(Tables::FOLD); $index += 2) {
-                if (isset($letters[Tables::FOLD[$index + 1]])) {
-                    foreach (self::writtenForms(Tables::FOLD[$index], $decompositions) as $form) {
-                        $map[$form] = $letters[Tables::FOLD[$index + 1]];
-                    }
-                }
-            }
-            self::$plainMap = $map;
-        }
-        return self::$plainMap;
-    }
-
-    /**
-     * The byte sequences that decode to the code point: itself, and each base it composes from, followed by the mark.
-     *
-     * @param array<int, array<int, array{0: int, 1: int}>> $decompositions By composed code point: base and mark.
-     * @return string[]
-     */
-    private static function writtenForms(int $codePoint, array $decompositions): array
-    {
-        $forms = [self::encode($codePoint)];
-        foreach ($decompositions[$codePoint] ?? [] as [$base, $mark]) {
-            foreach (self::writtenForms($base, $decompositions) as $form) {
-                $forms[] = $form . self::encode($mark);
-            }
-        }
-        return $forms;
+        $base = $unit < 0x80 ? $unit : self::fold(self::stripAccents($unit));
+        return $unit < 0x80 || ($base >= 0x61 && $base <= 0x7a) ? chr($base) : null;
     }
 
     /** The code point as UTF-8. */
@@ -731,7 +665,7 @@ final class Core
 
     /**
      * The texts every value the elements match has, longest first: each run of elements that are one ASCII character
-     * without alternatives or, `plain`, one character whatever its accent (these are in the value's plain form).
+     * without alternatives or, `plain`, one character whatever its accent.
      * The reference requires only the longest run of characters without alternatives; here reading a value costs
      * more, and most letters would end a run (a, e, i, o, u, s and c have alternatives).
      *
@@ -740,7 +674,6 @@ final class Core
      */
     private static function requiredTexts(array $elements, bool $plain): array
     {
-        $letters = self::plainLetters();
         $texts = [];
         $current = "";
         for ($index = 0; $index <= count($elements); $index++) {
@@ -748,7 +681,7 @@ final class Core
             if ($index < count($elements) && $elements[$index]->kind === self::KIND_CHAR && ($plain || count($elements[$index]->alternatives) === 1)) {
                 foreach ($elements[$index]->alternatives as $place => $alternative) {
                     $unit = count($alternative) === 1 ? $alternative[0] : -1;
-                    $found = $unit < 0 ? null : ($unit < 0x80 ? chr($unit) : ($letters[$unit] ?? null));
+                    $found = $unit < 0 ? null : self::plainLetterOf($unit);
                     if ($found === null || ($place > 0 && $found !== $letter)) {
                         $letter = null;
                         break;
@@ -893,6 +826,11 @@ final class Core
         $source = "";
         foreach ($elements as $current) {
             if ($current->kind === self::KIND_CHAR) {
+                if (count($current->alternatives) > 1 && max(array_map("count", $current->alternatives)) === 1 && min(array_map("count", $current->alternatives)) === 1) {
+                    // Units that exclude each other: one class, which PCRE matches faster than as many alternatives.
+                    $source .= self::classSource($current->alternatives);
+                    continue;
+                }
                 $alternatives = [];
                 foreach ($current->alternatives as $alternative) {
                     $items = "";
@@ -918,6 +856,16 @@ final class Core
             }
         }
         return $source;
+    }
+
+    /**
+     * The class matching one code point that one of the alternatives, each a single unit, finds.
+     *
+     * @param int[][] $alternatives
+     */
+    private static function classSource(array $alternatives): string
+    {
+        return "[" . implode("", array_map(fn (array $alternative): string => trim(self::unitSource($alternative[0]), "[]"), $alternatives)) . "]";
     }
 
     /** The source matching one code point whose fold is `unit` (ANY_WHITESPACE: whitespace). */
@@ -1345,14 +1293,10 @@ final class Core
         return self::$stripMap[$folded] ?? $folded;
     }
 
-    /** A unit's weight among letters, or -1 when it is no letter. å ä ö follow z; other accents do not count. */
+    /** A unit's weight among letters, or -1 when it is no letter: that of its base letter, accents do not count. */
     private static function letterWeight(int $codePoint): int
     {
         $folded = self::fold($codePoint);
-        self::$collationMap ??= self::pairMap(Tables::COLLATION);
-        if (isset(self::$collationMap[$folded])) {
-            return self::$collationMap[$folded];
-        }
         $base = self::fold(self::stripAccents($folded));
         if ($base >= 0x61 && $base <= 0x7a) {
             return $base - 0x60;
@@ -1401,7 +1345,7 @@ final class Core
 
     /**
      * -1, 0 or 1 for a before, equal to or after b: whitespace, punctuation and symbols first, then numbers by value,
-     * then letters a–z å ä ö whatever their case and accents, then other letters; text that begins another comes first.
+     * then letters a–z whatever their case and accents, then other letters; text that begins another comes first.
      *
      * @param int[] $a
      * @param int[] $b
@@ -1730,20 +1674,15 @@ final class Core
     }
 
     /**
-     * null for a term that asks for nothing (yet), e.g. "^" or "prio:".
+     * null for a term that asks for nothing (yet), e.g. "^" or "size:".
      *
      * @param int[] $source
      * @param ParsedColumn[] $columns
      */
     private static function parseTerm(array $source, array $columns, bool $separators): ?Term
     {
-        // A leading "-" is "^"; a trailing "@", "£" or "€" is "$".
-        $startsWith = count($source) > 0 && $source[0] === 0x2d;
-        $lastUnit = count($source) > 0 ? $source[count($source) - 1] : 0;
-        $endsWith = $lastUnit === 0x40 || $lastUnit === 0xa3 || $lastUnit === 0x20ac;
-        $from = $startsWith ? 1 : 0;
-        $to = max($from, $endsWith ? count($source) - 1 : count($source));
-        $written = array_slice($source, $from, $to - $from);
+        $startsWith = false;
+        $endsWith = false;
 
         // The markers. A "!" that begins the term, or the value after its first colon, is short for "*!":
         // nothing but whitespace and "^" may stand between it and the term's start or that colon.
@@ -1751,9 +1690,9 @@ final class Core
         $bangMayExclude = true;
         $colonSeen = false;
         $index = 0;
-        while ($index < count($written)) {
-            $codePoint = $written[$index];
-            $next = $index + 1 < count($written) ? $written[$index + 1] : -1;
+        while ($index < count($source)) {
+            $codePoint = $source[$index];
+            $next = $index + 1 < count($source) ? $source[$index + 1] : -1;
             if ($codePoint === 0x5c && ($next === 0x5e || $next === 0x24 || $next === 0x2a || $next === 0x25 || $next === 0x26 || $next === 0x21 || $next === 0x7e)) {
                 $text[] = $next;
                 $bangMayExclude = false;
@@ -1773,10 +1712,10 @@ final class Core
             }
             if ($codePoint === 0x2a || $codePoint === 0x25) {
                 $end = $index;
-                while ($end < count($written) && ($written[$end] === 0x2a || $written[$end] === 0x25)) {
+                while ($end < count($source) && ($source[$end] === 0x2a || $source[$end] === 0x25)) {
                     $end++;
                 }
-                if ($end < count($written) && $written[$end] === 0x21) {
+                if ($end < count($source) && $source[$end] === 0x21) {
                     $text[] = self::MARK_NOT_AFTER;
                     $end++;
                 } else {

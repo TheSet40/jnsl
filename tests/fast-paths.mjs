@@ -26,11 +26,11 @@ rmSync(directory, { recursive: true, force: true });
 const random = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
 const pick = (list) => list[Math.floor(random() * list.length)];
 const atoms = [
-  "dhl", "oslo", "göteborg", "goteborg", "Göteborg", "ö", "Göteborg", "ö", "oe", "å", "ä", "ø", "æ", "é", "é", "ß", "ss",
-  "a\u0301", "pa\u0301ll", "n\u0303", "x\u0301", "İ", "ı", "K", "K", " ", "  ", "\t", " ", "😀", "a😀b", "\ud800", "x", "pall", "post nord", "PostNord", "orderVikt", "12",
-  "1.8.7", "2026-12-05", "-", "@", "€", "̈", "ͅ", "ŉ", "ǰ", "ﬁ", "ǅ", "Ω", "ſ", "kk", "lager", "export", "b12", "Åkeri", "a", "b",
+  "tea", "mint", "jalapeño", "jalapeno", "Jalapeño", "ö", "Göteborg", "ö", "oe", "å", "ä", "ø", "æ", "é", "é", "ß", "ss",
+  "a\u0301", "pa\u0301ll", "n\u0303", "x\u0301", "İ", "ı", "K", "K", " ", "  ", "\t", " ", "😀", "a😀b", "\ud800", "x", "pall", "ice cream", "IceCream", "orderDate", "12",
+  "1.8.7", "2026-12-05", "-", "@", "€", "̈", "ͅ", "ŉ", "ǰ", "ﬁ", "ǅ", "Ω", "ſ", "kk", "lager", "sugar", "b12", "Åkeri", "a", "b",
 ];
-const markers = ["*", "**", "%", "*!", "!", "^", "$", "&", "|", "~", "\\*", "a:", "b:", "prio:", "<", ">=", "  "];
+const markers = ["*", "**", "%", "*!", "!", "^", "$", "&", "|", "~", "\\*", "a:", "b:", "size:", "<", ">=", "  "];
 const value = () => {
   if (random() < 0.05) {
     return null;
@@ -56,7 +56,7 @@ const query = (wildcards) => {
   return text;
 };
 
-const columns = [{ key: "a", name: "Alfa" }, { key: "b" }, { key: "prio", namedOnly: true }];
+const columns = [{ key: "a", name: "Alfa" }, { key: "b" }, { key: "size", namedOnly: true }];
 const bits = (number) => {
   const buffer = Buffer.alloc(8);
   buffer.writeDoubleBE(number);
@@ -87,7 +87,7 @@ const compare = (text, rows, options) => {
       differ("score", text, row, scoreText(fast.score(fastQuery, row)), scoreText(reference.score(referenceQuery, row)));
     }
   }
-  for (const key of [null, "a", "prio"]) {
+  for (const key of [null, "a", "size"]) {
     const fastMarked = fast.highlight(fastQuery, key);
     const referenceMarked = reference.highlight(referenceQuery, key);
     if ((fastMarked === null) !== (referenceMarked === null)) {
@@ -118,7 +118,7 @@ const boundaries = [
   // A mark the RegExp itself finds: written in the query, or one that folds to a letter (U+0345 is \u03b9).
   ["x\u0308", "x\u0308"], ["\u03b1\u03b9", "\u03b1\u0345"], ["\u03b9", "\u0345"], ["x\u0308y", "x\u0308y"],
   // An exclusion reads the value after the match: a mark there joins what it excludes.
-  ["dhl*!e x", "dhl e\u0301 x"], ["dhl*!ex", "dhl e\u0301x"], ["a*!b", "a\u0301b"], ["a*!xy", "a x\u0301y"], ["a*!x", "a \ud83d\ude00x"],
+  ["tea*!e x", "tea e\u0301 x"], ["tea*!ex", "tea e\u0301x"], ["a*!b", "a\u0301b"], ["a*!xy", "a x\u0301y"], ["a*!x", "a \ud83d\ude00x"],
 ];
 for (const [text, marked] of boundaries) {
   compare(text, [[marked, null, null], [null, marked, marked]], undefined);

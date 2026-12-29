@@ -1,6 +1,6 @@
 //! Text: a string as units (code points, a letter and its combining marks composed), each with its place in the string.
 
-use super::tables::{COMPOSE, EMPTY_TEXT, FOLD, STRIP, WHITESPACE};
+use super::tables::{COMPOSE, FOLD, STRIP, WHITESPACE};
 
 #[derive(Debug)]
 pub(crate) struct Text {
@@ -17,7 +17,7 @@ pub(crate) const FIRST_MARK: i32 = 0x300;
 pub(crate) const LAST_MARK: i32 = 0x36f;
 
 /// The second value of the sorted pairs' entry for `key`.
-fn lookup_pair(table: &[i32], key: i32) -> Option<i32> {
+pub(crate) fn lookup_pair(table: &[i32], key: i32) -> Option<i32> {
     let mut low = 0;
     let mut high = table.len() / 2;
     while low < high {
@@ -199,8 +199,7 @@ pub(crate) fn trim_units(units: &[i32]) -> &[i32] {
     &units[start..end]
 }
 
-/// Nothing, only whitespace, or the dash lists show for a missing value.
+/// Nothing, or only whitespace.
 pub(crate) fn is_empty_text(units: &[i32]) -> bool {
-    let trimmed = trim_units(units);
-    trimmed.is_empty() || trimmed == [EMPTY_TEXT]
+    trim_units(units).is_empty()
 }

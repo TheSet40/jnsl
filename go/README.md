@@ -5,7 +5,7 @@ answers as every other language of the library, bit for bit; [`spec/search.md`](
 the shared suite in [`tests/`](../tests/README.md) checks them.
 
 ```
-go get github.com/TheSet40/jnsl/go/v4
+go get github.com/TheSet40/jnsl/go/v5
 ```
 
 Go 1.21 or later, standard library only.
@@ -13,22 +13,22 @@ Go 1.21 or later, standard library only.
 ## Usage
 
 ```go
-import "github.com/TheSet40/jnsl/go/v4/search"
+import "github.com/TheSet40/jnsl/go/v5/search"
 
 columns := []search.Column{
-	{Key: "name", Name: "Namn"},
-	{Key: "prio", Name: "Prioritet"},
+	{Key: "name", Name: "Name"},
+	{Key: "size", Name: "Dimension"},
 	{Key: "note", Weight: search.Weight(0.5)}, // ranks after the others
 	{Key: "id", NamedOnly: true},              // searched only as id:…
 }
 
 // Compile once per search, then test every row. A row is its values in the columns' order.
-query := search.Compile("dhl*oslo & prio:8", columns)
-query.MatchesStrings([]string{"DHL Express Oslo", "8", "", "4711"}) // true
+query := search.Compile("tea*mint & size:8", columns)
+query.MatchesStrings([]string{"Tea Organic Mint", "8", "", "4711"}) // true
 
 // With missing values: nil is a missing value, an empty string is a value.
-name, prio := "DHL Express Oslo", "8"
-values := []*string{&name, &prio, nil, nil}
+name, size := "Tea Organic Mint", "8"
+values := []*string{&name, &size, nil, nil}
 query.Matches(values) // true
 
 // Ranked: the matched column and a similarity (1 is the value itself).
@@ -40,7 +40,7 @@ if scored, matched := query.Score(values); matched {
 // What to mark in a column's text; positions are byte offsets.
 key := "name"
 for _, mark := range query.Highlight(&key).Marks(name) {
-	_ = name[mark.Start:mark.End] // "DHL", " Express " (mark.Wildcard), "Oslo"
+	_ = name[mark.Start:mark.End] // "Tea", " Organic " (mark.Wildcard), "Mint"
 }
 ```
 
@@ -60,7 +60,7 @@ for _, mark := range query.Highlight(&key).Marks(name) {
 | `LiteralHighlight(query) *Highlight` | what a plain text search marks |
 | `(*Highlight).Marks(text) []Mark` | the marked pieces: `Start`, `End` (byte offsets), `Wildcard` |
 | `SplitQuery(query) []string` | the query's `\|` parts |
-| `CompareText(a, b) int` | the search's alphabetical order: numbers by value, å ä ö after z |
+| `CompareText(a, b) int` | the search's alphabetical order: numbers by value, letters by their base letter |
 
 The syntax is in the package documentation (`go doc ./search`) and in section 1 of the spec.
 
@@ -71,13 +71,13 @@ The syntax is in the package documentation (`go doc ./search`) and in section 1 
 - **A direct match ranks in full**: a value that has exactly what was written, whatever its case. A match found only
   through an optional accent or spacing is multiplied by the loose weight, 0.9 unless
   `search.Options{LooseWeight: search.Weight(1)}` says otherwise (a `*float64`, as 0 is a weight too).
-- **Typos** (`skelelf` for Skellefteå) are found when no row of a list matches: `Rank` searches again by itself, a loop of
+- **Typos** (`avocdao` for Avocado) are found when no row of a list matches: `Rank` searches again by itself, a loop of
   your own uses the query of `ForRows`. `Options{Typos: search.TyposAlways}` finds them in every search, also of one row,
   and `TyposOff` never.
-- **Separators**: by default only whitespace is optional ("post nord" finds PostNord) and `-` or `_` are characters like any
+- **Separators**: by default only whitespace is optional ("ice cream" finds IceCream) and `-` or `_` are characters like any
   other. `Options{Separators: search.SeparatorsIgnore}` makes whitespace, `_` and `-` optional between any two written
   characters, so `xwing`, `x wing` and `x-wing` all find `X_Wing` and `X-wing`. A direct match keeps the characters as
-  written, so `x-wing` ranks above `xwing` (unless `LooseWeight` is 1). A leading `-` is still `^`. `Options` panics
+  written, so `x-wing` ranks above `xwing` (unless `LooseWeight` is 1). `Options` panics
   for a `Separators` that is not one of the two.
 - **Searching rows does not allocate per row**: a value that lacks the text a term requires is rejected by a scan of
   its bytes, and the memory for decoding the others is reused from row to row.

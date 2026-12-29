@@ -8,13 +8,13 @@ answers: JavaScript/TypeScript, PHP, C, C++, Rust, Go and WebAssembly.
 
 ```
 spec/search.md          what the search answers: the one definition every version follows
-spec/tables.json        the data every version uses (case folding, accents, whitespace, collation …)
+spec/tables.json        the data every version uses (case folding, accents, whitespace, punctuation order …)
 spec/syntax.json        the syntax tips applications show (id, example, meaning), each with a demonstration that is checked
 tools/
   gen-tables.mjs        spec/tables.json -> each language's table file (and, with --unicode, tables.json itself)
   gen-syntax.mjs        spec/syntax.json -> each language's tips and the README's table; checks every demonstration
   build-cases.mjs       tests/cases/*.json -> tests/compiled/ (and, with --record, fills in "?" expectations)
-  gen-fuzz.mjs          tests/cases/90-fuzz.json, 91-fuzz-wildcards.json and 92-fuzz-typos.json: random queries, to be recorded
+  gen-fuzz.mjs          tests/cases/90- to 93-fuzz*.json: random queries, to be recorded
   gen-bench.mjs         the benchmark's workloads
 tests/
   cases/*.json          the shared cases (README.md describes them)
@@ -31,7 +31,7 @@ php/                    Jnsl\Search (src/Search); the composer package is the re
 c/                      the C core (include/jnsl/search.h, src/search.c)
 cpp/                    a header-only C++17 wrapper over the C core
 rust/                   crate jnsl (src/search)
-go/                     module github.com/TheSet40/jnsl/go/v4, package search
+go/                     module github.com/TheSet40/jnsl/go/v5, package search
 wasm/                   the Rust crate compiled to WebAssembly, with a JavaScript wrapper that has the JavaScript API
 .agent/                 plans of larger changes
 ```
@@ -132,7 +132,7 @@ then the suite.
 an entry in `tests/run-all.mjs` and in the CI workflow. Port from `core.ts`, not from the spec alone.
 
 **… release.** Versions follow semantic versioning and are the same for every language. Tag `vX.Y.Z` and, for Go's
-module in a subdirectory, also `go/vX.Y.Z`. A new major version changes the Go module path (`…/go/v4`).
+module in a subdirectory, also `go/vX.Y.Z`. A new major version changes the Go module path (`…/go/v5`).
 What a release is: **major** when a search that worked answers differently by default, or code that uses the library must
 change; **minor** when something is added that callers can use; **patch** for everything else, also a search that is
 faster with the same answers and the same API.
@@ -147,6 +147,8 @@ mark without filtering (`~`); 3.1 matches most patterns with a `RegExp` in JavaS
 JavaScript as fast as the regular-expression search it replaced; 3.3 ranks a whole list in one call; 3.4 matches
 exclusions with a `RegExp` in JavaScript; 3.6 matches most patterns with a PCRE expression in PHP.
 4.0 searches a list where nothing matches again with typos, and adds `describe` and `explain`. 4.1 adds `separators: ignore` and the syntax tips as data.
+5.0 drops the habits of the first applications: what a letter finds and how it sorts follow Unicode and ICAO Doc 9303 instead of
+one language, and `-`, `@`, `£`, `€` and `—` are ordinary characters.
 
 ## 7. Caveats
 
@@ -161,19 +163,21 @@ compromise with a real cost, ⚪ hygiene.
 | 🟡 | **JavaScript matches with two matchers.** Patterns are matched by `RegExp`s translated from them, on values without combining marks or surrogates: without a wildcard or an exclusion, on any value; with one wildcard or one exclusion (a lookahead) and fewer than 6 optional parts, its excluded text included, on values up to 1 000 characters; with wildcards between parts that each cover a fixed number of units (no optional accent or spacing), by a chain of one `RegExp` per part, on any value. Everything else goes to the reference matcher, as do marks with a highlight's first value (a highlight made for one value is not worth its `RegExp`s). V8 neither remembers failures nor survives a very long regular expression, hence the limits. | `setFast`, `fastFindIn`, `chainSpan`, `testPattern`, `marks` in `js/src/search/core.ts` | A mistake in the translation changes answers in JavaScript only (`tests/fast-paths.mjs` checks them against the reference). Values over 1 000 characters with optional parts and a wildcard, or with two wildcards and optional parts, are still matched by the reference matcher, several times slower, as are patterns with both a wildcard and an exclusion. |
 | 🟡 | **PHP matches with two matchers.** After the required-text shortcuts, a pattern tests a value with a PCRE expression translated from it (the JavaScript translation in PCRE syntax), where the value is valid UTF-8 with no lead byte of a combining mark (U+0300–U+037F) and the pattern is within JavaScript's limits: without a wildcard or an exclusion, any value; with one, values up to 1 000 bytes. `preg_match` failing (bytes that are not UTF-8, `pcre.backtrack_limit`) and everything else, ranking's similarity and marks included, go to the elements. | `setFast`, `fastSource`, `testPattern` in `php/src/Search/Core.php` | A mistake in the translation changes answers in PHP only (`php/tests/fastPaths.php` checks them against the elements). JavaScript's chains and single scan are not ported: they work around V8, and the values they would take keep the elements. |
 | 🟡 | **Direct matches rank by a factor, not first.** A loose match is the similarity × 0.9 (the loose weight), so a loose match on a short value can still outrank a direct match on a long one. | `similarityOf`, spec section 8 | Set the loose weight lower (or 0) where direct matches must always come first. |
-| 🟡 | **A mark-only term ranks 0, not "no match".** A row a `~` term did not find scores 0 in column 0, which a match in a column of weight 0 also gives; and since a part of only `~` terms keeps every row, `dhl \| ~ups` keeps every row too ("either"). | `scoreTerm`, spec sections 3 and 8 | Tell "found" from "not found" by similarity > 0 only where no column has weight 0. |
-| 🟡 | **The typo fallback is for a whole list and a whole query.** `dhl \| skelelf` finds no typos when some row has `dhl`; a row-by-row caller (`matches`, `createMatcher`) and a list given in pages get none unless they use `withTypos` or `forRows`. | `withTypos`, `forRows`, spec section 12 | A fallback per part or per term would need the whole list once for each. Use `always` where this matters. |
+| 🟡 | **A mark-only term ranks 0, not "no match".** A row a `~` term did not find scores 0 in column 0, which a match in a column of weight 0 also gives; and since a part of only `~` terms keeps every row, `tea \| ~jam` keeps every row too ("either"). | `scoreTerm`, spec sections 3 and 8 | Tell "found" from "not found" by similarity > 0 only where no column has weight 0. |
+| 🟡 | **The typo fallback is for a whole list and a whole query.** `tea \| avocdao` finds no typos when some row has `tea`; a row-by-row caller (`matches`, `createMatcher`) and a list given in pages get none unless they use `withTypos` or `forRows`. | `withTypos`, `forRows`, spec section 12 | A fallback per part or per term would need the whole list once for each. Use `always` where this matters. |
 | 🟡 | **The fallback searches the list again, more slowly.** It costs a second pass, and a typo table of written characters × value length for every value that has the query's letters. | `typoMatch` and its ports (bench workload 7) | Only searches that find nothing pay for it; `always` pays for every row that does not match. |
 | 🟡 | **PHP looks for typos in two ways.** Where the query and the value are ASCII in their plain form, it makes the typo table only around pieces of the query found in the value as a string; otherwise in the whole decoded value. | `typoPieces`, `typosAt` in `php/src/Search/Core.php` | A mistake there changes answers in PHP only (`php/tests/fastPaths.php` checks it against the whole table). A change to what a typo is must be thought through there: the pieces hold because one typo touches at most two neighbouring characters. |
 | 🟡 | **Typos rank below other matches only by default weights.** They are at most 0.25 × the column's weight; a column weighted several times another, or a loose weight under 0.9, can put a typo above a match. | `TYPO_WEIGHT`, spec section 12 | Matters only with `always`. |
 | 🟡 | **One mark per misspelled term and text.** The best place is marked, not every place that is as good. | `marks`, spec section 9 | A text that has the word twice has only the first marked. |
 | 🟡 | **`unknownColumn` cannot tell a misspelled column from text with a colon** (`12:30`, `http://…`). | `describe`, spec section 13 | Show it as a hint. |
 | 🟡 | **A blank query ranks nothing, but filters to everything.** `score`, `rank` and `rankItems` give no rows for an empty search box, while `matches` and `searchItems` keep every row. Kept from 1.x. | `score`, spec section 8 | A ranked list view goes empty when the search is cleared, unless it shows its rows unranked for a blank query (the READMEs say so). |
-| 🟡 | **Accented letters in a query are optional.** `malmö` also finds `malm`, and a lone `ö` matches every value (ranked lowest). Kept from 1.x so existing searches find what they found. | `accents` in `spec/tables.json` | Surprising for a query that is only accented letters. |
+| 🟡 | **A base letter does not find a transliteration.** `ö` finds `oe`, but `oe` does not find `ö`; so `strasse` does not find Straße (`strase` and `straße` do). Two written letters would have to be one element. | `accents` in `spec/tables.json`, spec section 2 | Someone without the letter on the keyboard must write the base letter, not the usual spelling. |
 | 🟡 | **Separators ignored are more elements.** `separators: ignore` puts an optional-separators element between every two written characters, so JavaScript and PHP match such a pattern with the elements, not a `RegExp`/PCRE (and PHP runs the whole typo table, not its pieces), and `^`/`$` still skip whitespace only. | `KIND_SEPARATORS`, `literalElements`, `typoMatch`, spec section 14 | Slower than a literal search of the same query; a typo match may end after separators it skipped. |
-| 🟡 | **Alphabetical order is a small collation, not the Unicode one.** a–z, then å ä ö, other letters by code point; `ß` is not `ss` (1.x sorted it as `ss` through `Intl.Collator`, so `t >= ß…` can differ from 1.x); symbols outside ASCII by code point. | spec section 7 | Text comparisons (`name < c`) and `compareText` differ from a browser's `Intl.Collator` outside Swedish and English text. |
+| 🟡 | **Alphabetical order is by base letter, not by a language.** a–z whatever the accents (å with a, ö with o, `ß` as one s), then other letters by code point; symbols outside ASCII by code point. | spec section 7 | Languages that sort some letters after z (or `ß` as ss) get another order than `Intl.Collator` with their locale: sort with that where it matters. |
 | 🟡 | **Only combining marks U+0300–U+036F compose**, and only where a single composed code point exists. | `compose` table | Other decomposed text (Hangul jamo, marks of other scripts) is matched as it is stored. |
 | 🟡 | **`\|` cannot be escaped**, so a literal `\|` cannot be searched. | spec section 3 | Kept because callers split queries at `\|` before the search sees them. |
-| 🟡 | **The random cases are recorded, not reasoned.** `tests/cases/90-fuzz.json` holds whatever the reference answered. | `tools/gen-fuzz.mjs` | They catch a version that differs, not a reference that is wrong. |
+| 🟡 | **The random cases are recorded, not reasoned.** `tests/cases/90-` to `93-fuzz*.json` hold whatever the reference answered. | `tools/gen-fuzz.mjs` | They catch a version that differs, not a reference that is wrong. |
+| 🟡 | **A comma in a comparison is a decimal sign.** `t > 1,234` is 1.234; there is no thousands separator but whitespace. | spec section 6 | Numbers written with a comma between thousands compare wrongly. The two habits cannot be told apart. |
+| 🟡 | **A letter may have up to 37 forms.** The compiled versions check first whether a value has more than ASCII, and take only the written letter where it has not. | `onlyFirstCanFind`, `mayHaveAccented`; `hasAccented` in PHP | A wrong shortcut there changes answers in one language only; `tests/every-letter.mjs` checks it. |
 | 🟡 | **C++ and WebAssembly are wrappers**, not implementations of their own. | `cpp/`, `wasm/` | A bug in the C or Rust core is in them too; their suites test the wrapper, not a second opinion. |
 | ⚪ | **The history before 2.0 is reconstructed.** Commits up to v1.3.0 were made from the applications' histories in December 2026, dated as the originals. The oldest (0.1.0) had no version control and carries an assumed date. | `CHANGELOG.md` | The dates say when the search changed, not when this repository did. |

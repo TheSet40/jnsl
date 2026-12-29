@@ -4,8 +4,8 @@ The reference implementation of the [search](../spec/search.md): TypeScript with
 The npm package is the repository root.
 
 ```
-npm install https://github.com/TheSet40/jnsl/releases/download/v4.1.0/jnsl-4.1.0.tgz
-npm install github:TheSet40/jnsl#v4.1.0     (a git dependency, built on install)
+npm install https://github.com/TheSet40/jnsl/releases/download/v5.0.0/jnsl-5.0.0.tgz
+npm install github:TheSet40/jnsl#v5.0.0     (a git dependency, built on install)
 ```
 
 ```ts
@@ -16,11 +16,11 @@ import { createMatcher, searchItems, rankItems, searchItemsWithScoring, matchHig
 ## Filtering rows
 
 ```ts
-const columns = [{ key: "name", name: "Namn" }, { key: "prio", name: "Prioritet" }, { key: "note", name: "Not", namedOnly: true }];
+const columns = [{ key: "name", name: "Name" }, { key: "size", name: "Dimension" }, { key: "note", name: "Note", namedOnly: true }];
 
 // A predicate over a row's values, in the columns' order. Compile once per search, not per row.
-const matches = createMatcher("dhl & prio:8", columns);
-rows.filter((row) => matches([row.name, row.prio, row.note]));
+const matches = createMatcher("tea & size:8", columns);
+rows.filter((row) => matches([row.name, row.size, row.note]));
 
 // Or let the search read the values: every item for a blank query.
 searchItems(items, query, columns, (item, key) => item[key]);
@@ -59,13 +59,13 @@ Positions are string indexes. Without a column key, column terms mark nothing an
 ## Typos
 
 When no item matches, `searchItems`, `rankItems` and `searchItemsWithScoring` search again for items that are written
-almost as the query (`skelelf` finds Skellefteå). Their last argument decides when: `{ typos: "fallback" }` (the default),
+almost as the query (`avocdao` finds Avocado). Their last argument decides when: `{ typos: "fallback" }` (the default),
 `"always"` or `"off"`. `createMatcher` and `matchHighlight` see one row or text, so they find typos only with `"always"`.
 
 A list that shows its results with marks uses `searchList`, which also gives the query that found them:
 
 ```ts
-const { results, query, onlyTypos } = searchList(items, "skelelf", columns);   // results in the items' order, as searchItemsWithScoring
+const { results, query, onlyTypos } = searchList(items, "avocdao", columns);   // results in the items' order, as searchItemsWithScoring
 if (onlyTypos) {
   // "No exact matches. Showing similar:"
 }
@@ -80,9 +80,9 @@ there were none.
 
 ```ts
 describe(query);
-// for "cty:oslo & prio:8": [{ part: 0, start: 0, end: 8, kind: "filter", columns: [0, 1], namedColumns: [], unknownColumn: true, typos: 0 },
+// for "tste:mint & size:8": [{ part: 0, start: 0, end: 8, kind: "filter", columns: [0, 1], namedColumns: [], unknownColumn: true, typos: 0 },
 //                           { part: 0, start: 11, end: 17, kind: "filter", columns: [0, 1], namedColumns: [1], unknownColumn: false, typos: 0 }]
-explain(query, [item.name, item.prio]);
+explain(query, [item.name, item.size]);
 // [{ term: 1, column: 1, match: "direct", typos: 0 }]; match: "direct", "loose" (an accent or spacing) or "typo"
 ```
 
@@ -97,10 +97,10 @@ begins with `~~` does that with every term. Filtering stays the default, so a li
 or `searchItems` and marks with `matchHighlight` needs no change:
 
 ```
-oslo              the rows with oslo
-~oslo             every row, oslo marked
-prio:8 & ~oslo    the prio 8 rows, oslo marked in them
-~~dhl & oslo      every row, dhl and oslo marked
+mint              the rows with mint
+~mint             every row, mint marked
+size:8 & ~mint    the size 8 rows, mint marked in them
+~~tea & mint      every row, tea and mint marked
 ```
 
 A term that only marks and finds nothing ranks 0, so `rankItems(…)` puts the rows it found first. Marks are made
@@ -109,7 +109,7 @@ from the query, not from a row: a row the `~` term did not find has nothing of i
 ## More
 
 - `splitQuery("a | b")` gives `["a", "b"]`.
-- `compareText(a, b)` is the alphabetical order comparisons use: numbers by value, å ä ö after z. Use it to sort.
+- `compareText(a, b)` is the alphabetical order comparisons use: numbers by value, letters by their base letter. Use it to sort.
 - `compile(query, columns)` gives the compiled query for `matches(query, values)`, `score(query, values)` and
   `highlight(query, columnKey)`; `rank(query, rows)` gives the rows that match as `{ row, column, similarity }`, best
   first. The functions above are built on these. `compileLiteral(query, type, columns)` searches

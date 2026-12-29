@@ -23,15 +23,15 @@ int main() {
 
   // The columns describe a row's values, in order: key, header, namedOnly, weight.
   const std::vector<search::Column> columns = {
-    {"name", "Namn"},
-    {"prio", "Prioritet", false, 0.5},
+    {"name", "Name"},
+    {"size", "Dimension", false, 0.5},
     {"note", std::nullopt, true},  // searched only by a term that names it: note:x
   };
   // A row: text, or std::nullopt for a missing value.
-  const std::vector<search::Value> row = {"DHL Express Oslo", "8", std::nullopt};
+  const std::vector<search::Value> row = {"Tea Organic Mint", "8", std::nullopt};
 
   // Compile once per search, then ask about every row.
-  const search::Query query("dhl*oslo & prio:8", columns);
+  const search::Query query("tea*mint & size:8", columns);
   std::cout << "matches: " << (query.matches(row) ? "yes" : "no") << "\n";
 
   // Ranked: the column that matched and a similarity (1 is the value itself), times the column's weight.
@@ -50,9 +50,9 @@ int main() {
 ```
 matches: yes
 column 1, similarity 0.5
-written: "DHL"
-wildcard: " Express "
-written: "Oslo"
+written: "Tea"
+wildcard: " Organic "
+written: "Mint"
 ```
 
 Everything is in the namespace `jnsl::search`:
@@ -72,7 +72,7 @@ Everything is in the namespace `jnsl::search`:
 | `literalHighlight(query)` | what a plain text search marks |
 | `highlight.marks(text)` | the marked pieces as `std::vector<Mark>`: `start`, `end` (byte offsets), `wildcard` |
 | `splitQuery(query)` | the query's `\|` parts, as `std::string_view`s into `query` |
-| `compareText(a, b)` | the search's alphabetical order: numbers by value, å ä ö after z |
+| `compareText(a, b)` | the search's alphabetical order: numbers by value, letters by their base letter |
 
 - **A row** is anything to iterate over (a `std::vector`, a `std::array`, a braced list) whose items are text
   (`std::string`, `std::string_view`, `const char *`) or a `std::optional` of text. `Value` is
@@ -89,10 +89,10 @@ Everything is in the namespace `jnsl::search`:
 - **Threads.** A `Query` and a `Highlight` are not changed by their `const` member functions, so several threads may
   use the same one at once.
 - **Ranking.** A match of exactly what was written, whatever its case (a direct match), ranks in full; one found
-  only through an optional accent or optional spacing (`goteborg` for Göteborg) is multiplied by the query's loose
+  only through an optional accent or optional spacing (`jalapeno` for Jalapeño) is multiplied by the query's loose
   weight: `Options::looseWeight`, 0.9 unless given. `Query(text, columns, Options{1.0})` ranks such matches as
   direct ones.
-- **Typos.** When no row matches, `rank` searches again for rows written almost as the query (`skelelf` for Skellefteå), so
+- **Typos.** When no row matches, `rank` searches again for rows written almost as the query (`avocdao` for Avocado), so
   its rows must allow being iterated over twice. `Options::typos` is `Typos::fallback`, `always` (also for one row) or
   `off`. For marks and scores that agree with such a list, use the query of `forRows`.
 - **When the core runs out of memory**, compiling a query throws `std::bad_alloc`; the other functions answer as

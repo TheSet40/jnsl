@@ -371,10 +371,10 @@ static span trim_units(span units) {
   return slice(units, trimmed.start, trimmed.end);
 }
 
-/* Nothing, only whitespace, or the dash lists show for a missing value. */
+/* Nothing, or only whitespace. */
 static bool is_empty_text(const text *value) {
   const range trimmed = trimmed_range(raw_of(value), 0, value->length);
-  return trimmed.start == trimmed.end || (trimmed.end - trimmed.start == 1 && value->raw[trimmed.start] == JNSL_EMPTY_TEXT);
+  return trimmed.start == trimmed.end;
 }
 
 /* --------------------------------------------------------------------------------------------------------------------
@@ -392,14 +392,11 @@ typedef enum element_kind {
   KIND_SEPARATORS
 } element_kind;
 
-/* In an alternative: one whitespace character. */
-#define ANY_WHITESPACE (-1)
-
 typedef struct element {
   element_kind kind;
   /*
    * KIND_CHAR: the alternatives, tried in order, laid out as in the accents table: each as its length and then
-   * its items (folded code points or ANY_WHITESPACE; possibly none). NULL: the one alternative in `own`.
+   * its items (folded code points; possibly none). NULL: the one alternative in `own`.
    */
   const int32_t *alternatives;
   size_t alternative_count;
@@ -531,7 +528,7 @@ typedef struct term {
   bool negated;
   /* Written with a leading "~" (or in a query that begins with "~~"): marked and ranked, but never removes a row. */
   bool mark_only;
-  /* Written with a name ("cty:oslo", "cty < 5") that is not one of the columns, so searched as text. */
+  /* Written with a name ("tste:mint", "tste < 5") that is not one of the columns, so searched as text. */
   bool unknown_column;
   /* Where the term is in the query text. */
   range source;
@@ -586,24 +583,24 @@ static element element_of(element_kind kind) {
 /* A written character with the alternatives it finds: what the accents table gives, or itself. */
 static element char_element(int32_t folded) {
   element written = element_of(KIND_CHAR);
-  size_t index = 0;
-  while (index < JNSL_ACCENTS_COUNT) {
-    const int32_t key = JNSL_ACCENTS[index];
-    const size_t count = (size_t)JNSL_ACCENTS[index + 1];
-    index += 2;
-    if (key == folded) {
-      written.alternatives = &JNSL_ACCENTS[index];
-      written.alternative_count = count;
-      return written;
-    }
-    for (size_t alternative = 0; alternative < count; alternative++) {
-      index += 1 + (size_t)JNSL_ACCENTS[index];
-    }
+  const int32_t place = lookup_pair(JNSL_ACCENT_PLACES, JNSL_ACCENT_PLACES_COUNT, folded);
+  if (place >= 0) {
+    written.alternatives = &JNSL_ACCENTS[place + 1];
+    written.alternative_count = (size_t)JNSL_ACCENTS[place];
+    return written;
   }
   written.own[0] = 1;
   written.own[1] = folded;
   written.alternative_count = 1;
   return written;
+}
+
+/*
+ * Whether a unit can only be the first alternative of a character, given that one's items: both are ASCII, and the
+ * accents table gives an ASCII character no other ASCII alternative. Most units of most values are settled by this.
+ */
+static bool only_first_can_find(const int32_t *items, int32_t unit) {
+  return unit < 0x80 && items[0] == 1 && items[1] < 0x80;
 }
 
 static bool is_lower_or_digit(int32_t code_point) {
@@ -615,7 +612,7 @@ static bool is_upper(int32_t code_point) {
 }
 
 /*
- * Adds written text as elements: camel case counts as words ("orderVikt" is "order Vikt"), any whitespace is
+ * Adds written text as elements: camel case counts as words ("orderDate" is "order Date"), any whitespace is
  * optional whitespace, and every character finds its accent alternatives. `strict`: every character as it is
  * written, only its case is free.
  */
@@ -739,7 +736,11 @@ static size_t run(const element *elements, size_t count, const text *value, size
       /* tried: the next alternative. */
       size_t alternative = entering ? 0 : tried[index];
       const int32_t *items = current->alternatives != NULL ? current->alternatives : current->own;
-      for (size_t skipped = 0; skipped < alternative; skipped++) {
+      if (current->alternative_count > 0 && position < length && only_first_can_find(items, folded[position])) {
+        end = alternative == 0 && items[1] == folded[position] ? position + 1 : NONE;
+        alternative = current->alternative_count;
+      }
+      for (size_t skipped = 0; skipped < alternative && alternative < current->alternative_count; skipped++) {
         items += 1 + (size_t)items[0];
       }
       while (alternative < current->alternative_count && end == NONE) {
@@ -747,7 +748,7 @@ static size_t run(const element *elements, size_t count, const text *value, size
         size_t at = position;
         bool matched = true;
         for (size_t item = 1; item <= item_count; item++) {
-          if (at >= length || (items[item] == ANY_WHITESPACE ? !is_whitespace(folded[at]) : folded[at] != items[item])) {
+          if (at >= length || folded[at] != items[item]) {
             matched = false;
             break;
           }
@@ -834,7 +835,7 @@ static bool matches_from(const element *elements, size_t count, const text *valu
 }
 
 /* No written character has more alternatives than this; one that had would only make every start be tried. */
-#define MOST_FIRST_UNITS 8
+#define MOST_FIRST_UNITS 64
 
 /*
  * A search of one value for a list of elements, with the memory it needs, which is allocated when the first start
@@ -868,9 +869,6 @@ typedef struct matcher {
  * begin with anything, or with nothing.
  */
 static void first_units(matcher *search) {
-  for (size_t index = 0; index < MOST_FIRST_UNITS; index++) {
-    search->first[index] = 0;
-  }
   search->first_count = 0;
   search->begins_anywhere = true;
   if (search->count == 0 || search->elements[0].kind != KIND_CHAR || search->elements[0].alternative_count > MOST_FIRST_UNITS) {
@@ -879,7 +877,7 @@ static void first_units(matcher *search) {
   const element *beginning = &search->elements[0];
   const int32_t *items = beginning->alternatives != NULL ? beginning->alternatives : beginning->own;
   for (size_t alternative = 0; alternative < beginning->alternative_count; alternative++) {
-    if (items[0] == 0 || items[1] == ANY_WHITESPACE) {
+    if (items[0] == 0) {
       return;
     }
     search->first[alternative] = items[1];
@@ -915,6 +913,10 @@ static bool can_begin(const matcher *search, size_t start) {
     return false;
   }
   const int32_t unit = search->value->folded[start];
+  if (unit < 0x80 && search->first[0] < 0x80) {
+    /* only_first_can_find */
+    return search->first[0] == unit;
+  }
   for (size_t index = 0; index < search->first_count; index++) {
     if (search->first[index] == unit) {
       return true;
@@ -1086,36 +1088,22 @@ static const char *required_text(memory *owner, const element *elements, size_t 
   return required;
 }
 
+/* The base letter of a folded code point: without its accents. */
+static int32_t strip_accents(int32_t folded) {
+  const int32_t base = lookup_pair(JNSL_STRIP, JNSL_STRIP_COUNT, folded);
+  return base < 0 ? folded : base;
+}
+
 /*
- * The ASCII letter whose written character also finds this folded unit as one of its alternatives, all of them
- * single units (å, ä and æ are "a"); the unit itself when it is ASCII; else -1 (plainLetterOf). Read when compiling
- * a query only.
+ * The ASCII letter this folded unit is a form of (å, ã and æ are "a"), whose written character so finds the unit; the
+ * unit itself when it is ASCII; else -1 (plainLetterOf).
  */
 static int32_t plain_letter_of(int32_t unit) {
   if (unit < 0x80) {
     return unit;
   }
-  size_t index = 0;
-  while (index < JNSL_ACCENTS_COUNT) {
-    const int32_t key = JNSL_ACCENTS[index];
-    const size_t count = (size_t)JNSL_ACCENTS[index + 1];
-    index += 2;
-    bool single = key < 0x80;
-    bool finds = false;
-    for (size_t alternative = 0; alternative < count; alternative++) {
-      const size_t length = (size_t)JNSL_ACCENTS[index];
-      if (length != 1 || JNSL_ACCENTS[index + 1] < 0) {
-        single = false;
-      } else if (JNSL_ACCENTS[index + 1] == unit) {
-        finds = true;
-      }
-      index += 1 + length;
-    }
-    if (single && finds) {
-      return key;
-    }
-  }
-  return -1;
+  const int32_t base = fold(strip_accents(unit));
+  return base >= 0x61 && base <= 0x7a ? base : -1;
 }
 
 /* The plain letter every alternative of the element is, or -1. */
@@ -1212,6 +1200,44 @@ static bool is_ascii(const char *bytes, size_t length) {
 #define REQUIRED_IN_UNITS 2
 
 /*
+ * Whether the value may have a plain run, some of its letters with accents: somewhere, each letter is itself or some
+ * character beyond ASCII, with any combining marks after it. Told from the bytes, so that few values are decoded in vain.
+ */
+static bool may_have_accented(const char *bytes, size_t length, const char *letters, size_t count) {
+  const unsigned char *units = (const unsigned char *)bytes;
+  for (size_t start = 0; start < length; start++) {
+    size_t at = start;
+    size_t letter = 0;
+    while (letter < count && at < length) {
+      const unsigned char wanted = (unsigned char)letters[letter];
+      const bool is_letter = wanted >= 0x61 && wanted <= 0x7a;
+      if (units[at] < 0x80) {
+        if ((is_letter ? units[at] | 0x20 : units[at]) != wanted) {
+          break;
+        }
+        at++;
+      } else {
+        if (!is_letter) {
+          break;
+        }
+        at++;
+        while (at < length && (units[at] & 0xc0) == 0x80) {
+          at++;
+        }
+      }
+      while (at + 1 < length && (units[at] == 0xcc || units[at] == 0xcd)) {
+        at += 2;
+      }
+      letter++;
+    }
+    if (letter == count) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/*
  * Whether the value has the plain runs (requiredIn after the text without alternatives): a run with letters that
  * also find accented units is only in an ASCII value as written; in another, it may be written with those units.
  */
@@ -1220,7 +1246,7 @@ static int plain_in_bytes(const pattern *tested, const char *bytes, size_t lengt
   for (size_t run = 0; run < tested->plain_count; run++) {
     const size_t run_length = tested->plain_runs[2 * run + 1] - tested->plain_runs[2 * run];
     if (!has_required(bytes, length, letters, run_length)) {
-      return is_ascii(bytes, length) ? REQUIRED_MISSING : REQUIRED_IN_UNITS;
+      return is_ascii(bytes, length) || !may_have_accented(bytes, length, letters, run_length) ? REQUIRED_MISSING : REQUIRED_IN_UNITS;
     }
     letters += run_length;
   }
@@ -1230,6 +1256,9 @@ static int plain_in_bytes(const pattern *tested, const char *bytes, size_t lengt
 /* Whether an element of a plain run, whose alternatives are single units, finds this one. */
 static bool finds_unit(const element *written, int32_t unit) {
   const int32_t *items = written->alternatives != NULL ? written->alternatives : written->own;
+  if (only_first_can_find(items, unit)) {
+    return items[1] == unit;
+  }
   for (size_t alternative = 0; alternative < written->alternative_count; alternative++) {
     if (items[1] == unit) {
       return true;
@@ -1627,12 +1656,6 @@ static bool holds(memory *owner, const comparison *compared, const text *value) 
 #define CLASS_NUMBER 1
 #define CLASS_LETTER 2
 
-/* The base letter of a folded code point: without its accents. */
-static int32_t strip_accents(int32_t folded) {
-  const int32_t base = lookup_pair(JNSL_STRIP, JNSL_STRIP_COUNT, folded);
-  return base < 0 ? folded : base;
-}
-
 /* Whether a code point outside ASCII is a letter. */
 static bool is_letter(int32_t code_point) {
   size_t low = 0;
@@ -1651,16 +1674,10 @@ static bool is_letter(int32_t code_point) {
 }
 
 /*
- * A unit's weight among letters, or -1 when it is no letter. The letters of the collation table follow z;
- * other accents do not count.
+ * A unit's weight among letters, or -1 when it is no letter: that of its base letter, accents do not count.
  */
 static int32_t letter_weight(int32_t code_point) {
   const int32_t folded = fold(code_point);
-  for (size_t index = 0; index < JNSL_COLLATION_COUNT; index += 2) {
-    if (JNSL_COLLATION[index] == folded) {
-      return JNSL_COLLATION[index + 1];
-    }
-  }
   const int32_t base = fold(strip_accents(folded));
   if (base >= 0x61 && base <= 0x7a) {
     return base - 0x60;
@@ -1689,7 +1706,7 @@ static int32_t other_weight(int32_t code_point) {
 
 /*
  * -1, 0 or 1 for a before, equal to or after b: whitespace, punctuation and symbols first, then numbers by value,
- * then letters whatever their case and accents (a-z, then those of the collation table), then other letters;
+ * then letters whatever their case and accents (a-z), then other letters;
  * text that begins another comes first.
  */
 static int compare_units(span a, span b) {
@@ -2178,18 +2195,10 @@ static span trim_marked(span marked) {
   return slice(marked, start, end);
 }
 
-/* False for a term that asks for nothing (yet), e.g. "^" or "prio:". */
+/* False for a term that asks for nothing (yet), e.g. "^" or "size:". */
 static bool parse_term(memory *owner, span source, const parsed_column *columns, size_t column_count, bool separators, term *parsed) {
-  /* A leading "-" is "^"; a trailing "@", pound sign or euro sign is "$". */
-  bool starts_with = source.length > 0 && source.items[0] == 0x2d;
-  const int32_t last_unit = source.length > 0 ? source.items[source.length - 1] : 0;
-  bool ends_with = last_unit == 0x40 || last_unit == 0xa3 || last_unit == 0x20ac;
-  const size_t from = starts_with ? 1 : 0;
-  size_t to = ends_with ? source.length - 1 : source.length;
-  if (to < from) {
-    to = from;
-  }
-  const span written = slice(source, from, to);
+  bool starts_with = false;
+  bool ends_with = false;
 
   /*
    * The markers. A "!" that begins the term, or the value after its first colon, is short for "*!":
@@ -2199,9 +2208,9 @@ static bool parse_term(memory *owner, span source, const parsed_column *columns,
   bool bang_may_exclude = true;
   bool colon_seen = false;
   size_t index = 0;
-  while (index < written.length) {
-    const int32_t code_point = written.items[index];
-    const int32_t next = index + 1 < written.length ? written.items[index + 1] : -1;
+  while (index < source.length) {
+    const int32_t code_point = source.items[index];
+    const int32_t next = index + 1 < source.length ? source.items[index + 1] : -1;
     if (code_point == 0x5c && (next == 0x5e || next == 0x24 || next == 0x2a || next == 0x25 || next == 0x26 || next == 0x21 || next == 0x7e)) {
       push_unit(owner, &marked, next);
       bang_may_exclude = false;
@@ -2221,10 +2230,10 @@ static bool parse_term(memory *owner, span source, const parsed_column *columns,
     }
     if (code_point == 0x2a || code_point == 0x25) {
       size_t end = index;
-      while (end < written.length && (written.items[end] == 0x2a || written.items[end] == 0x25)) {
+      while (end < source.length && (source.items[end] == 0x2a || source.items[end] == 0x25)) {
         end++;
       }
-      if (end < written.length && written.items[end] == 0x21) {
+      if (end < source.length && source.items[end] == 0x21) {
         push_unit(owner, &marked, MARK_NOT_AFTER);
         end++;
       } else {

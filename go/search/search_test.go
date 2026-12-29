@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/TheSet40/jnsl/go/v4/search"
+	"github.com/TheSet40/jnsl/go/v5/search"
 )
 
 func row(values ...string) []*string {
@@ -58,9 +58,9 @@ func TestSyntaxOfSpecSection1(t *testing.T) {
 		{"*!oslo", []int{1, 3}},
 		{"!oslo", []int{1, 3}},
 		{"^dhl", []int{0, 1}},
-		{"-dhl", []int{0, 1}},
+		{"-dhl", []int{}},
 		{"oslo$", []int{0, 2}},
-		{"oslo@", []int{0, 2}},
+		{"oslo@", []int{}},
 		{"^bring$", []int{3}},
 		{"prio:8", []int{0, 1}},
 		{"prioritet:8", []int{0, 1}},
@@ -461,7 +461,7 @@ func TestCompareText(t *testing.T) {
 		want int
 	}{
 		{"item 9", "item 10", -1},
-		{"Zorn", "åre", -1},
+		{"Zorn", "åre", 1},
 		{"ARE", "are", 0},
 		{"é", "e", 0},
 		{"a", "ab", -1},
@@ -657,7 +657,7 @@ func ExampleCompareText() {
 	})
 	fmt.Println(names)
 	// Output:
-	// [apa item 9 item 10 Zorn Åre]
+	// [apa Åre item 9 item 10 Zorn]
 }
 
 func TestDirectMatchOutranksLooseOne(t *testing.T) {

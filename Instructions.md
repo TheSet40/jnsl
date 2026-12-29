@@ -53,15 +53,16 @@ If the compromise was made *because* the correct fix was too large, say so — t
 
 ## Security Guidelines
 - Never hardcode secrets in configuration files. All sensitive values must be injected via environment variables or a secrets manager.
-- Never expose internal exception messages, stack traces, or system details to API consumers.** This prevents information disclosure that attackers could exploit.
-- Always validate and sanitize user input at system boundaries.
-- Always use parameterized queries. Never concatenate user input into SQL.
+- Errors tell the caller what it did wrong, never the searched data: an application may show or log them.
+- A query and the values are untrusted: no input may crash the process, read outside its memory or take unbounded time.
+- SQL the library gives has placeholders for everything that comes from a query.
 - Never log sensitive data. This includes passwords, tokens, credit card numbers, personally identifiable information (PII), etc.
 
-## Live deployment
-- Before every live publish, run `git fetch --all --prune`, compare the working branch with its remote, and verify the current live hashes/content.
-- Never deploy over changes that exist only live. Reconcile, commit and push those changes first.
-- After deployment, verify live content against the deployed commit hash.
+## Releases
+- jnsl is a library that many projects use. Never build in the needs, words or language of one of them: a default follows an international standard or does nothing special, and anything else is an option the caller gives.
+- Every language version must give the same answers. A change to what the search answers is made in every version, with cases in the shared suite, before it is released.
+- Before every release, run `git fetch --all --prune`, compare the working branch with its remote, and run `node tests/run-all.mjs` for every version.
+- A published version is never changed: a correction is a new version.
 
 
 ### ✅ Always

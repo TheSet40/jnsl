@@ -28,7 +28,7 @@
       [{"hex":"61620063"}]
     ],
     "checks": [
-      {"query":"malmö","matches":[0,1,2,3]},
+      {"query":"malmö","matches":[2]},
       {"query":"malm","matches":[0,1,2,3]},
       {"query":"^malm$","matches":[]},
       {"query":"malmö$","matches":[2]},
@@ -47,8 +47,8 @@
       {"query":"a�b","matches":[]},
       {"query":"a��b","matches":[12]},
       {"query":"^a��b$","matches":[12]},
-      {"query":"ö","matches":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22]},
-      {"query":"^ö","matches":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22]},
+      {"query":"ö","matches":[2,15]},
+      {"query":"^ö","matches":[15]},
       {"query":"🚚","matches":[10]},
       {"query":"x","matches":[16]},
       {"query":"^x","matches":[]},
@@ -105,7 +105,7 @@
     "columns": [{"key":"text"}],
     "checks": [
       {"query":"malm","column":null,"text":{"hex":"4d616c6df6204d616c6dc3b6"},"marks":[[{"hex":"4d616c6d"},"written"],[{"hex":"f620"},"plain"],[{"hex":"4d616c6d"},"written"],[{"hex":"c3b6"},"plain"]]},
-      {"query":"malmö","column":null,"text":{"hex":"4d616c6df6204d616c6dc3b6"},"marks":[[{"hex":"4d616c6d"},"written"],[{"hex":"f620"},"plain"],[{"hex":"4d616c6dc3b6"},"written"]]},
+      {"query":"malmö","column":null,"text":{"hex":"4d616c6df6204d616c6dc3b6"},"marks":[[{"hex":"4d616c6df620"},"plain"],[{"hex":"4d616c6dc3b6"},"written"]]},
       {"query":"abc","column":null,"text":{"hex":"c0af616263ff"},"marks":[[{"hex":"c0af"},"plain"],[{"hex":"616263"},"written"],[{"hex":"ff"},"plain"]]},
       {"query":"a*c","column":null,"text":{"hex":"61e28263"},"marks":[[{"hex":"61"},"written"],[{"hex":"e282"},"wildcard"],[{"hex":"63"},"written"]]},
       {"query":"��","column":null,"text":{"hex":"61e28263"},"marks":[[{"hex":"61"},"plain"],[{"hex":"e282"},"written"],[{"hex":"63"},"plain"]]},
@@ -197,7 +197,7 @@
       {"query":"��","matches":[4,7]},
       {"query":"🚚","matches":[2,5]},
       {"query":"^🚚$","matches":[2]},
-      {"query":"ö","matches":[0,1,2,3,4,5,6,7]},
+      {"query":"ö","matches":[6]},
       {"query":"a🚚b","matches":[5]}
     ]
   },

@@ -65,7 +65,7 @@
       {"query":"class:fighter & xwing","matches":[0]},
       {"query":"~xwing","matches":[0,1,2,3,4,5,6]},
       {"query":"-xwing","matches":[0]},
-      {"query":"-wing","matches":[]},
+      {"query":"-wing","matches":[0]},
       {"query":"\\-wing","matches":[]},
       {"query":" - ","matches":[0,1,2,3,4,5,6]},
       {"query":"xwing","scores":[[0,0,0.8460000000000001]]},

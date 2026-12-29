@@ -128,9 +128,9 @@ static void test_syntax_examples(void) {
   CHECK(!finds(TEXT("dhl*!oslo"), TEXT("DHL Oslo")));
   CHECK(finds(TEXT("^dhl"), TEXT("DHL Express")));
   CHECK(!finds(TEXT("^dhl"), TEXT("My DHL")));
-  CHECK(finds(TEXT("-dhl"), TEXT("DHL Express")));
+  CHECK(!finds(TEXT("-dhl"), TEXT("DHL Express")));
   CHECK(finds(TEXT("dhl$"), TEXT("My DHL")));
-  CHECK(finds(TEXT("dhl@"), TEXT("My DHL")));
+  CHECK(!finds(TEXT("dhl@"), TEXT("My DHL")));
   CHECK(!finds(TEXT("dhl$"), TEXT("DHL Express")));
   CHECK(finds(TEXT("^dhl$"), TEXT("dhl")));
   CHECK(!finds(TEXT("^dhl$"), TEXT("dhl 2")));
@@ -735,7 +735,7 @@ static void test_parts_and_order(void) {
   CHECK(jnsl_search_compare_text("b", 1, "a", 1) == 1);
   CHECK(jnsl_search_compare_text("A", 1, "a", 1) == 0);
   CHECK(jnsl_search_compare_text("item 2", 6, "item 10", 7) == -1);
-  CHECK(jnsl_search_compare_text("z", 1, "\xc3\xa5", 2) == -1);
+  CHECK(jnsl_search_compare_text("z", 1, "\xc3\xa5", 2) == 1);
   CHECK(jnsl_search_compare_text("\xc3\xa4", 2, "\xc3\xb6", 2) == -1);
   CHECK(jnsl_search_compare_text("ab", 2, "a", 1) == 1);
 }

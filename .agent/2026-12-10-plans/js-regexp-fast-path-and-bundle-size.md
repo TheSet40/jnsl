@@ -5,7 +5,7 @@
 
 ## Why
 
-control-logex and trafficview still run 1.3's regex search. On Logex-like rows (a long joined `searchText`, about 350
+Applications A and B still run 1.3's regex search. On application-like rows (a long joined `searchText`, about 350
 characters, Swedish text) 3.0's JavaScript search is 8–20× slower than 1.3: it decodes every value into three arrays
 for every query (a third of the time), then scans every start, where V8's compiled regular expression reads the string
 as it is and stops at the first match. A prototype that translates a pattern into an equivalent RegExp filtered 24×
@@ -37,7 +37,7 @@ faster than the core, and slightly faster than 1.3, with the same answer on ever
   - Validation: `node tests/run-all.mjs js` passes.
 - [x] 2. `testPattern` and `similarityOf` use them on safe values; the row remembers which values are safe.
   - Validation: the suite (`run-all.mjs js`), `tests/every-letter.mjs` for js, and the bench's answer check.
-- [x] 3. Measure: `tests/bench.mjs js regex-1.3` and the Logex-like bench; keep `requiredIn` in front of the RegExp
+- [x] 3. Measure: `tests/bench.mjs js regex-1.3` and the application-like bench; keep `requiredIn` in front of the RegExp
   only if it is faster.
   - Validation: figures in `docs/performance.md`.
 - [x] 4. Bundle: the JavaScript tables as a compact encoding decoded at load into the same arrays (`dist` without comments was dropped: it strips the doc comments from the `.d.ts` files too, and bundlers minify anyway).

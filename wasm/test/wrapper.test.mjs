@@ -99,7 +99,8 @@ test("only the values a query can find something in are handed to the module, wi
     "k2": [none, none],
     "": [all, none],
     "^": [all, all],
-    "å": [[true, true, true, true, false, false, true], [true, true, true, true, false, false, true]],
+    "å": [none, none],
+    "ü": [[false, true, true, false, false, false, false], [false, true, false, false, false, false, false]],
   };
   for (const [text, [found, ranked]] of Object.entries(expected)) {
     const query = compile(text, columns);

@@ -96,7 +96,7 @@ case variants) and the bench's own answer check hold every version to the refere
 
 ## JavaScript and RegExp (3.1.0)
 
-On data like Logex's (a short title and a long joined text of about 350 characters, Swedish words, in the rows), 3.0's
+On rows with a short title and a long joined text of about 350 characters, 3.0's
 JavaScript search was 8–20× slower than 1.3's regular expressions. A third of the time was decoding every value into
 arrays of units, for every query; the rest was trying each start in a value V8's regular expressions read where it is,
 stopping at the first match. A faster `decode` (reused typed arrays, a flat fold table) gained only 5–10 %.
@@ -107,7 +107,7 @@ flag) and uses it where V8's backtracking stays bounded and a value's units are 
 without an exclusion and with fewer than 6 optional parts, with at most one wildcard (on values up to 1 000
 characters). Everything else goes through the reference matcher, unchanged. The other versions do not need it.
 
-Logex-like rows, 5 000 of them, 14 queries, in one process (`searchItemsWithScoring` and a matcher per query), best
+5 000 such rows, 14 queries, in one process (`searchItemsWithScoring` and a matcher per query), best
 of 7, on the same laptop on 2026-12-10:
 
 | | 3.0.0 | now | regex 1.3 |
@@ -135,11 +135,11 @@ a query per value in the bench) costs what it did. The worst case of one wildcar
 
 ## JavaScript against the regular-expression search it replaced
 
-Logex's two lists used the search as regular expressions (1.3, grown into their own `SearchUtils.ts`) until they
-moved to this library. Measured in one process on Logex-like rows, best of 7 after 2 warm-ups, on one Windows 11
+Two applications used the search as regular expressions (grown from 1.3) until they moved to this library. Measured in
+one process on rows like theirs, best of 7 after 2 warm-ups, on one Windows 11
 laptop on 2026-12-11 that was not idle (runs varied by up to 30 %; compare the ratios): 20 000 rows of ten short
 columns (order number, customer, address, city, vehicle, status, priority, date, a hidden note) and 2 000 rows of a
-~600-character log message. `old` is Logex's `SearchUtils.ts`; the queries are words, the syntax, comparisons, a
+~600-character log message. `old` is the applications' own search; the queries are words, the syntax, comparisons, a
 query typed letter by letter, and on the long rows words, `&`, `|`, one and two wildcards and an exclusion.
 
 | Workload (ms) | old | 3.1.0 | now | now / old |
@@ -155,8 +155,7 @@ query typed letter by letter, and on the long rows words, `&`, `|`, one and two 
 | long rows: rank | 27.1 | 80.2 | 20.6 | 0.76 |
 | long rows: mark | 17.9 | 258.0 | 16.7 | 0.93 |
 
-Through each list's own API (the control panel calls the library directly; TrafficView through an adapter that
-reads `renderValue` and hidden columns), the same workloads take 0.6–0.95 of the old time.
+Through the applications' own lists, one of them with an adapter, the same workloads take 0.6–0.95 of the old time.
 
 What made the difference, in order of effect:
 
@@ -280,6 +279,25 @@ which any match has at least one unchanged, natively in the value's plain form, 
 
 Searches that find something as written are as fast as in 3.6: in alternating runs of JavaScript and PHP against 3.6
 (workloads 1, 2, 4 and 5, 9 runs each), the medians differed by −7 to +6 %, in both directions.
+
+## 5.0.0: every accented letter
+
+A letter finds every accented form of it (`a` has 37 forms, it had 4). Best of 3 runs of 4.1.0 and then 5.0.0 on 2026-12-29, in
+milliseconds, 4.1.0 → 5.0.0:
+
+| Workload | js | php | c | rust | go | wasm |
+|---|---:|---:|---:|---:|---:|---:|
+| 1-filter-words | 110 → 110 | 750 → 927 | 103 → 128 | 113 → 132 | 109 → 153 | 236 → 196 |
+| 2-filter-syntax | 140 → 151 | 866 → 1 138 | 132 → 152 | 146 → 156 | 143 → 181 | 307 → 218 |
+| 3-filter-compare | 95 → 94 | 928 → 913 | 24 → 23 | 37 → 36 | 40 → 37 | 97 → 94 |
+| 4-rank | 210 → 207 | 2 036 → 2 218 | 145 → 174 | 166 → 178 | 153 → 196 | 344 → 304 |
+| 5-mark | 49 → 62 | 334 → 449 | 33 → 35 | 52 → 53 | 30 → 34 | 81 → 87 |
+| 6-wildcards-on-long-values | 0 → 2 | 6 → 11 | 8 → 7 | 7 → 3 | 10 → 8 | 15 → 14 |
+| 7-typos | 1 294 → 1 281 | 4 075 → 4 331 | 544 → 590 | 653 → 679 | 695 → 761 | 1 002 → 953 |
+
+Trying the forms one by one made the compiled versions about 3× slower. They now look first for a byte that can begin an
+accented form, and compare only the written letter where there is none; JavaScript and PHP match the forms as one class. WebAssembly
+is faster because its wrapper now asks for the longest text of a query, accented forms included, before it hands a value over.
 
 ## Where it is still slow
 

@@ -39,8 +39,7 @@ final class Pattern
     public array $required = [];
 
     /**
-     * @var string[] As `required`, for the value's plain form (Core::hasRequired): the runs of written characters
-     * whatever their accents. Empty when nothing is required.
+     * @var string[] As `required`, but whatever the accents of the letters in the value (Core::hasRequired). Empty when nothing is required.
      */
     public array $requiredPlain = [];
 

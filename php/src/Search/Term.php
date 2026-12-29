@@ -17,7 +17,7 @@ final class Term
     public function __construct(
         public array $patterns,
         public bool $negated,
-        /** Written with a name ("cty:oslo", "cty < 5") that is not one of the columns, so searched as text. */
+        /** Written with a name ("tste:mint", "tste < 5") that is not one of the columns, so searched as text. */
         public bool $unknownColumn = false,
     ) {
     }

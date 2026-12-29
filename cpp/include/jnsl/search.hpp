@@ -38,7 +38,7 @@ struct Column {
   double weight = 1.0;
 };
 
-/// When a search also finds values that are written almost as the query ("skelelf" for Skelleftea).
+/// When a search also finds values that are written almost as the query ("avocdao" for Avocado).
 enum class Typos {
   /// When no row of a list matches (Query::rank, Query::forRows). A search of one row finds no typos.
   fallback,
@@ -49,7 +49,7 @@ enum class Typos {
 
 /// What a query does with the separators of a value and of what was written: whitespace, `_` and `-`.
 enum class Separators {
-  /// As written: only whitespace is optional ("post nord" finds PostNord, "x-wing" needs the hyphen).
+  /// As written: only whitespace is optional ("ice cream" finds IceCream, "x-wing" needs the hyphen).
   literal,
   /// Optional between any two written characters: "xwing", "x wing" and "x-wing" all find "X_Wing" and "X-wing".
   ignore
@@ -96,7 +96,7 @@ struct TermDescription {
   TermKind kind;
   /// The indexes of every column it searches.
   std::vector<std::size_t> columns;
-  /// Those of them the term names (`prio:8`); empty when it names none.
+  /// Those of them the term names (`size:8`); empty when it names none.
   std::vector<std::size_t> namedColumns;
   /// It is written with a name before ":" or a comparison that no column has (or several begin with), so it is
   /// searched as text.
@@ -341,7 +341,7 @@ class Query {
   }
 
   /// The query's terms as the search understood them, in order: the columns each searches, what it does with the
-  /// rows, whether it names a column there is not. One that asks for nothing (yet), as `prio:`, is left out.
+  /// rows, whether it names a column there is not. One that asks for nothing (yet), as `size:`, is left out.
   std::vector<TermDescription> describe() const {
     const std::vector<::jnsl_search_term> terms = detail::allOf<::jnsl_search_term>([&](::jnsl_search_term *found, std::size_t capacity) {
       return ::jnsl_search_describe(handle.get(), found, capacity);
@@ -524,7 +524,7 @@ inline std::vector<std::string_view> splitQuery(std::string_view query) {
 }
 
 /// -1, 0 or 1 for a before, equal to or after b in the search's alphabetical order: whitespace and punctuation,
-/// then numbers by value, then letters whatever their case and accents, with the Swedish letters after z.
+/// then numbers by value, then letters whatever their case and accents.
 inline int compareText(std::string_view a, std::string_view b) noexcept {
   return ::jnsl_search_compare_text(a.data(), a.size(), b.data(), b.size());
 }

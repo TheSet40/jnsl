@@ -182,10 +182,10 @@ func trimUnits(units []rune) []rune {
 	return units[start:end]
 }
 
-// isEmptyText tells whether the text is nothing, only whitespace, or the dash lists show for a missing value.
+// isEmptyText tells whether the text is nothing, or only whitespace.
 func isEmptyText(text *decodedText) bool {
 	start, end := trimmedRange(text.raw, 0, len(text.raw))
-	return start == end || (end-start == 1 && text.raw[start] == tableEmptyText)
+	return start == end
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -203,12 +203,9 @@ const (
 	kindSeparators
 )
 
-// In an alternative: one whitespace character.
-const anyWhitespace = -1
-
 type element struct {
 	kind int
-	// kindChar: the alternatives, tried in order; each is folded code points or anyWhitespace, and may be empty.
+	// kindChar: the alternatives, tried in order; each is folded code points, and may be empty.
 	alternatives [][]rune
 	// kindNotAfter: what must not match anywhere from here on, and remembersFailures of it.
 	excluded          []element
@@ -312,7 +309,7 @@ type queryTerm struct {
 	negated  bool
 	// markOnly is set by a leading "~" (or a query that begins with "~~"): marked and ranked, but never removes a row.
 	markOnly bool
-	// unknownColumn: written with a name ("cty:oslo", "cty < 5") that is not one of the columns, so searched as text.
+	// unknownColumn: written with a name ("tste:mint", "tste < 5") that is not one of the columns, so searched as text.
 	unknownColumn bool
 	// Where the term is in the query, as byte offsets.
 	start int
@@ -348,6 +345,12 @@ func alternativesOf(folded rune) [][]rune {
 	return [][]rune{{folded}}
 }
 
+// onlyFirstCanFind tells whether a unit can only be the first alternative of a character: both are ASCII, and the
+// accents table gives an ASCII character no other ASCII alternative. Most units of most values are settled by this.
+func onlyFirstCanFind(first []rune, unit rune) bool {
+	return unit < 0x80 && len(first) == 1 && first[0] < 0x80
+}
+
 func isLowerOrDigit(codePoint rune) bool {
 	return (codePoint >= 'a' && codePoint <= 'z') || (codePoint >= '0' && codePoint <= '9')
 }
@@ -356,7 +359,7 @@ func isUpper(codePoint rune) bool {
 	return codePoint >= 'A' && codePoint <= 'Z'
 }
 
-// literalElements gives written text as elements: camel case counts as words ("orderVikt" is "order Vikt"), any
+// literalElements gives written text as elements: camel case counts as words ("orderDate" is "order Date"), any
 // whitespace is optional whitespace, and every character finds its accent alternatives.
 //
 // The strict elements have every character as it is written: only its case is free.
@@ -400,14 +403,6 @@ func separatorKind(separators bool) int {
 		return kindSeparators
 	}
 	return kindSpaces
-}
-
-// itemMatches tells whether an alternative's item matches a folded unit of the value.
-func itemMatches(item rune, unit rune) bool {
-	if item == anyWhitespace {
-		return isWhitespace(unit)
-	}
-	return unit == item
 }
 
 // The most places a search remembers failures in: beyond it, it searches without remembering.
@@ -511,12 +506,18 @@ func run(elements []element, text *decodedText, start int, positions []int, trie
 			if !entering {
 				alternative = tried[index]
 			}
+			if position < length && len(current.alternatives) > 0 && onlyFirstCanFind(current.alternatives[0], folded[position]) {
+				if alternative == 0 && current.alternatives[0][0] == folded[position] {
+					end = position + 1
+				}
+				alternative = len(current.alternatives)
+			}
 			for alternative < len(current.alternatives) && end < 0 {
 				items := current.alternatives[alternative]
 				at := position
 				matched := true
 				for item := 0; item < len(items); item++ {
-					if at >= length || !itemMatches(items[item], folded[at]) {
+					if at >= length || folded[at] != items[item] {
 						matched = false
 						break
 					}
@@ -637,7 +638,7 @@ func firstUnits(elements []element) []rune {
 	alternatives := elements[0].alternatives
 	units := make([]rune, 0, len(alternatives))
 	for index := 0; index < len(alternatives); index++ {
-		if len(alternatives[index]) == 0 || alternatives[index][0] == anyWhitespace {
+		if len(alternatives[index]) == 0 {
 			return nil
 		}
 		units = append(units, alternatives[index][0])
@@ -654,6 +655,10 @@ func canBegin(first []rune, text *decodedText, start int) bool {
 		return false
 	}
 	unit := text.folded[start]
+	if unit < 0x80 && len(first) > 0 && first[0] < 0x80 {
+		// onlyFirstCanFind
+		return first[0] == unit
+	}
 	for index := 0; index < len(first); index++ {
 		if first[index] == unit {
 			return true
@@ -828,32 +833,15 @@ func requiredText(elements []element) string {
 	return string(text)
 }
 
-// plainLetterOf returns the ASCII letter whose written character also finds this folded unit as one of its
-// alternatives, all of them single units (å, ä and æ are "a"); the unit itself when it is ASCII; else -1. Read when
-// compiling a query only.
+// plainLetterOf returns the ASCII letter this folded unit is a form of (å, ã and æ are "a"), whose written character so
+// finds the unit; the unit itself when it is ASCII; else -1.
 func plainLetterOf(unit rune) rune {
 	if unit < 0x80 {
 		return unit
 	}
-	index := 0
-	for index < len(tableAccents) {
-		key := tableAccents[index]
-		count := int(tableAccents[index+1])
-		index += 2
-		single := key < 0x80
-		finds := false
-		for alternative := 0; alternative < count; alternative++ {
-			length := int(tableAccents[index])
-			if length != 1 || tableAccents[index+1] < 0 {
-				single = false
-			} else if tableAccents[index+1] == unit {
-				finds = true
-			}
-			index += 1 + length
-		}
-		if single && finds {
-			return key
-		}
+	base := fold(stripAccents(unit))
+	if base >= 'a' && base <= 'z' {
+		return base
 	}
 	return -1
 }
@@ -925,13 +913,53 @@ const (
 func plainInBytes(pattern *termPattern, value string) int {
 	for _, text := range pattern.plain {
 		if !hasRequired(value, text) {
-			if isASCII(value) {
+			if isASCII(value) || !mayHaveAccented(value, text) {
 				return requiredMissing
 			}
 			return requiredInUnits
 		}
 	}
 	return requiredFound
+}
+
+// mayHaveAccented tells whether the value may have a plain run, some of its letters with accents: somewhere, each letter
+// is itself or some character beyond ASCII, with any combining marks after it. Told from the bytes, so that few values
+// are decoded in vain.
+func mayHaveAccented(value string, letters string) bool {
+	for start := 0; start < len(value); start++ {
+		at := start
+		letter := 0
+		for letter < len(letters) && at < len(value) {
+			wanted := letters[letter]
+			isLetter := wanted >= 'a' && wanted <= 'z'
+			unit := value[at]
+			if unit < 0x80 {
+				if isLetter {
+					unit |= 0x20
+				}
+				if unit != wanted {
+					break
+				}
+				at++
+			} else {
+				if !isLetter {
+					break
+				}
+				at++
+				for at < len(value) && value[at]&0xc0 == 0x80 {
+					at++
+				}
+			}
+			for at+1 < len(value) && (value[at] == 0xcc || value[at] == 0xcd) {
+				at += 2
+			}
+			letter++
+		}
+		if letter == len(letters) {
+			return true
+		}
+	}
+	return false
 }
 
 func isASCII(value string) bool {
@@ -965,6 +993,9 @@ func hasPlainUnits(pattern *termPattern, folded []rune) bool {
 
 // findsUnit tells whether an element of a plain run, whose alternatives are single units, finds this one.
 func findsUnit(written *element, unit rune) bool {
+	if onlyFirstCanFind(written.alternatives[0], unit) {
+		return written.alternatives[0][0] == unit
+	}
 	for _, alternative := range written.alternatives {
 		if alternative[0] == unit {
 			return true
@@ -1386,15 +1417,10 @@ func stripAccents(folded rune) rune {
 	return base
 }
 
-// letterWeight returns a unit's weight among letters, or -1 when it is no letter. å ä ö follow z; other accents do
+// letterWeight returns a unit's weight among letters, or -1 when it is no letter: that of its base letter, accents do
 // not count.
 func letterWeight(codePoint rune) rune {
 	folded := fold(codePoint)
-	for index := 0; index < len(tableCollation); index += 2 {
-		if tableCollation[index] == folded {
-			return tableCollation[index+1]
-		}
-	}
 	base := fold(stripAccents(folded))
 	if base >= 'a' && base <= 'z' {
 		return base - 0x60
@@ -1449,7 +1475,7 @@ func classOf(codePoint rune) (int, rune) {
 }
 
 // compareUnits returns -1, 0 or 1 for a before, equal to or after b: whitespace, punctuation and symbols first, then
-// numbers by value, then letters a–z å ä ö whatever their case and accents, then other letters; text that begins
+// numbers by value, then letters a–z whatever their case and accents, then other letters; text that begins
 // another comes first.
 func compareUnits(a []rune, b []rune) int {
 	indexA := 0
@@ -1782,24 +1808,10 @@ func canName(name []rune) bool {
 	return len(normalizeName(name)) > 0
 }
 
-// parseTerm returns nil for a term that asks for nothing (yet), e.g. "^" or "prio:".
+// parseTerm returns nil for a term that asks for nothing (yet), e.g. "^" or "size:".
 func parseTerm(source []rune, columns []parsedColumn, separators bool) *queryTerm {
-	// A leading "-" is "^"; a trailing "@", "£" or "€" is "$".
-	startsWith := len(source) > 0 && source[0] == '-'
-	lastUnit := rune(0)
-	if len(source) > 0 {
-		lastUnit = source[len(source)-1]
-	}
-	endsWith := lastUnit == '@' || lastUnit == '£' || lastUnit == '€'
-	from := 0
-	if startsWith {
-		from = 1
-	}
-	to := len(source)
-	if endsWith {
-		to = len(source) - 1
-	}
-	written := source[from:max(from, to)]
+	startsWith := false
+	endsWith := false
 
 	// The markers. A "!" that begins the term, or the value after its first colon, is short for "*!":
 	// nothing but whitespace and "^" may stand between it and the term's start or that colon.
@@ -1807,11 +1819,11 @@ func parseTerm(source []rune, columns []parsedColumn, separators bool) *queryTer
 	bangMayExclude := true
 	colonSeen := false
 	index := 0
-	for index < len(written) {
-		codePoint := written[index]
+	for index < len(source) {
+		codePoint := source[index]
 		next := rune(-1)
-		if index+1 < len(written) {
-			next = written[index+1]
+		if index+1 < len(source) {
+			next = source[index+1]
 		}
 		if codePoint == '\\' && (next == '^' || next == '$' || next == '*' || next == '%' || next == '&' || next == '!' || next == '~') {
 			text = append(text, next)
@@ -1832,10 +1844,10 @@ func parseTerm(source []rune, columns []parsedColumn, separators bool) *queryTer
 		}
 		if codePoint == '*' || codePoint == '%' {
 			end := index
-			for end < len(written) && (written[end] == '*' || written[end] == '%') {
+			for end < len(source) && (source[end] == '*' || source[end] == '%') {
 				end++
 			}
-			if end < len(written) && written[end] == '!' {
+			if end < len(source) && source[end] == '!' {
 				text = append(text, markNotAfter)
 				end++
 			} else if end-index > 1 {
@@ -2013,7 +2025,7 @@ type Query struct {
 type Separators int
 
 const (
-	// SeparatorsLiteral takes them as written: only whitespace is optional ("post nord" finds PostNord, "x-wing"
+	// SeparatorsLiteral takes them as written: only whitespace is optional ("ice cream" finds IceCream, "x-wing"
 	// needs the hyphen).
 	SeparatorsLiteral Separators = iota
 	// SeparatorsIgnore makes them optional between any two written characters, so "xwing", "x wing" and "x-wing"
@@ -2028,7 +2040,7 @@ func separatorsOf(options Options) bool {
 	return options.Separators == SeparatorsIgnore
 }
 
-// Typos is when a search also finds values that are written almost as the query ("skelelf" for Skellefteå).
+// Typos is when a search also finds values that are written almost as the query ("avocdao" for Avocado).
 type Typos int
 
 const (
@@ -2801,7 +2813,7 @@ func (marked *Highlight) exactMarks(value string) []Mark {
 }
 
 // CompareText returns -1, 0 or 1 for a before, equal to or after b in the search's alphabetical order: whitespace,
-// punctuation and symbols first, then numbers by value, then letters a–z å ä ö whatever their case and accents, then
+// punctuation and symbols first, then numbers by value, then letters a–z whatever their case and accents, then
 // other letters; text that begins another comes first.
 func CompareText(a string, b string) int {
 	return compareUnits(decode(a, false).raw, decode(b, false).raw)

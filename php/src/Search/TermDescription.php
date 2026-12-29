@@ -21,7 +21,7 @@ final class TermDescription
      * @param int $start Where the term is in the query, in bytes.
      * @param string $kind FILTER, EXCLUDE or MARK.
      * @param int[] $columns The indexes of every column it searches.
-     * @param int[] $namedColumns Those of them the term names ("prio:8"); empty when it names none.
+     * @param int[] $namedColumns Those of them the term names ("size:8"); empty when it names none.
      * @param bool $unknownColumn It is written with a name before ":" or a comparison that no column has (or several
      *     begin with), so it is searched as text.
      * @param int $typos How many typos a match may have with this query; 0 for none.
